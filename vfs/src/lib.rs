@@ -13,6 +13,11 @@ mod policy;
 mod search;
 mod session;
 mod stdio;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into the mount by the next step of #43")
+)]
+mod supervisor;
 #[cfg(unix)]
 mod token;
 mod tool;
