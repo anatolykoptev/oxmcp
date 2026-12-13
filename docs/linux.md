@@ -172,7 +172,7 @@ For fields whose types depend on a schema pattern, reference, or conditional bra
 
 With no arguments, a tool reads a JSON object from stdin. On a terminal it prompts you to enter JSON and press Ctrl-D. For a plain object schema with no declared parameters, such as `list_api_endpoints`, running the tool on a terminal or with empty stdin sends `{}`. Such a schema may still describe `additionalProperties` or set `maxProperties`, as long as it accepts an empty object. When `additionalProperties` also allows named options, help shows both the bare call and the call with options. Piped JSON still passes through. An explicit `-` always requires JSON on stdin.
 
-A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. Tool and RPC errors print their JSON diagnostics.
+A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. A tool error whose content holds only text blocks prints those texts on stderr; other tool and RPC errors print their JSON diagnostics. Image and audio blocks whose base64 data exceeds 1 KiB are saved to files, and the printed JSON replaces the data with their path and size.
 
 JSON output defaults to one compact line. Add `--pretty` to indent it, or `--pretty=false` to select compact output. Both JSON modes preserve newlines inside strings as JSON escapes and end the document with a newline. Plain text keeps its original line endings.
 

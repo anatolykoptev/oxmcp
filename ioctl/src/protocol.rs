@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use oxmcp_vfs::{MAX_TOOL_INPUT, ToolStatus};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -41,6 +42,8 @@ pub const RUN_TEXT: i32 = 3;
 // A successful result larger than this is saved to a file instead of stdout.
 pub const SPILL_BYTES: usize = 16 * 1024;
 const SPILL_HEAD: usize = 1024;
+// An image or audio block keeps its base64 data inline up to this many characters.
+const MEDIA_DATA_MAX: usize = 1024;
 // Available even when all buffered bytes are reserved.
 pub(crate) const INVALID_ARGUMENTS: &[u8] = br#"{"error":{"message":"expected a JSON object"}}"#;
 
@@ -215,7 +218,10 @@ pub(crate) fn split_output_flags(mut args: &[OsString]) -> (bool, bool, &[OsStri
 
 /// Write a result using the common CLI format and return its success status.
 /// A failed call writes its result to `err`, so `out` stays empty and a pipeline
-/// cannot mistake the error for data. A successful result larger than SPILL_BYTES
+/// cannot mistake the error for data. A failed result whose content holds only
+/// text blocks prints those texts on `err`. With `spill` set, image and audio
+/// blocks whose base64 data is longer than MEDIA_DATA_MAX go to files and are
+/// replaced by their path and size. A successful result larger than SPILL_BYTES
 /// is saved to a file in the temporary directory and only its path, size and
 /// first SPILL_HEAD bytes go to `out`, when `spill` is set.
 pub fn write_result(
@@ -241,18 +247,41 @@ pub fn write_result(
         rendered.extend_from_slice(bytes);
         rendered.push(b'\n');
         if success {
+            if spill {
+                let mut result: Value =
+                    serde_json::from_slice(bytes).context("invalid tool result")?;
+                if spill_media_blocks(&mut result)? {
+                    let mut shrunk = Vec::new();
+                    serde_json::to_writer(&mut shrunk, &result)?;
+                    shrunk.push(b'\n');
+                    return print_or_spill(&shrunk, "json", spill, &mut out);
+                }
+            }
             return print_or_spill(&rendered, "json", spill, &mut out);
+        }
+        // Parsing only classifies the failure; bytes that do not parse, or that
+        // are not a text-only error, print exactly as the daemon serialized them.
+        if let Ok(result) = serde_json::from_slice::<Value>(bytes)
+            && let Some(text) = text_only_error(&result)
+        {
+            err.write_all(text.as_bytes())?;
+            err.write_all(b"\n")?;
+            err.flush()?;
+            return Ok(false);
         }
         err.write_all(&rendered)?;
         err.flush()?;
         return Ok(false);
     }
-    let result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
+    let mut result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
     if success.is_none() {
         ensure!(result.is_object(), "expected a result object");
     }
     let success =
         success.unwrap_or_else(|| result["isError"] != true && result.get("error").is_none());
+    if success && spill {
+        spill_media_blocks(&mut result)?;
+    }
     let mut rendered = Vec::new();
     if pretty {
         serde_json::to_writer_pretty(&mut rendered, &result)?;
@@ -262,11 +291,121 @@ pub fn write_result(
     rendered.push(b'\n');
     if success {
         print_or_spill(&rendered, "json", spill, &mut out)
+    } else if let Some(text) = text_only_error(&result) {
+        err.write_all(text.as_bytes())?;
+        err.write_all(b"\n")?;
+        err.flush()?;
+        Ok(false)
     } else {
         err.write_all(&rendered)?;
         err.flush()?;
         Ok(false)
     }
+}
+
+fn media_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        _ => "bin",
+    }
+}
+
+fn write_media_file(index: usize, extension: &str, data: &[u8]) -> Result<std::path::PathBuf> {
+    let path = std::env::temp_dir().join(format!(
+        "oxmcp-result-{}-{index}.{extension}",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(data)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+// Replace a content array's large image and audio blocks by their file path and
+// size. A content array is a JSON array whose every element is an object with a
+// string "type"; any other value is left alone. Returns whether a block was replaced.
+fn spill_media_blocks(result: &mut Value) -> Result<bool> {
+    let Some(items) = result.as_array_mut() else {
+        return Ok(false);
+    };
+    if !items
+        .iter()
+        .all(|item| item.get("type").and_then(Value::as_str).is_some())
+    {
+        return Ok(false);
+    }
+    let mut replaced = false;
+    for (index, item) in items.iter_mut().enumerate() {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .expect("every element carries a string type");
+        if kind != "image" && kind != "audio" {
+            continue;
+        }
+        let Some(mime) = item.get("mimeType").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(data) = item.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        if data.len() <= MEDIA_DATA_MAX {
+            continue;
+        }
+        let bytes = STANDARD
+            .decode(data)
+            .with_context(|| format!("decoding the base64 data of content block {index}"))?;
+        let path = write_media_file(index, media_extension(mime), &bytes)?;
+        let block = item
+            .as_object_mut()
+            .expect("an element with a string type key is an object");
+        block.remove("data");
+        block.insert("path".into(), Value::String(path.display().to_string()));
+        block.insert("bytes".into(), Value::from(bytes.len()));
+        replaced = true;
+    }
+    Ok(replaced)
+}
+
+// The text of a failed result whose content is only unannotated text blocks and
+// that carries no structured content, joined by one newline.
+fn text_only_error(result: &Value) -> Option<String> {
+    if result["isError"] != true {
+        return None;
+    }
+    if result
+        .get("structuredContent")
+        .is_some_and(|value| !value.is_null())
+    {
+        return None;
+    }
+    let content = result.get("content")?.as_array()?;
+    if content.is_empty() {
+        return None;
+    }
+    let mut texts = Vec::with_capacity(content.len());
+    for block in content {
+        let block = block.as_object()?;
+        if block.get("type").and_then(Value::as_str) != Some("text")
+            || block.contains_key("annotations")
+        {
+            return None;
+        }
+        texts.push(block.get("text")?.as_str()?);
+    }
+    Some(texts.join("\n"))
 }
 
 /// A finished helper leaves its file behind, so a reused process id finds the
@@ -566,6 +705,161 @@ mod tests {
         assert_eq!(size, wide.len());
         assert_eq!(head, "a".repeat(1023).as_bytes());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn large_image_blocks_go_to_files() {
+        let pid = std::process::id();
+        let temp = std::env::temp_dir();
+        let data: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let encoded = STANDARD.encode(&data);
+        let input = serde_json::to_vec(&serde_json::json!([
+            {"type": "text", "text": "a"},
+            {"type": "image", "mimeType": "image/png", "data": encoded},
+        ]))
+        .unwrap();
+        let path = temp.join(format!("oxmcp-result-{pid}-1.png"));
+
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &input,
+                false,
+                true,
+                RUN_SUCCEEDED,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        let printed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(printed[0], serde_json::json!({"type": "text", "text": "a"}));
+        assert!(printed[1].get("data").is_none());
+        assert_eq!(printed[1]["bytes"], 2000);
+        assert_eq!(printed[1]["path"].as_str(), Some(path.to_str().unwrap()));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        // Exactly 1024 characters of data stay inline.
+        let small = STANDARD.encode([7u8; 768]);
+        assert_eq!(small.len(), 1024);
+        let small_input = serde_json::to_vec(&serde_json::json!([
+            {"type": "text", "text": "a"},
+            {"type": "image", "mimeType": "image/png", "data": small},
+        ]))
+        .unwrap();
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &small_input,
+                false,
+                true,
+                RUN_SUCCEEDED,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        assert_eq!(out, [small_input.as_slice(), b"\n"].concat());
+        assert!(!path.exists());
+
+        // Without spilling, the large block stays inline.
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &input,
+                false,
+                false,
+                RUN_SUCCEEDED,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        assert_eq!(out, [input.as_slice(), b"\n"].concat());
+        assert!(!path.exists());
+
+        // Invalid base64 fails with the block index.
+        let bad = serde_json::to_vec(&serde_json::json!([
+            {"type": "text", "text": "a"},
+            {"type": "audio", "mimeType": "audio/wav", "data": "!".repeat(1025)},
+        ]))
+        .unwrap();
+        let error = write_result(
+            &bad,
+            false,
+            true,
+            RUN_SUCCEEDED,
+            Vec::new(),
+            std::io::sink(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("content block 1"));
+    }
+
+    #[test]
+    fn results_that_are_not_content_arrays_stay_inline() {
+        let data = "e".repeat(2000);
+        let object = serde_json::to_vec(&serde_json::json!({"data": data})).unwrap();
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &object,
+                false,
+                true,
+                RUN_SUCCEEDED,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        assert_eq!(out, [object.as_slice(), b"\n"].concat());
+
+        let array = serde_json::to_vec(&serde_json::json!([{"data": data}, {"zz": 1}])).unwrap();
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &array,
+                false,
+                true,
+                RUN_SUCCEEDED,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        assert_eq!(out, [array.as_slice(), b"\n"].concat());
+    }
+
+    #[test]
+    fn text_only_errors_print_their_text() {
+        let input = br#"{"isError":true,"content":[{"type":"text","text":"boom\nsecond"}]}"#;
+        for status in [RUN_FAILED, 0] {
+            let (mut out, mut errors) = (Vec::new(), Vec::new());
+            assert!(!write_result(input, false, true, status, &mut out, &mut errors).unwrap());
+            assert!(out.is_empty());
+            assert_eq!(errors, b"boom\nsecond\n");
+        }
+        let variants: &[&[u8]] = &[
+            br#"{"isError":true,"content":[{"type":"text","text":"boom"}],"structuredContent":{"code":7}}"#,
+            br#"{"isError":true,"content":[{"type":"text","text":"boom","annotations":{}}]}"#,
+        ];
+        for variant in variants {
+            let (mut out, mut errors) = (Vec::new(), Vec::new());
+            assert!(
+                !write_result(variant, false, true, RUN_FAILED, &mut out, &mut errors).unwrap()
+            );
+            assert!(out.is_empty());
+            assert_eq!(errors.strip_suffix(b"\n"), Some(*variant));
+        }
     }
 
     #[test]
