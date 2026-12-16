@@ -50,6 +50,8 @@ pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for `--request-timeout`: a typo must not mean "never".
 pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Upper bound for `--idle-timeout`: one day.
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// The option text every mount adapter prints under its own synopsis: one copy, so the
 /// adapters cannot drift apart.
 pub const MOUNT_OPTIONS_HELP: &str = "\
@@ -59,6 +61,11 @@ the option, the mount uses the operating system's cache directory.
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds, at most
 3600). Within a named server's options it overrides the mount default for that server.
 --tool-timeout is a deprecated alias of --request-timeout.
+--idle-timeout SECONDS stops a stdio server that the mount started when it has had no tool call or
+resource read for that long (at most 86400); the next call starts it again. 0 or no option keeps it
+running. Within a named server's options it overrides the mount default for that server. HTTP servers
+are never stopped. On macOS a server whose process group runs an application is not stopped, and
+its status row says idle-blocked.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
 --bearer-token-file PATH (Linux and macOS) reads the token from a file (mode 0600, owned by the
@@ -910,13 +917,19 @@ mod tests {
     fn mount_options_help_names_the_timeout_constants() {
         let default = DEFAULT_REQUEST_TIMEOUT.as_secs();
         let max = MAX_REQUEST_TIMEOUT.as_secs();
+        let idle = MAX_IDLE_TIMEOUT.as_secs();
         assert!(MOUNT_OPTIONS_HELP.contains(&format!("default {default} seconds")));
         assert!(MOUNT_OPTIONS_HELP.contains(&format!("at most\n{max}).")));
+        assert!(MOUNT_OPTIONS_HELP.contains(&format!("(at most {idle});")));
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let readme = std::fs::read_to_string(format!("{root}/README.md")).unwrap();
         assert!(readme.contains(&format!("Default {default}, at most {max}.")));
+        assert!(readme.contains(&format!("Default 0 (never), at most {idle}.")));
         let linux = std::fs::read_to_string(format!("{root}/docs/linux.md")).unwrap();
         assert!(linux.contains(&format!("The default is {default} seconds, fractional values are accepted and the most is {max};")));
+        assert!(linux.contains(&format!(
+            "the most is {idle}, and 0 or no option never stops it"
+        )));
     }
 
     #[test]
@@ -1558,6 +1571,147 @@ mod tests {
         assert_eq!(handshakes(&log), handshake);
         assert_eq!(status_fields(&vfs).await[1], "ready");
         sessions.shutdown().await.unwrap();
+    }
+
+    // The idle stop acts on a real process group and a real clock, so the live tests below use
+    // one second of idle time instead of the paused clock.
+    #[cfg(unix)]
+    fn idle_args(dir: &std::path::Path, extra: &str) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = ["--idle-timeout", "1"].map(Into::into).into();
+        args.extend(cached_fixture_args(dir, &dir.join("fail"), extra));
+        args
+    }
+
+    // The fixture writes the PID of the child it spawned next to its exit marker.
+    #[cfg(unix)]
+    fn child_pid(exit_marker: &std::path::Path) -> libc::pid_t {
+        std::fs::read_to_string(format!("{}.child", exit_marker.display()))
+            .expect("the fixture spawned a child")
+            .parse()
+            .unwrap()
+    }
+
+    // A killed child whose parent is gone stays a zombie until init reaps it, and a zombie
+    // still answers signal 0.
+    #[cfg(unix)]
+    fn running(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        return std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, fields)| !fields.starts_with("Z "))
+        });
+        #[cfg(not(target_os = "linux"))]
+        {
+            let stat = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap()
+                .stdout;
+            !stat.is_empty() && !stat.starts_with(b"Z")
+        }
+    }
+
+    #[cfg(unix)]
+    async fn gone(pid: libc::pid_t) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while running(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the child is still running");
+    }
+
+    #[cfg(unix)]
+    async fn idle_decision(vfs: &Vfs) {
+        tokio::time::timeout(Duration::from_secs(10), vfs.supervisors[0].decided())
+            .await
+            .expect("the reaper made no decision");
+    }
+
+    // The reaper wall needs a real process group, so this test cannot use the paused clock.
+    // The fixture's own interpreter can be `Python.app`, so the row names whichever bundle the
+    // listing finds first. Mutation: skip the `idle_hold` check in `State::reap_step` -> the
+    // status row reads `cold` and the child is killed.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_app_bundle_in_the_group_blocks_the_idle_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::stdio::process_group::fake_app(dir.path());
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child {} 600",
+            exited.display(),
+            fake.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let pid = child_pid(&exited);
+        idle_decision(&vfs).await;
+
+        let status = status_fields(&vfs).await;
+        assert_eq!(status[1], "ready");
+        assert!(
+            status[3].starts_with("idle-blocked: ") && status[3].ends_with(".app"),
+            "{status:?}"
+        );
+        assert!(running(pid));
+        sessions.shutdown().await.unwrap();
+        gone(pid).await;
+    }
+
+    // Linux only: on macOS the fixture's own interpreter is usually `Python.app`, which the
+    // reaper wall keeps running.
+    // Mutation: spawn the stdio server without its own process group on Linux, or drop
+    // `group.terminate()` from `StdioTransport::close` -> the child survives the idle stop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_idle_stop_kills_grandchildren_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let pid = child_pid(&exited);
+        assert!(running(pid));
+        idle_decision(&vfs).await;
+
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        gone(pid).await;
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_idle_server_restarts_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let first = child_pid(&exited);
+        idle_decision(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert!(exited.exists());
+
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        let second = child_pid(&exited);
+        assert_ne!(first, second);
+        assert!(running(second));
+        sessions.shutdown().await.unwrap();
+        gone(second).await;
     }
 
     #[tokio::test]

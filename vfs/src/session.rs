@@ -16,8 +16,8 @@ use crate::catalog_cache;
 use crate::supervisor::{Link, Phase, Snapshot, Supervisor};
 use crate::tool_filter::ToolFilter;
 use crate::{
-    DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
-    report, tree,
+    DEFAULT_REQUEST_TIMEOUT, MAX_IDLE_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm,
+    credential, mcp, policy, report, tree,
 };
 
 /// The single-server default token, read from the mounting process's environment.
@@ -27,6 +27,7 @@ pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 /// Every default-token spelling, none of which a child process may inherit.
 pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
+const IDLE_FLAG: &str = "--idle-timeout";
 const TIMEOUT_FLAG: &str = "--request-timeout";
 /// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.5.0.
 const TIMEOUT_ALIAS: &str = "--tool-timeout";
@@ -104,6 +105,8 @@ pub struct Server {
     tool_filter: ToolFilter,
     token_env: Option<String>,
     request_timeout: Option<Duration>,
+    // Zero is an explicit "never", which a named server can use to override the mount default.
+    idle_timeout: Option<Duration>,
     token_command: Option<PathBuf>,
     #[cfg(unix)]
     token_file: Option<crate::token::TokenFile>,
@@ -119,6 +122,7 @@ impl Server {
         uri: &OsStr,
         mut options: &[OsString],
         mount_timeout: &mut Option<Duration>,
+        mount_idle: &mut Option<Duration>,
         deprecated: &mut Deprecated,
     ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
@@ -130,6 +134,7 @@ impl Server {
             tool_filter: ToolFilter::default(),
             token_env: None,
             request_timeout: None,
+            idle_timeout: None,
             token_command: None,
             #[cfg(unix)]
             token_file: None,
@@ -147,6 +152,18 @@ impl Server {
                         &mut *mount_timeout
                     };
                     options = take_request_timeout(options, timeout, deprecated)?;
+                }
+                [flag, ..] if flag == IDLE_FLAG => {
+                    let idle = if server.name.is_some() {
+                        ensure!(
+                            server.uri == "stdio://",
+                            "{IDLE_FLAG} is only valid for stdio servers"
+                        );
+                        &mut server.idle_timeout
+                    } else {
+                        &mut *mount_idle
+                    };
+                    options = take_idle_timeout(options, idle)?;
                 }
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
@@ -353,6 +370,17 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
+    /// How long this server may sit unused before it is stopped. Only a stdio server the mount
+    /// started itself has one.
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+            .filter(|idle| !idle.is_zero() && self.uri == "stdio://")
+    }
+
+    fn default_idle_timeout(&mut self, idle: Option<Duration>) {
+        self.idle_timeout = self.idle_timeout.or(idle);
+    }
+
     fn bearer_token(&self) -> Result<Option<Token>> {
         self.bearer_token_with(env_value)
     }
@@ -507,9 +535,35 @@ fn take_request_timeout<'a>(
     Ok(rest)
 }
 
+fn take_idle_timeout<'a>(
+    args: &'a [OsString],
+    idle: &mut Option<Duration>,
+) -> Result<&'a [OsString]> {
+    ensure!(idle.is_none(), "duplicate {IDLE_FLAG}");
+    let invalid = || {
+        format!(
+            "{IDLE_FLAG} requires seconds from 0 to {}",
+            MAX_IDLE_TIMEOUT.as_secs()
+        )
+    };
+    let [_, seconds, rest @ ..] = args else {
+        bail!(invalid());
+    };
+    *idle = Some(
+        seconds
+            .to_str()
+            .and_then(|seconds| seconds.parse::<f64>().ok())
+            .filter(|seconds| (0.0..=MAX_IDLE_TIMEOUT.as_secs_f64()).contains(seconds))
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .with_context(invalid)?,
+    );
+    Ok(rest)
+}
+
 fn leading_options<'a>(
     mut args: &'a [OsString],
     timeout: &mut Option<Duration>,
+    idle: &mut Option<Duration>,
     policy: &mut Option<PathBuf>,
     policy_timeout: &mut Option<Duration>,
     cache_dir: &mut Option<PathBuf>,
@@ -518,11 +572,14 @@ fn leading_options<'a>(
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
     while !matches!(args, [_, flag, ..] if flag == SERVER_FLAG)
-        && !matches!(args, [_, flag, _, server, ..] if timeout_flag(flag).is_some() && server == SERVER_FLAG)
+        && !matches!(args, [_, flag, _, server, ..] if (timeout_flag(flag).is_some() || flag == IDLE_FLAG) && server == SERVER_FLAG)
     {
         match args {
             [flag, ..] if timeout_flag(flag).is_some() => {
                 args = take_request_timeout(args, timeout, deprecated)?;
+            }
+            [flag, ..] if flag == IDLE_FLAG => {
+                args = take_idle_timeout(args, idle)?;
             }
             [flag, ..] if flag == "--policy-command" => {
                 ensure!(policy.is_none(), "duplicate --policy-command");
@@ -581,12 +638,14 @@ fn parse_mount_options<'a>(
     deprecated: &mut Deprecated,
 ) -> Result<(&'a Path, Vec<Server>, Duration)> {
     let mut timeout = None;
+    let mut idle = None;
     let mut policy = None;
     let mut policy_timeout = None;
     let mut cache_dir = None;
     let args = leading_options(
         args,
         &mut timeout,
+        &mut idle,
         &mut policy,
         &mut policy_timeout,
         &mut cache_dir,
@@ -607,13 +666,17 @@ fn parse_mount_options<'a>(
     };
     let named_options = match options {
         [flag, seconds, server, ..]
-            if timeout_flag(flag).is_some()
+            if (timeout_flag(flag).is_some() || flag == IDLE_FLAG)
                 && seconds != "--"
                 && seconds != "--resource"
                 && seconds != "--bearer-token-command"
                 && server == SERVER_FLAG =>
         {
-            take_request_timeout(options, &mut timeout, deprecated)?
+            if flag == IDLE_FLAG {
+                take_idle_timeout(options, &mut idle)?
+            } else {
+                take_request_timeout(options, &mut timeout, deprecated)?
+            }
         }
         _ => options,
     };
@@ -634,12 +697,14 @@ fn parse_mount_options<'a>(
                 uri,
                 options,
                 &mut timeout,
+                &mut idle,
                 deprecated,
             )?);
         }
         servers[0].policy_command = policy;
         for server in &mut servers {
             server.cache_dir = cache_dir.clone();
+            server.default_idle_timeout(idle);
         }
         return Ok((
             Path::new(first),
@@ -650,9 +715,10 @@ fn parse_mount_options<'a>(
     let [mount, options @ ..] = options else {
         bail!("expected MCP server options");
     };
-    let mut server = Server::parse(None, first, options, &mut timeout, deprecated)?;
+    let mut server = Server::parse(None, first, options, &mut timeout, &mut idle, deprecated)?;
     server.policy_command = policy;
     server.cache_dir = cache_dir;
+    server.default_idle_timeout(idle);
     Ok((
         Path::new(mount),
         vec![server],
@@ -724,7 +790,7 @@ impl Connector {
         token.map(credential::Auth::Static)
     }
 
-    async fn open(&self) -> Result<mcp::Session> {
+    async fn open(&self) -> Result<mcp::Connected> {
         let label = self.label();
         let connecting = || format!("connecting to {label}");
         #[cfg(unix)]
@@ -751,16 +817,19 @@ pub(crate) struct Live {
     client: mcp::Client,
     cache: crate::cache::Cache,
     session: std::sync::Mutex<Option<mcp::Session>>,
+    guard: crate::stdio::IdleGuard,
 }
 
 impl Live {
-    fn new(label: String, session: mcp::Session) -> Arc<Self> {
+    fn new(label: String, connected: mcp::Connected) -> Arc<Self> {
+        let session = connected.session;
         mcp::watch_resources(&session);
         Arc::new(Self {
             label,
             client: session.peer().clone(),
             cache: session.service().clone(),
             session: std::sync::Mutex::new(Some(session)),
+            guard: connected.guard,
         })
     }
 
@@ -791,23 +860,28 @@ impl Link for Live {
                 .map_err(|error| format!("closing {}: {error:#}", self.label))
         })
     }
+
+    fn idle_hold(&self) -> Option<String> {
+        self.guard.held()
+    }
 }
 
 fn supervise(
     connector: Arc<Connector>,
     initial: Result<Option<Arc<Live>>, String>,
 ) -> Arc<Supervisor<Live>> {
+    let idle = connector.server.idle_timeout();
     let connect = Arc::new(move || -> BoxFuture<'static, Result<Arc<Live>, String>> {
         let connector = Arc::clone(&connector);
         Box::pin(async move {
             connector
                 .open()
                 .await
-                .map(|session| Live::new(connector.label(), session))
+                .map(|connected| Live::new(connector.label(), connected))
                 .map_err(|error| redact_endpoint(format!("{error:#}"), &connector.server.uri))
         })
     });
-    Supervisor::new(connect, initial)
+    Supervisor::new(connect, initial, idle)
 }
 
 async fn start_server(
@@ -854,7 +928,7 @@ async fn start_server(
     }
     let live = paths.reservation();
     let (tree, initial) = match connect_server(&connector, &mut cancelled, tools, paths).await {
-        Ok((tree, session, recording)) => {
+        Ok((tree, connected, recording)) => {
             if let Some(cache) = &cache
                 && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
             {
@@ -862,7 +936,7 @@ async fn start_server(
                     "catalog cache: could not store the recording for {label}: {error:#}"
                 ));
             }
-            (tree, Ok(Some(Live::new(label, session))))
+            (tree, Ok(Some(Live::new(label, connected))))
         }
         Err(error) => {
             let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
@@ -885,10 +959,13 @@ async fn connect_server(
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
-) -> Result<(tree::Tree, mcp::Session, mcp::Recording)> {
+) -> Result<(tree::Tree, mcp::Connected, mcp::Recording)> {
     let label = connector.label();
     let server = &connector.server;
-    let service = tokio::select! {
+    let mcp::Connected {
+        session: service,
+        guard,
+    } = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
         result = connector.open() => result,
@@ -914,7 +991,13 @@ async fn connect_server(
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((tree, service, source.recording())),
+        Ok(tree) => {
+            let connected = mcp::Connected {
+                session: service,
+                guard,
+            };
+            Ok((tree, connected, source.recording()))
+        }
         Err(error) => {
             if let Err(close) = service.cancel().await {
                 report(format_args!("closing {label}: {close:#}"));
@@ -1081,12 +1164,13 @@ pub(crate) fn render_status<'a>(
 ) -> Vec<u8> {
     let mut out = String::new();
     for (name, snapshot) in servers {
-        let (state, detail) = match (snapshot.phase, snapshot.failure.as_deref()) {
-            (Phase::Running, _) => ("ready", ""),
-            (Phase::Starting, _) => ("starting", ""),
-            (Phase::Stopping, _) => ("stopping", ""),
-            (Phase::Stopped, Some(detail)) => ("failed", detail),
-            (Phase::Stopped, None) => ("cold", ""),
+        let (state, detail) = match (snapshot.phase, snapshot.failure, snapshot.hold) {
+            (Phase::Running, _, Some(hold)) => ("ready", format!("idle-blocked: {hold}")),
+            (Phase::Running, _, None) => ("ready", String::new()),
+            (Phase::Starting, ..) => ("starting", String::new()),
+            (Phase::Stopping, ..) => ("stopping", String::new()),
+            (Phase::Stopped, Some(detail), _) => ("failed", detail),
+            (Phase::Stopped, None, _) => ("cold", String::new()),
         };
         let detail = detail.replace(['\t', '\n'], " ");
         out.push_str(&format!(
@@ -1157,6 +1241,7 @@ mod tests {
             phase: Phase::Stopped,
             since: SystemTime::UNIX_EPOCH,
             failure: Some("x\ty\nz".into()),
+            hold: None,
         };
         assert_eq!(
             String::from_utf8(render_status([(Some("a\tb\nc"), snapshot)])).unwrap(),
@@ -1806,6 +1891,113 @@ mod tests {
         ];
         let error = parse_mount(&args.map(OsString::from)).err().unwrap();
         assert_eq!(error.to_string(), "duplicate --request-timeout");
+    }
+
+    #[test]
+    fn idle_timeout_defaults_every_stdio_server_and_a_named_one_overrides_it() {
+        let args = [
+            "--idle-timeout",
+            "600",
+            "/mount",
+            "--server",
+            "default",
+            "stdio://",
+            "--command",
+            "program",
+            "--idle-timeout",
+            "9",
+            "--server",
+            "never",
+            "stdio://",
+            "--idle-timeout",
+            "0",
+            "--command",
+            "program",
+            "--server",
+            "short",
+            "stdio://",
+            "--idle-timeout",
+            "0.5",
+            "--command",
+            "program",
+            "--server",
+            "remote",
+            "https://example.com",
+        ]
+        .map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        assert_eq!(
+            servers.iter().map(Server::idle_timeout).collect::<Vec<_>>(),
+            [
+                Some(Duration::from_secs(600)),
+                None,
+                Some(Duration::from_millis(500)),
+                None
+            ]
+        );
+        assert_eq!(servers[0].command, ["program", "--idle-timeout", "9"]);
+    }
+
+    #[test]
+    fn idle_timeout_follows_the_mountpoint_in_both_mount_forms() {
+        let named = [
+            "/mount",
+            "--idle-timeout",
+            "5",
+            "--server",
+            "local",
+            "stdio://",
+            "--command",
+            "program",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            parse_mount(&named).unwrap().1[0].idle_timeout(),
+            Some(Duration::from_secs(5))
+        );
+        let single =
+            ["stdio://", "/mount", "--idle-timeout", "7", "--", "program"].map(OsString::from);
+        assert_eq!(
+            parse_mount(&single).unwrap().1[0].idle_timeout(),
+            Some(Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn idle_timeout_rejects_bad_values_and_a_named_http_server() {
+        let flag = "--idle-timeout";
+        for (options, expected) in [
+            (&[flag][..], "requires seconds from 0 to 86400"),
+            (&[flag, "-1"], "requires seconds from 0 to 86400"),
+            (&[flag, "NaN"], "requires seconds from 0 to 86400"),
+            (&[flag, "inf"], "requires seconds from 0 to 86400"),
+            (&[flag, "86401"], "requires seconds from 0 to 86400"),
+            (&[flag, "foo"], "requires seconds from 0 to 86400"),
+            (&[flag, "1", flag, "2"], "duplicate --idle-timeout"),
+        ] {
+            let args: Vec<_> = ["/mount", "--server", "local", "stdio://"]
+                .iter()
+                .chain(options)
+                .chain(&["--command", "program"])
+                .map(OsString::from)
+                .collect();
+            let error = parse_mount(&args).err().unwrap();
+            assert!(error.to_string().contains(expected), "{args:?}: {error}");
+        }
+        let args = [
+            "/mount",
+            "--server",
+            "remote",
+            "https://example.com",
+            flag,
+            "5",
+        ]
+        .map(OsString::from);
+        let error = parse_mount(&args).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "--idle-timeout is only valid for stdio servers"
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 """A deterministic MCP server for stdio, Streamable HTTP and mounted filesystem tests."""
 
 import base64
@@ -12,6 +13,7 @@ import threading
 import time
 from collections import Counter
 import socketserver
+import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -473,6 +475,16 @@ def serve_stdio():
     exit_marker = Path(sys.argv[sys.argv.index("--exit-marker") + 1]) if "--exit-marker" in sys.argv else None
     stalled = Path(sys.argv[sys.argv.index("--stall-on-call") + 1]) if "--stall-on-call" in sys.argv else None
     flooded = Path(sys.argv[sys.argv.index("--flood-stderr") + 1]) if "--flood-stderr" in sys.argv else None
+    if "--spawn-child" in sys.argv:
+        # Everything after the flag is the child's command. The child stays in this server's
+        # process group, and its PID goes next to the exit marker.
+        child = subprocess.Popen(
+            sys.argv[sys.argv.index("--spawn-child") + 1 :],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        Path(f"{exit_marker}.child").write_text(str(child.pid))
 
     def send(message):
         with reply_lock:

@@ -1,19 +1,26 @@
 //! Starts a server on its first call: one shared connect attempt that every caller waits on,
-//! replaced when the connection closes, and stopped cleanly at shutdown.
+//! replaced when the connection closes, stopped after a configured idle time, and stopped
+//! cleanly at shutdown.
 
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, watch};
-use tokio_util::sync::CancellationToken;
+use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// The connected thing a supervisor keeps alive.
 pub(crate) trait Link: Send + Sync + 'static {
     fn is_closed(&self) -> bool;
     fn stop(&self) -> BoxFuture<'_, Result<(), String>>;
+
+    /// Why the link must not be stopped for being idle, if it must not.
+    fn idle_hold(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +35,8 @@ pub(crate) struct Snapshot {
     pub(crate) phase: Phase,
     pub(crate) since: SystemTime,
     pub(crate) failure: Option<String>,
+    /// What kept the last idle check from stopping a running server.
+    pub(crate) hold: Option<String>,
 }
 
 #[derive(Debug)]
@@ -100,18 +109,74 @@ struct State<L: Link> {
     attempt: Option<Arc<Attempt<L>>>,
     shutdown: Option<watch::Receiver<Option<Result<(), String>>>>,
     leases: usize,
+    last_released: Instant,
+    hold: Option<String>,
+    // Set while the reaper stops an idle link; true once the stop has ended.
+    stopping: Option<watch::Receiver<bool>>,
+}
+
+/// What the reaper does next, as decided under the state lock.
+enum Step<L> {
+    Wait,
+    Until(Instant),
+    Held(Instant),
+    Stop(Arc<L>, watch::Sender<bool>),
+}
+
+impl<L: Link> State<L> {
+    fn reap_step(&mut self, idle: Duration) -> Step<L> {
+        let Some(link) = self
+            .link
+            .clone()
+            .filter(|link| self.phase == Phase::Running && self.leases == 0 && !link.is_closed())
+        else {
+            return Step::Wait;
+        };
+        let deadline = self.last_released + idle;
+        if Instant::now() < deadline {
+            return Step::Until(deadline);
+        }
+        // A held link counts as used just now, so the next check comes one idle time later.
+        if let Some(reason) = link.idle_hold() {
+            self.hold = Some(reason);
+            self.last_released = Instant::now();
+            return Step::Held(self.last_released + idle);
+        }
+        let (finished, stopping) = watch::channel(false);
+        self.link = None;
+        self.hold = None;
+        self.stopping = Some(stopping);
+        self.phase = Phase::Stopping;
+        self.since = SystemTime::now();
+        Step::Stop(link, finished)
+    }
+}
+
+/// The idle stop of one supervisor: how long a server may sit unused, and how the lease
+/// side tells the reaper that something changed.
+struct Idle {
+    timeout: Duration,
+    activity: Notify,
+    #[cfg(test)]
+    decided: Notify,
 }
 
 pub(crate) struct Supervisor<L: Link> {
     connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
     state: Arc<Mutex<State<L>>>,
+    idle: Option<Arc<Idle>>,
+    // Ends the reaper task when the supervisor is dropped.
+    _reaper: Option<DropGuard>,
 }
 
 impl<L: Link> Supervisor<L> {
-    /// The connect future must release partially initialized resources when dropped.
+    /// The connect future must release partially initialized resources when dropped. With an
+    /// `idle` time, a link that has no lease for that long is stopped and the next lease starts
+    /// a new one.
     pub(crate) fn new(
         connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
         initial: Result<Option<Arc<L>>, String>,
+        idle: Option<Duration>,
     ) -> Arc<Self> {
         let (link, failure) = match initial {
             Ok(link) => (link, None),
@@ -122,49 +187,151 @@ impl<L: Link> Supervisor<L> {
         } else {
             Phase::Stopped
         };
+        let state = Arc::new(Mutex::new(State {
+            phase,
+            since: SystemTime::now(),
+            failure,
+            link,
+            attempt: None,
+            shutdown: None,
+            leases: 0,
+            last_released: Instant::now(),
+            hold: None,
+            stopping: None,
+        }));
+        let idle = idle.map(|timeout| {
+            Arc::new(Idle {
+                timeout,
+                activity: Notify::new(),
+                #[cfg(test)]
+                decided: Notify::new(),
+            })
+        });
+        let reaper = idle.as_ref().map(|idle| {
+            let stop = CancellationToken::new();
+            let (state, idle, cancelled) = (Arc::clone(&state), Arc::clone(idle), stop.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = cancelled.cancelled() => {}
+                    () = Self::reap(state, idle) => {}
+                }
+            });
+            stop.drop_guard()
+        });
         Arc::new(Self {
             connect,
-            state: Arc::new(Mutex::new(State {
-                phase,
-                since: SystemTime::now(),
-                failure,
-                link,
-                attempt: None,
-                shutdown: None,
-                leases: 0,
-            })),
+            state,
+            idle,
+            _reaper: reaper,
         })
+    }
+
+    fn wake(&self) {
+        if let Some(idle) = &self.idle {
+            idle.activity.notify_one();
+        }
+    }
+
+    /// Resolves after the reaper next holds a link or finishes stopping one.
+    #[cfg(test)]
+    pub(crate) async fn decided(&self) {
+        let idle = self.idle.as_ref().expect("a supervisor with an idle time");
+        idle.decided.notified().await;
+    }
+
+    async fn reap(state: Arc<Mutex<State<L>>>, idle: Arc<Idle>) {
+        loop {
+            let notified = idle.activity.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let step = {
+                let mut state = state.lock().unwrap();
+                if state.shutdown.is_some() {
+                    return;
+                }
+                state.reap_step(idle.timeout)
+            };
+            let deadline = match step {
+                Step::Wait => None,
+                Step::Until(deadline) => Some(deadline),
+                Step::Held(deadline) => {
+                    #[cfg(test)]
+                    idle.decided.notify_one();
+                    Some(deadline)
+                }
+                Step::Stop(link, finished) => {
+                    let stopped = link.stop().await;
+                    if let Err(error) = &stopped {
+                        crate::report(format_args!("stopping an idle server: {error}"));
+                    }
+                    {
+                        let mut state = state.lock().unwrap();
+                        state.stopping = None;
+                        if state.shutdown.is_none() {
+                            state.phase = Phase::Stopped;
+                            state.since = SystemTime::now();
+                            state.failure = stopped.err();
+                        }
+                    }
+                    finished.send_replace(true);
+                    #[cfg(test)]
+                    idle.decided.notify_one();
+                    continue;
+                }
+            };
+            match deadline {
+                // The deadline moves when a lease is released, so each wake-up decides again.
+                Some(deadline) => {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => {}
+                        () = &mut notified => {}
+                    }
+                }
+                None => notified.await,
+            }
+        }
     }
 
     /// A lease on the running link, starting one if there is none. Dropping the lease releases
     /// it.
     pub(crate) async fn lease(self: &Arc<Self>) -> Result<Lease<L>, NotRunning> {
-        let attempt = {
-            let mut state = self.state.lock().unwrap();
-            if state.shutdown.is_some() {
-                return Err(NotRunning::new("shutting down"));
-            }
-            if let Some(link) = state.link.clone() {
-                if !link.is_closed() {
-                    state.leases += 1;
-                    return Ok(Lease {
-                        supervisor: Arc::clone(self),
-                        link,
-                    });
+        let attempt = loop {
+            let mut stopping = {
+                let mut state = self.state.lock().unwrap();
+                if state.shutdown.is_some() {
+                    return Err(NotRunning::new("shutting down"));
                 }
-                state.link = None;
-            }
-            match state.attempt.clone() {
-                Some(attempt) => attempt,
-                None => {
-                    let attempt = Attempt::new();
-                    state.attempt = Some(Arc::clone(&attempt));
-                    state.phase = Phase::Starting;
-                    state.since = SystemTime::now();
-                    Self::spawn_start(Arc::clone(self), Arc::clone(&attempt));
-                    attempt
+                match state.stopping.clone() {
+                    Some(stopping) => stopping,
+                    None => {
+                        if let Some(link) = state.link.clone() {
+                            if !link.is_closed() {
+                                state.leases += 1;
+                                state.hold = None;
+                                return Ok(Lease {
+                                    supervisor: Arc::clone(self),
+                                    link,
+                                });
+                            }
+                            state.link = None;
+                        }
+                        break match state.attempt.clone() {
+                            Some(attempt) => attempt,
+                            None => {
+                                let attempt = Attempt::new();
+                                state.attempt = Some(Arc::clone(&attempt));
+                                state.phase = Phase::Starting;
+                                state.since = SystemTime::now();
+                                Self::spawn_start(Arc::clone(self), Arc::clone(&attempt));
+                                attempt
+                            }
+                        };
+                    }
                 }
-            }
+            };
+            // The sender goes away only with the supervisor, which no waiter outlives; either
+            // way the state is read again.
+            let _ = stopping.wait_for(|stopped| *stopped).await;
         };
         let link = match attempt.result().await {
             Ok(link) => link,
@@ -183,6 +350,7 @@ impl<L: Link> Supervisor<L> {
             return Err(NotRunning::new("server exited"));
         }
         state.leases += 1;
+        state.hold = None;
         Ok(Lease {
             supervisor: Arc::clone(self),
             link,
@@ -202,6 +370,7 @@ impl<L: Link> Supervisor<L> {
             phase: state.phase,
             since: state.since,
             failure: state.failure.clone(),
+            hold: state.hold.clone().filter(|_| state.phase == Phase::Running),
         }
     }
 
@@ -221,12 +390,18 @@ impl<L: Link> Supervisor<L> {
                 if let Some(attempt) = &attempt {
                     attempt.cancel.cancel();
                 }
+                let idle_stop = state.stopping.clone();
+                self.wake();
                 let shared_state = Arc::clone(&self.state);
                 tokio::spawn(async move {
                     if let Some(attempt) = attempt {
                         // The start task installs a link that connected late before it stores
                         // its outcome, so the stop below covers it.
                         let _ = attempt.result().await;
+                    }
+                    if let Some(mut idle_stop) = idle_stop {
+                        // The reaper owns the link it took, so shutdown waits for that stop.
+                        let _ = idle_stop.wait_for(|stopped| *stopped).await;
                     }
                     let link = shared_state.lock().unwrap().link.take();
                     let stopped = match link {
@@ -278,6 +453,8 @@ impl<L: Link> Supervisor<L> {
                     state.link = Some(link.clone());
                     state.phase = Phase::Running;
                     state.failure = None;
+                    state.hold = None;
+                    state.last_released = Instant::now();
                 }
                 Err(detail) => {
                     state.phase = Phase::Stopped;
@@ -286,6 +463,8 @@ impl<L: Link> Supervisor<L> {
             }
             attempt.store(outcome);
             state.attempt = None;
+            drop(state);
+            this.wake();
         });
     }
 }
@@ -307,14 +486,18 @@ impl<L: Link> Deref for Lease<L> {
 
 impl<L: Link> Drop for Lease<L> {
     fn drop(&mut self) {
-        self.supervisor.state.lock().unwrap().leases -= 1;
+        {
+            let mut state = self.supervisor.state.lock().unwrap();
+            state.leases -= 1;
+            state.last_released = Instant::now();
+        }
+        self.supervisor.wake();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
 
     use futures::FutureExt;
 
@@ -324,6 +507,7 @@ mod tests {
         closed: AtomicBool,
         stops: AtomicUsize,
         stop_delay: Duration,
+        hold: Mutex<Option<String>>,
     }
 
     impl FakeLink {
@@ -336,6 +520,7 @@ mod tests {
                 closed: AtomicBool::new(false),
                 stops: AtomicUsize::new(0),
                 stop_delay,
+                hold: Mutex::new(None),
             })
         }
     }
@@ -343,6 +528,10 @@ mod tests {
     impl Link for FakeLink {
         fn is_closed(&self) -> bool {
             self.closed.load(Ordering::Relaxed)
+        }
+
+        fn idle_hold(&self) -> Option<String> {
+            self.hold.lock().unwrap().clone()
         }
 
         fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -397,7 +586,7 @@ mod tests {
             Duration::from_secs(10),
             Arc::clone(&link),
         )]);
-        let supervisor = Supervisor::new(connect, Ok(None));
+        let supervisor = Supervisor::new(connect, Ok(None), None);
 
         let mut first = Box::pin(supervisor.lease());
         assert!(first.as_mut().now_or_never().is_none());
@@ -422,7 +611,7 @@ mod tests {
         let link = FakeLink::new();
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::from_secs(1), Arc::clone(&link))]);
-        let supervisor = Supervisor::new(connect, Ok(None));
+        let supervisor = Supervisor::new(connect, Ok(None), None);
 
         let mut waiters: Vec<_> = (0..8).map(|_| Box::pin(supervisor.lease())).collect();
         for waiter in &mut waiters {
@@ -450,7 +639,7 @@ mod tests {
             Step::Fail(Duration::from_secs(1), "connection refused".to_string()),
             Step::Serve(Duration::from_secs(1), Arc::clone(&link)),
         ]);
-        let supervisor = Supervisor::new(connect, Ok(None));
+        let supervisor = Supervisor::new(connect, Ok(None), None);
 
         let mut first = Box::pin(supervisor.lease());
         assert!(first.as_mut().now_or_never().is_none());
@@ -495,7 +684,7 @@ mod tests {
         // The first lease takes the fast path and never connects; only the replacement does.
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&second))]);
-        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&first))));
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&first))), None);
         assert_eq!(supervisor.snapshot().phase, Phase::Running);
 
         let held = supervisor.lease().await.unwrap();
@@ -519,7 +708,7 @@ mod tests {
         let link = FakeLink::new();
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
-        let supervisor = Supervisor::new(connect, Ok(None));
+        let supervisor = Supervisor::new(connect, Ok(None), None);
 
         let mut first = Box::pin(supervisor.lease());
         assert!(first.as_mut().now_or_never().is_none());
@@ -546,7 +735,7 @@ mod tests {
     async fn shutdown_continues_when_the_first_caller_is_dropped() {
         let link = FakeLink::with_stop_delay(Duration::from_secs(4));
         let (calls, connect) = scripted_connect(vec![]);
-        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))));
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))), None);
 
         let mut first = Box::pin(supervisor.shutdown());
         assert!(first.as_mut().now_or_never().is_none());
@@ -572,7 +761,7 @@ mod tests {
         let link = FakeLink::new();
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
-        let supervisor = Supervisor::new(connect, Err("connection refused".to_string()));
+        let supervisor = Supervisor::new(connect, Err("connection refused".to_string()), None);
         let snapshot = supervisor.snapshot();
         assert_eq!(snapshot.phase, Phase::Stopped);
         assert_eq!(snapshot.failure.as_deref(), Some("connection refused"));
@@ -601,6 +790,7 @@ mod tests {
         let supervisor = Supervisor::new(
             Arc::new(|| Box::pin(std::future::pending())),
             Ok(Some(Arc::new(StopFails))),
+            None,
         );
         let mut first = Box::pin(supervisor.shutdown());
         assert!(first.as_mut().now_or_never().is_none());
@@ -616,6 +806,7 @@ mod tests {
         let supervisor = Supervisor::new(
             Arc::new(|| Box::pin(async { Ok(Arc::new(StopFails)) })),
             Ok(None),
+            None,
         );
         let mut lease = Box::pin(supervisor.lease());
         assert!(lease.as_mut().now_or_never().is_none());
@@ -632,7 +823,7 @@ mod tests {
     async fn a_closed_link_is_reported_as_exited_without_a_connect() {
         let link = FakeLink::new();
         let (calls, connect) = scripted_connect(vec![]);
-        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))));
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))), None);
         assert_eq!(supervisor.snapshot().phase, Phase::Running);
 
         supervisor.state.lock().unwrap().since = std::time::UNIX_EPOCH;
@@ -655,6 +846,7 @@ mod tests {
                 Box::pin(std::future::pending())
             }),
             Ok(None),
+            None,
         );
         let mut lease = Box::pin(supervisor.lease());
         assert!(lease.as_mut().now_or_never().is_none());
@@ -675,7 +867,7 @@ mod tests {
         let link = FakeLink::with_stop_delay(Duration::from_secs(4));
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
-        let supervisor = Supervisor::new(connect, Ok(None));
+        let supervisor = Supervisor::new(connect, Ok(None), None);
 
         let mut lease = Box::pin(supervisor.lease());
         assert!(lease.as_mut().now_or_never().is_none());
@@ -712,5 +904,155 @@ mod tests {
         assert_eq!(error.to_string(), "server not running: shutting down");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+
+    const IDLE: Duration = Duration::from_secs(600);
+
+    async fn decided(supervisor: &Supervisor<FakeLink>) {
+        tokio::time::timeout(Duration::from_secs(1), supervisor.decided())
+            .await
+            .expect("the reaper decides once the idle time has passed");
+    }
+
+    // Mutation: do not spawn the reaper in `Supervisor::new` -> `decided` times out.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_server_stops_after_the_timeout() {
+        let link = FakeLink::new();
+        let (calls, connect) =
+            scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, Ok(None), Some(IDLE));
+        drop(supervisor.lease().await.unwrap());
+
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        decided(&supervisor).await;
+
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        assert_eq!(snapshot.failure, None);
+        assert!(link.is_closed());
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    // Mutation: drop the `leases == 0` condition in `State::reap_step` -> the phase leaves
+    // `Running` while the lease is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_in_flight_is_never_reaped() {
+        let link = FakeLink::new();
+        let (_, connect) = scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, Ok(None), Some(IDLE));
+        let lease = supervisor.lease().await.unwrap();
+
+        tokio::time::advance(IDLE * 10).await;
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+
+        drop(lease);
+        tokio::time::advance(IDLE + Duration::from_secs(1)).await;
+        decided(&supervisor).await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acquire_racing_the_reaper_gets_a_live_session() {
+        let (first, second) = (FakeLink::new(), FakeLink::new());
+        let (calls, connect) = scripted_connect(vec![
+            Step::Serve(Duration::ZERO, Arc::clone(&first)),
+            Step::Serve(Duration::ZERO, Arc::clone(&second)),
+        ]);
+        let supervisor = Supervisor::new(connect, Ok(None), Some(IDLE));
+        drop(supervisor.lease().await.unwrap());
+
+        tokio::time::advance(IDLE).await;
+        let lease = supervisor.lease().await.unwrap();
+
+        assert!(!lease.is_closed());
+        if Arc::ptr_eq(&lease.link, &first) {
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(first.stops.load(Ordering::Relaxed), 0);
+        } else {
+            assert!(Arc::ptr_eq(&lease.link, &second));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(first.stops.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    // Mutation: stop a held link anyway in `State::reap_step` -> the stop count is 1 at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_server_is_kept_and_checked_again_one_idle_time_later() {
+        let link = FakeLink::new();
+        *link.hold.lock().unwrap() = Some("Fake.app".to_string());
+        let (_, connect) = scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, Ok(None), Some(IDLE));
+        drop(supervisor.lease().await.unwrap());
+
+        tokio::time::advance(IDLE).await;
+        decided(&supervisor).await;
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.phase, Phase::Running);
+        assert_eq!(snapshot.hold.as_deref(), Some("Fake.app"));
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+
+        *link.hold.lock().unwrap() = None;
+        tokio::time::advance(IDLE).await;
+        decided(&supervisor).await;
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        assert_eq!(snapshot.hold, None);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+
+    // Mutation: let `lease` start a connect while `stopping` is set -> two servers overlap and
+    // the second connect is already counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_during_an_idle_stop_starts_a_new_server_after_the_stop() {
+        let first = FakeLink::with_stop_delay(Duration::from_secs(4));
+        let second = FakeLink::new();
+        let (calls, connect) = scripted_connect(vec![
+            Step::Serve(Duration::ZERO, Arc::clone(&first)),
+            Step::Serve(Duration::ZERO, Arc::clone(&second)),
+        ]);
+        let supervisor = Supervisor::new(connect, Ok(None), Some(IDLE));
+        drop(supervisor.lease().await.unwrap());
+        tokio::time::advance(IDLE).await;
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+
+        let mut lease = Box::pin(supervisor.lease());
+        assert!(lease.as_mut().now_or_never().is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let lease = lease.await.unwrap();
+        assert!(Arc::ptr_eq(&lease.link, &second));
+        assert_eq!(first.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+    }
+
+    // Mutation: do not wait for `stopping` in the shutdown task -> shutdown returns while the
+    // idle stop is still running.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_an_idle_stop_in_progress() {
+        let link = FakeLink::with_stop_delay(Duration::from_secs(4));
+        let (_, connect) = scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, Ok(None), Some(IDLE));
+        drop(supervisor.lease().await.unwrap());
+        tokio::time::advance(IDLE).await;
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+
+        let mut shutdown = Box::pin(supervisor.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        shutdown.await.unwrap();
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
     }
 }

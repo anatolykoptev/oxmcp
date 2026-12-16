@@ -188,6 +188,7 @@ Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details:
 | `--resource URI` | Mounts a concrete resource from a template or an unlisted URI. |
 | `--request-timeout SECONDS` | Deadline for each resource read and tool call, including the wait for a server to start on its first use. Default 5, at most 3600. Also settable per named server. |
 | `--cache-dir DIR` | Stores each server's catalog under DIR. A server with a cached catalog mounts from it without starting and starts on its first tool call or resource read. Without it the mount uses the operating system's cache directory. |
+| `--idle-timeout SECONDS` | Stops a stdio server that the mount started after it has had no tool call or resource read for that long; the next call starts it again. Default 0 (never), at most 86400. Also settable per named stdio server. |
 | `--bearer-token-file PATH` | Reads an HTTP server's token from a private file on every request (Linux, macOS). |
 | `--bearer-token-command PROGRAM` | Gets the token from a program, refreshed on expiry and after HTTP 401. |
 | `--bearer-token-env VAR` | Reads the token from an environment variable (named form). Without any token option, a single server uses `OXMCP_BEARER_TOKEN`. |
