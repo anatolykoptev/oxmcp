@@ -10,6 +10,9 @@ use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
+/// Time allowed for a stdio server to finish after its input closes.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
 use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
 #[cfg(any(windows, target_os = "macos"))]
 use rmcp::model::{ClientNotification, GetExtensions};
@@ -131,7 +134,7 @@ impl Transport<RoleClient> for StdioTransport {
             self.transport.close().await?;
             self.child.wait().await
         };
-        match tokio::time::timeout(Duration::from_secs(3), graceful).await {
+        match tokio::time::timeout(SHUTDOWN_GRACE, graceful).await {
             Ok(status) => status.map(|_| ()),
             Err(_) => {
                 #[cfg(windows)]
@@ -152,7 +155,7 @@ impl Transport<RoleClient> for StdioTransport {
             self.transport.close().await?;
             self.group.wait_for_exit().await
         };
-        let outcome = tokio::time::timeout(Duration::from_secs(3), graceful).await;
+        let outcome = tokio::time::timeout(SHUTDOWN_GRACE, graceful).await;
         self.group.terminate();
         let kill = if matches!(outcome, Ok(Ok(()))) {
             Ok(())

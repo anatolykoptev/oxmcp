@@ -38,12 +38,13 @@ use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node};
 
 pub use live::View;
-pub use mcp::is_sha256_hex;
+pub use mcp::{is_sha256_hex, matches_response_id};
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{
     BearerRefusal, SERVER_FLAG, Server, Sessions, apply_default_cache_dir, bearer_refusal,
     parse_mount, take_token_env,
 };
+pub use stdio::SHUTDOWN_GRACE;
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;

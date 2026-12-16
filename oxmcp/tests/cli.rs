@@ -211,6 +211,14 @@ for _ in msgs:
         output: Lines<BufReader<ChildStdout>>,
     }
 
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            self.input.take();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
     impl Proxy {
         fn start(server: &[&str]) -> Self {
             let digest = format!("{:x}", Sha256::digest(TEXT));
@@ -316,21 +324,41 @@ for _ in msgs:
     }
 
     #[test]
-    fn stubborn_server_is_stopped_after_client_eof() {
-        let server = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/mcp_server.py");
-        let mut proxy = Proxy::start(&["python3", server, "--stop-reading"]);
-        proxy.rpc(
-            json!(1),
-            "initialize",
-            json!({"protocolVersion":"2025-11-25"}),
+    fn cancelling_a_string_id_keeps_the_numeric_request() {
+        let mut proxy = Proxy::stub("cancel", "");
+        proxy.rpc(json!(1), "initialize", json!({}));
+        proxy.send(json!(2), "tools/list", json!({}));
+        proxy.write(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"2"}}),
         );
-        proxy.rpc(json!(2), "tools/list", json!({}));
-        proxy.input = None;
-        let started = Instant::now();
-        while proxy.child.try_wait().unwrap().is_none() {
-            assert!(started.elapsed() < Duration::from_secs(15), "defer hung");
-            std::thread::sleep(Duration::from_millis(50));
+        assert!(lists_guide(&proxy.read()));
+    }
+
+    #[test]
+    fn stubborn_server_is_stopped_after_client_eof() {
+        for blocked in [false, true] {
+            let server = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/mcp_server.py");
+            let mut proxy = Proxy::start(&["python3", server, "--stop-reading"]);
+            proxy.rpc(
+                json!(1),
+                "initialize",
+                json!({"protocolVersion":"2025-11-25"}),
+            );
+            proxy.rpc(json!(2), "tools/list", json!({}));
+            if blocked {
+                proxy.send(
+                    json!(3),
+                    "tools/call",
+                    json!({"name":"stub","arguments":{"text":"x".repeat(1024*1024)}}),
+                );
+            }
+            proxy.input = None;
+            let started = Instant::now();
+            while proxy.child.try_wait().unwrap().is_none() {
+                assert!(started.elapsed() < Duration::from_secs(15), "defer hung");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!proxy.child.wait().unwrap().success());
         }
-        assert!(!proxy.child.wait().unwrap().success());
     }
 }

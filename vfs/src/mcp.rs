@@ -781,6 +781,17 @@ pub fn is_sha256_hex(text: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+/// Match a response ID using the same compatibility rule as the MCP transport.
+pub fn matches_response_id(expected: &Value, received: &Value) -> bool {
+    match (
+        serde_json::from_value(expected.clone()),
+        serde_json::from_value(received.clone()),
+    ) {
+        (Ok(a), Ok(b)) => matches_request_id(&a, &b),
+        _ => false,
+    }
+}
+
 fn matches_request_id(expected: &RequestId, received: &RequestId) -> bool {
     expected == received
         || matches!((expected, received),

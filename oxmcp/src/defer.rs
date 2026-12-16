@@ -1,5 +1,6 @@
 // Modified in OxMCP.
 use anyhow::{Context, Result, bail, ensure};
+use oxmcp_vfs::{SHUTDOWN_GRACE, matches_response_id};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -7,14 +8,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::process::{ExitCode, Stdio};
-use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
 const USAGE: &str = "oxmcp defer SHA256 REMINDER -- PROGRAM [ARG ...]";
 const GUIDE: &str = "oxmcp_guide";
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub fn run(args: &[OsString]) -> ExitCode {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
@@ -68,18 +67,16 @@ struct Session {
     settled: u64,
 }
 
-fn same_id(a: &Value, b: &Value) -> bool {
-    // Match rmcp's compatibility with servers that echo numeric IDs as strings.
-    matches!((a, b), (Value::Number(n), Value::String(s)) | (Value::String(s), Value::Number(n))
-        if n.as_i64().is_some_and(|n| s.parse::<i64>() == Ok(n)))
-}
-
 impl Session {
     fn take(&mut self, id: &Value) -> Option<Discovery> {
         if let Some(discovery) = self.pending.remove(id) {
             return Some(discovery);
         }
-        let key = self.pending.keys().find(|key| same_id(key, id))?.clone();
+        let key = self
+            .pending
+            .keys()
+            .find(|key| matches_response_id(key, id))?
+            .clone();
         self.pending.remove(&key)
     }
 
@@ -87,7 +84,7 @@ impl Session {
         let method = message["method"].as_str()?;
         let params = &message["params"];
         if method == "notifications/cancelled" {
-            self.take(&params["requestId"]);
+            self.pending.remove(&params["requestId"]);
             return None;
         }
         let id = message.get("id")?;
@@ -187,12 +184,15 @@ async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<Exi
     let mut replies = BufReader::new(child.stdout.take().context("server stdout")?).lines();
     // A blocking read on the terminal must not keep the runtime alive after the server exits.
     let (tx, mut client) = mpsc::channel(1);
+    // EOF must reach the timer even while a write to the server is blocked.
+    let (closed, eof) = tokio::sync::oneshot::channel();
     std::thread::Builder::new().spawn(move || {
         for line in io::stdin().lock().lines() {
             if tx.blocking_send(line).is_err() {
                 break;
             }
         }
+        let _ = closed.send(());
     })?;
     let session = RefCell::new(Session::default());
     let session_ref = &session;
@@ -222,17 +222,23 @@ async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<Exi
         }
         Ok::<_, anyhow::Error>(())
     };
-    // Drain replies after client EOF. Server EOF ends the session even on an open terminal.
-    tokio::pin!(responses);
-    let mut client_closed = false;
-    tokio::select! {
-        result = requests => { result?; client_closed = true; }
-        result = &mut responses => result?,
-    }
-    // A server that stops reading stdin or keeps running after EOF is stopped.
+    let relay = async {
+        tokio::pin!(responses);
+        tokio::select! {
+            result = requests => { result?; responses.await?; }
+            result = &mut responses => result?,
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::pin!(relay);
+    // One deadline covers draining queued requests, replies and process exit.
+    let drained = tokio::select! {
+        _ = eof => false,
+        result = &mut relay => { result?; true }
+    };
     let finish = async {
-        if client_closed {
-            responses.await?;
+        if !drained {
+            relay.await?;
         }
         Ok::<_, anyhow::Error>(child.wait().await?)
     };
