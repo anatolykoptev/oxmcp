@@ -28,6 +28,7 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 url = "2"
+zeroize = "1"
 windows-sys = "0.61.2"
 # Versions of the published workspace crates: release-please bumps them with the workspace version.
 oxmcp-ioctl = { path = "ioctl", version = "0.4.2" }

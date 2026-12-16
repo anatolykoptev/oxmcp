@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use oxmcp_vfs::SERVER_FLAG;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -29,7 +30,6 @@ const TOKEN_SOURCE: &str = if cfg!(windows) {
 } else {
     "a 0600 token file with --bearer-token-file"
 };
-const SERVER_FLAG: &str = "--server";
 const SERVER_FLAG_NOTE: &str =
     "the value --server cannot be passed: a named mount reads it as the start of the next server";
 
@@ -611,7 +611,10 @@ fn stdio(row: &mut Row, fields: &Map<String, Value>) {
             return;
         }
     }
-    if args.contains(&SERVER_FLAG) {
+    if std::iter::once(command)
+        .chain(args.iter().copied())
+        .any(|part| part == SERVER_FLAG)
+    {
         row.raise(Status::Unsupported, SERVER_FLAG_NOTE);
     }
     note_variables(
@@ -671,6 +674,7 @@ fn http_endpoint(url: &Url) -> Vec<u8> {
         url.host_str().unwrap_or("").as_bytes(),
         &port[..],
         url.path().trim_end_matches('/').as_bytes(),
+        &[u8::from(url.query().is_some())],
         url.query().unwrap_or("").as_bytes(),
     ])
 }

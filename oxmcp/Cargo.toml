@@ -20,7 +20,7 @@ test = false
 serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
-zeroize = "1"
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true

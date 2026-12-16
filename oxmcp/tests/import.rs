@@ -270,6 +270,8 @@ fn what_a_named_mount_cannot_carry_or_would_not_mount_is_not_offered() {
           "twice": { "type": "http", "url": "https://api.example.test/twice",
                      "headers": { "Authorization": "Bearer ${FIRST_TOKEN}", "authorization": "Bearer ${SECOND_TOKEN}" } },
           "--server": { "type": "http", "url": "https://api.example.test/flag" },
+          "executable": { "type": "stdio", "command": "--server" },
+          "emptyquery": { "type": "http", "url": "https://shared.example.test/mcp?" },
           "argument": { "type": "stdio", "command": "tool", "args": ["--server"] },
           "events": { "type": "sse", "url": "https://${HOST_NAME}/sse" },
           "gated": { "type": "http", "url": "https://shared.example.test/mcp", "headersHelper": "helper" },
@@ -287,6 +289,14 @@ fn what_a_named_mount_cannot_carry_or_would_not_mount_is_not_offered() {
     let flag = block(&report, "--server  file 1 (mcp.json)");
     assert_line(flag, "  status: unsupported");
     assert_note(flag, "the value --server cannot be passed");
+
+    let executable = block(&report, "executable  file 1 (mcp.json)");
+    assert_line(executable, "  status: unsupported");
+    assert!(!executable.contains("would mount"));
+    assert_line(
+        block(&report, "emptyquery  file 1 (mcp.json)"),
+        "  status: importable",
+    );
 
     let argument = block(&report, "argument  file 1 (mcp.json)");
     assert_line(argument, "  status: unsupported");
