@@ -1,6 +1,6 @@
 {
   "name": "oxmcp",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Mount MCP servers as a folder: every tool is a shell command, every resource a file",
   "license": "Apache-2.0",
   "repository": {
