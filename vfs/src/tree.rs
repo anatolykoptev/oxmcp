@@ -235,8 +235,37 @@ struct Grown {
     bytes: CatalogBudget,
     nodes: Arc<Mutex<usize>>,
     taken: Mutex<BTreeMap<usize, (usize, usize)>>,
-    // How many servers of the mount read each cache file.
-    files: Mutex<BTreeMap<String, usize>>,
+    files: Mutex<BTreeMap<String, Arc<CacheFile>>>,
+}
+
+/// A server of the mount that reads a cache file. Held weakly: the server owns the collector
+/// that owns this registry.
+pub(crate) trait Reader: Send + Sync {
+    /// Builds the catalog `recording` the way the next mount would for this server, and sets
+    /// aside what it takes. `None` when the mount has no other server to share a budget with.
+    fn reserve(
+        &self,
+        recording: &crate::mcp::Recording,
+    ) -> futures::future::BoxFuture<'_, Result<Option<Growth>>>;
+}
+
+/// The servers of a mount that read one cache file, and the lock that serializes replacing it.
+#[derive(Default)]
+pub(crate) struct CacheFile {
+    pub(crate) publishing: Arc<tokio::sync::Mutex<()>>,
+    readers: Mutex<Vec<std::sync::Weak<dyn Reader>>>,
+}
+
+impl CacheFile {
+    /// The servers that read the file and are still part of the mount.
+    pub(crate) fn readers(&self) -> Vec<Arc<dyn Reader>> {
+        self.readers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
 }
 
 /// Bytes and nodes set aside for one server's changed catalog. Until `commit` the server keeps
@@ -485,25 +514,27 @@ impl Paths {
         })
     }
 
-    /// Records that this server of the mount reads the cache file `file`.
-    pub(crate) fn claim_file(&self, file: &str) {
-        *self
-            .grown
-            .files
-            .lock()
-            .unwrap()
-            .entry(file.to_owned())
-            .or_default() += 1;
+    /// Registers a server that reads the cache file `file` and returns the file's record.
+    pub(crate) fn register(
+        &self,
+        file: &str,
+        reader: std::sync::Weak<dyn Reader>,
+    ) -> Arc<CacheFile> {
+        let mut files = self.grown.files.lock().unwrap();
+        let record = Arc::clone(files.entry(file.to_owned()).or_default());
+        record.readers.lock().unwrap().push(reader);
+        record
     }
 
-    /// Whether more than one server of the mount reads the cache file `file`.
-    pub(crate) fn file_is_shared(&self, file: &str) -> bool {
+    /// What this server has set aside for a changed catalog.
+    #[cfg(test)]
+    pub(crate) fn taken(&self) -> Option<(usize, usize)> {
         self.grown
-            .files
+            .taken
             .lock()
             .unwrap()
-            .get(file)
-            .is_some_and(|readers| *readers > 1)
+            .get(&self.start.index)
+            .copied()
     }
 
     /// Leaves the mount only `bytes` and `nodes` for catalogs that change after it began.
@@ -1305,19 +1336,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_smaller_reservation_is_not_given_away_before_it_commits() {
+    fn a_reservation_keeps_the_larger_of_old_and_new_in_each_limit_until_it_commits() {
         let mount = Paths::for_mount(2, false).unwrap();
         mount[0].leave(20, 20);
         mount[0].reserve_growth(15, 15).unwrap().commit();
 
-        let shrinking = mount[0].reserve_growth(5, 5).unwrap();
-        assert!(mount[1].reserve_growth(15, 15).is_err());
-        // A failed write puts the old entry back, and the other server still finds it held.
-        drop(shrinking);
-        assert!(mount[1].reserve_growth(15, 15).is_err());
+        // Bytes shrink while nodes grow.
+        let changing = mount[0].reserve_growth(5, 18).unwrap();
+        // 15 bytes and 18 nodes are still held: 5 and 2 are left.
+        assert!(mount[1].reserve_growth(6, 1).is_err());
+        assert!(mount[1].reserve_growth(1, 3).is_err());
+        drop(changing);
 
-        mount[0].reserve_growth(5, 5).unwrap().commit();
-        mount[1].reserve_growth(15, 15).unwrap().commit();
+        // The old entry is back, not the intermediate one: exactly 5 and 5 are left.
+        assert_eq!(mount[0].taken(), Some((15, 15)));
+        assert!(mount[1].reserve_growth(6, 5).is_err());
+        assert!(mount[1].reserve_growth(5, 6).is_err());
+        mount[1].reserve_growth(5, 5).unwrap().commit();
+
+        // Committing is what lowers it.
+        mount[0].reserve_growth(5, 15).unwrap().commit();
+        assert_eq!(mount[0].taken(), Some((5, 15)));
     }
 
     #[test]
