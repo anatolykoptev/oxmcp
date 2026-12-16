@@ -22,6 +22,19 @@ pub(crate) const DESCRIPTION: &str = "user.mcp.description";
 pub(crate) const FRONTMATTER: &str = "user.mcp.frontmatter";
 pub(crate) const NAMESPACES: [&str; 3] = ["tools", "resources", "skills"];
 
+impl NamingPolicy {
+    /// Whether a named server needs the ~server- prefix at the mount root.
+    pub fn reserves_server_name(self, name: &str) -> bool {
+        match self {
+            Self::Posix => NAMESPACES.contains(&name) || matches!(name, "search" | "status"),
+            Self::Windows => NAMESPACES
+                .iter()
+                .chain(&["search.exe", "status"])
+                .any(|fixed| fixed.eq_ignore_ascii_case(name)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Resource {
     pub(crate) uri: String,
@@ -703,10 +716,7 @@ impl Tree {
             ensure!(!name.is_empty(), "server name cannot be empty");
             let (label, directory) = published.get(server).cloned().unwrap_or_else(|| {
                 let label = component(&name);
-                let directory = if NAMESPACES.contains(&name.as_str())
-                    || name == "search"
-                    || name == "status"
-                {
+                let directory = if NamingPolicy::Posix.reserves_server_name(&name) {
                     format!("~server-{name}")
                 } else {
                     label.clone()

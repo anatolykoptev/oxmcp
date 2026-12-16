@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 
-use super::NAMESPACES;
+use crate::NamingPolicy;
 
 pub(super) const MAX_PATH: usize = 200;
 pub(super) const MAX_COMPONENT: usize = 255;
@@ -162,11 +162,7 @@ pub(super) fn servers<'a>(
         .into_iter()
         .map(|name| {
             let label = component(name, MAX_SERVER);
-            let directory = if NAMESPACES
-                .iter()
-                .chain(&["search.exe", "status"])
-                .any(|fixed| fixed.eq_ignore_ascii_case(&label))
-            {
+            let directory = if NamingPolicy::Windows.reserves_server_name(&label) {
                 format!("~server-{label}")
             } else {
                 label.clone()

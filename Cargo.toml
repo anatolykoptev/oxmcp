@@ -6,11 +6,10 @@ exclude = ["third_party/nfs3_server"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/anatolykoptev/oxmcp"
-homepage = "https://github.com/anatolykoptev/oxmcp"
 keywords = ["mcp", "filesystem", "fuse", "nfs", "agents"]
 categories = ["command-line-utilities", "filesystem"]
 
@@ -28,11 +27,12 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 url = "2"
+zeroize = "1"
 windows-sys = "0.61.2"
 # Versions of the published workspace crates: release-please bumps them with the workspace version.
-oxmcp-ioctl = { path = "ioctl", version = "0.4.2" }
-oxmcp-tool = { path = ".", version = "0.4.2" }
-oxmcp-vfs = { path = "vfs", version = "0.4.2" }
+oxmcp-ioctl = { path = "ioctl", version = "0.4.3" }
+oxmcp-tool = { path = ".", version = "0.4.3" }
+oxmcp-vfs = { path = "vfs", version = "0.4.3" }
 
 [package]
 name = "oxmcp-tool"
@@ -40,7 +40,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"

@@ -186,8 +186,8 @@ Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details:
 | `--server NAME URI` | Mounts several servers in one mount; each gets a directory `NAME/`. |
 | `--command PROGRAM [ARGS...]` | Starts a local server for a `stdio://` URI in the named form. The single-server form is `stdio:// MOUNTPOINT -- PROGRAM [ARGS...]`. |
 | `--resource URI` | Mounts a concrete resource from a template or an unlisted URI. |
-| `--request-timeout SECONDS` | Deadline for each resource read and tool call. Default 5, at most 3600. Also settable per named server. |
-| `--cache-dir DIR` | Stores each server's catalog under DIR; a server that fails to start is mounted from its cache. Without it the mount uses the operating system's cache directory. |
+| `--request-timeout SECONDS` | Deadline for each resource read and tool call, including the wait for a server to start on its first use. Default 5, at most 3600. Also settable per named server. |
+| `--cache-dir DIR` | Stores each server's catalog under DIR. A server with a cached catalog mounts from it without starting and starts on its first tool call or resource read. Without it the mount uses the operating system's cache directory. |
 | `--bearer-token-file PATH` | Reads an HTTP server's token from a private file on every request (Linux, macOS). |
 | `--bearer-token-command PROGRAM` | Gets the token from a program, refreshed on expiry and after HTTP 401. |
 | `--bearer-token-env VAR` | Reads the token from an environment variable (named form). Without any token option, a single server uses `OXMCP_BEARER_TOKEN`. |
@@ -224,6 +224,7 @@ The [issue list](https://github.com/anatolykoptev/oxmcp/issues?q=is%3Aissue+is%3
 - [macOS](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md): the NFS design, limits and tool calls.
 - [Windows](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md): WinFsp mount, naming, limits.
 - [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md): token sources, filters, the call policy, what is not confined.
+- [Import preview](https://github.com/anatolykoptev/oxmcp/blob/main/docs/import.md): what `oxmcp import claude-code` prints for a Claude Code config file.
 - [Changes from upstream](https://github.com/anatolykoptev/oxmcp/blob/main/docs/changes-from-upstream.md) and [Licenses](https://github.com/anatolykoptev/oxmcp/blob/main/docs/licenses.md).
 - [Contributing](https://github.com/anatolykoptev/oxmcp/blob/main/CONTRIBUTING.md) and the [full index](https://github.com/anatolykoptev/oxmcp/blob/main/docs/INDEX.md).
 

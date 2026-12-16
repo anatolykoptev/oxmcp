@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "fuser",
@@ -1018,16 +1018,19 @@ dependencies = [
  "oxmcp-tool",
  "oxmcp-vfs",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "url",
  "windows",
  "windows-sys 0.61.2",
  "winfsp",
+ "zeroize",
 ]
 
 [[package]]
 name = "oxmcp-ioctl"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1051,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-tool"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "oxmcp-ioctl",
@@ -1062,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-vfs"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1086,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-virtiofs"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "fuse-backend-rs",

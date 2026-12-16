@@ -138,7 +138,9 @@ impl RunningMount {
         fs::create_dir(&runtime_base)?;
         let child = Command::new(ADAPTER)
             .env("TMPDIR", &runtime_base)
-            .args(["mount", "stdio://"])
+            .args(["mount", "--cache-dir"])
+            .arg(work.join("cache"))
+            .arg("stdio://")
             .arg(target)
             .args(["--", "python3"])
             .arg(fixture)
@@ -413,7 +415,9 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
     let rejected = run_command(
         Command::new(ADAPTER)
-            .args(["mount", "stdio://"])
+            .args(["mount", "--cache-dir"])
+            .arg(work.join("replace-cache"))
+            .arg("stdio://")
             .arg(&replacement)
             .args([
                 "--",
@@ -439,6 +443,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         ("rename-created", false),
         ("rename-held", true),
         ("case", true),
+        ("warm", false),
     ] {
         let dir = work.join(test);
         fs::create_dir(&dir)?;
@@ -584,6 +589,47 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 eventually(Duration::from_secs(5), || Ok(fixture.is_file()))?;
                 let ps = run_command(Command::new("/bin/ps").args(["-p", &pid.to_string()]))?;
                 assert!(!ps.status.success(), "daemon process remains");
+                continue;
+            }
+            "warm" => {
+                let running = |marker: &Path| -> Result<bool> {
+                    let ps = run_command(Command::new("/bin/ps").args(["-ax", "-o", "command="]))?;
+                    // The mount daemon's own command line carries the marker too.
+                    Ok(stdout(&ps)?.lines().any(|line| {
+                        line.contains(marker.to_str().unwrap()) && !line.contains(ADAPTER)
+                    }))
+                };
+                // The first mount is cold: it starts the server and records its catalog.
+                ensure!(
+                    running(&mount.exit_marker)?,
+                    "a cold mount starts its server"
+                );
+                stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
+                mount.wait_clean()?;
+                for _ in 0..2 {
+                    fs::remove_dir_all(dir.join("parent"))?;
+                    fs::remove_dir_all(dir.join("runtime"))?;
+                    fs::remove_file(dir.join("exited"))?;
+                    let mut warm = RunningMount::start(&dir, false, false)?;
+                    let status = fs::read_to_string(warm.root.join("status"))?;
+                    ensure!(status.starts_with("-\tcold\t"), "{status:?}");
+                    ensure!(warm.root.join("tools/do_stuff").is_file());
+                    ensure!(
+                        !running(&warm.exit_marker)?,
+                        "a warm mount starts no server"
+                    );
+                    let called = warm.run("tools/do_stuff", &[r#"{"foo":2}"#])?;
+                    assert_eq!(
+                        serde_json::from_str::<Value>(stdout(&called)?)?,
+                        json!({"foo": 2})
+                    );
+                    ensure!(
+                        running(&warm.exit_marker)?,
+                        "the first call starts the server"
+                    );
+                    stdout(&run_command(Command::new("/sbin/umount").arg(&warm.root))?)?;
+                    warm.wait_clean()?;
+                }
                 continue;
             }
             _ => {
