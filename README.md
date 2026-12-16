@@ -67,7 +67,7 @@ That is about 60x fewer tokens than a client that loads every schema up front. A
 
 ## Features
 
-- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; `--spill=false` prints it whole; `--pretty` indents JSON output.
+- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; Image and audio data in a result is saved to files and the printed JSON carries their path and size. `--spill=false` prints a result whole; `--pretty` indents JSON output. A tool error that holds only text prints that text on stderr.
 - **Resources and skills are files.** `cat`, `grep` and your editor read them. `~/mcp/search 'streaming'` finds tools and resources by name or description.
 - **Many servers, one mount.** `--server NAME URI` gives each server its own directory. HTTP and `stdio://` servers mix freely.
 - **Three bearer-token sources.** A file that is re-read on every request, so a rotated token needs no remount; a program; or an environment variable.
@@ -213,7 +213,6 @@ Planned, not in the current release. Each item is an open issue.
 - [Mount the healthy servers when one fails to start](https://github.com/anatolykoptev/oxmcp/issues/26)
 - [Start servers on first call and cache the catalog](https://github.com/anatolykoptev/oxmcp/issues/27)
 - [Ranked multi-word search with descriptions and a shorter `--help`](https://github.com/anatolykoptev/oxmcp/issues/28)
-- [Spill large and binary tool results to files](https://github.com/anatolykoptev/oxmcp/issues/29)
 - [Follow `tools/list_changed` without a remount](https://github.com/anatolykoptev/oxmcp/issues/30)
 - [OAuth for remote servers and import of server definitions from client config](https://github.com/anatolykoptev/oxmcp/issues/32)
 

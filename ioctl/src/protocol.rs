@@ -316,26 +316,11 @@ fn media_extension(mime: &str) -> &'static str {
     }
 }
 
-fn write_media_file(index: usize, extension: &str, data: &[u8]) -> Result<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!(
-        "oxmcp-result-{}-{index}.{extension}",
-        std::process::id()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(&path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(data)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
-}
-
 // Replace a content array's large image and audio blocks by their file path and
 // size. A content array is a JSON array whose every element is an object with a
-// string "type"; any other value is left alone. Returns whether a block was replaced.
+// string "type"; any other value is left alone. Every block is decoded before
+// the first file is written, so a bad block leaves no file behind. Returns
+// whether a block was replaced.
 fn spill_media_blocks(result: &mut Value) -> Result<bool> {
     let Some(items) = result.as_array_mut() else {
         return Ok(false);
@@ -346,13 +331,10 @@ fn spill_media_blocks(result: &mut Value) -> Result<bool> {
     {
         return Ok(false);
     }
-    let mut replaced = false;
-    for (index, item) in items.iter_mut().enumerate() {
-        let kind = item
-            .get("type")
-            .and_then(Value::as_str)
-            .expect("every element carries a string type");
-        if kind != "image" && kind != "audio" {
+    let mut decoded = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let kind = item.get("type").and_then(Value::as_str);
+        if kind != Some("image") && kind != Some("audio") {
             continue;
         }
         let Some(mime) = item.get("mimeType").and_then(Value::as_str) else {
@@ -367,16 +349,20 @@ fn spill_media_blocks(result: &mut Value) -> Result<bool> {
         let bytes = STANDARD
             .decode(data)
             .with_context(|| format!("decoding the base64 data of content block {index}"))?;
-        let path = write_media_file(index, media_extension(mime), &bytes)?;
-        let block = item
+        decoded.push((index, media_extension(mime), bytes));
+    }
+    for (index, extension, bytes) in &decoded {
+        let (path, mut file) = create_spill_file(extension)?;
+        file.write_all(bytes)
+            .with_context(|| format!("writing {}", path.display()))?;
+        let block = items[*index]
             .as_object_mut()
             .expect("an element with a string type key is an object");
         block.remove("data");
         block.insert("path".into(), Value::String(path.display().to_string()));
         block.insert("bytes".into(), Value::from(bytes.len()));
-        replaced = true;
     }
-    Ok(replaced)
+    Ok(!decoded.is_empty())
 }
 
 // The text of a failed result whose content is only unannotated text blocks and
@@ -718,7 +704,7 @@ mod tests {
             {"type": "image", "mimeType": "image/png", "data": encoded},
         ]))
         .unwrap();
-        let path = temp.join(format!("oxmcp-result-{pid}-1.png"));
+        let path = temp.join(format!("oxmcp-result-{pid}-0.png"));
 
         let mut out = Vec::new();
         assert!(
@@ -787,9 +773,51 @@ mod tests {
         assert_eq!(out, [input.as_slice(), b"\n"].concat());
         assert!(!path.exists());
 
-        // Invalid base64 fails with the block index.
+        // The indented format spills the same way.
+        let mut out = Vec::new();
+        assert!(
+            write_result(&input, true, true, RUN_SUCCEEDED, &mut out, std::io::sink()).unwrap()
+        );
+        let printed: Value = serde_json::from_slice(&out).unwrap();
+        assert!(printed[1].get("data").is_none());
+        assert_eq!(printed[1]["bytes"], 2000);
+        assert_eq!(printed[1]["path"].as_str(), Some(path.to_str().unwrap()));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        std::fs::remove_file(&path).unwrap();
+
+        // A name left by an earlier helper is skipped, and each block gets its extension.
+        let taken = temp.join(format!("oxmcp-result-{pid}-0.wav"));
+        std::fs::write(&taken, b"old").unwrap();
+        let two = serde_json::to_vec(&serde_json::json!([
+            {"type": "audio", "mimeType": "audio/wav", "data": encoded},
+            {"type": "audio", "mimeType": "audio/wav", "data": encoded},
+            {"type": "image", "mimeType": "image/jpeg", "data": encoded},
+        ]))
+        .unwrap();
+        let mut out = Vec::new();
+        write_result(&two, false, true, RUN_SUCCEEDED, &mut out, std::io::sink()).unwrap();
+        let printed: Value = serde_json::from_slice(&out).unwrap();
+        let paths: Vec<_> = (0..3)
+            .map(|i| std::path::PathBuf::from(printed[i]["path"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                temp.join(format!("oxmcp-result-{pid}-1.wav")),
+                temp.join(format!("oxmcp-result-{pid}-2.wav")),
+                temp.join(format!("oxmcp-result-{pid}-0.jpg")),
+            ]
+        );
+        assert_eq!(std::fs::read(&taken).unwrap(), b"old");
+        for spilled in &paths {
+            assert_eq!(std::fs::read(spilled).unwrap(), data);
+            std::fs::remove_file(spilled).unwrap();
+        }
+        std::fs::remove_file(&taken).unwrap();
+
+        // Invalid base64 fails with the block index and leaves no file behind.
         let bad = serde_json::to_vec(&serde_json::json!([
-            {"type": "text", "text": "a"},
+            {"type": "image", "mimeType": "image/png", "data": encoded},
             {"type": "audio", "mimeType": "audio/wav", "data": "!".repeat(1025)},
         ]))
         .unwrap();
@@ -803,6 +831,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("content block 1"));
+        assert!(!path.exists());
+        assert!(!temp.join(format!("oxmcp-result-{pid}-0.wav")).exists());
     }
 
     #[test]
