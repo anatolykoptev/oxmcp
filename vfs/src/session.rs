@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,11 +13,12 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::catalog_cache;
+use crate::recovery::{self, Access, Attempt};
 use crate::supervisor::{Link, Phase, Snapshot, Supervisor};
 use crate::tool_filter::ToolFilter;
 use crate::{
-    DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
-    report, tree,
+    DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, Refusal, ToolForm, Vfs, credential,
+    mcp, policy, report, tree,
 };
 
 /// The single-server default token, read from the mounting process's environment.
@@ -681,6 +682,7 @@ struct Started {
     tree: tree::Tree,
     name: Option<String>,
     supervisor: Arc<Supervisor<Live>>,
+    retry: Option<Retry>,
 }
 
 /// A startup stopped by a cancel signal: not a server failure, so nothing is reported for it.
@@ -842,6 +844,7 @@ async fn start_server(
                     tree,
                     name,
                     supervisor: supervise(connector, Ok(None)),
+                    retry: None,
                 });
             }
             Err(replay_error) => {
@@ -853,31 +856,109 @@ async fn start_server(
         }
     }
     let live = paths.reservation();
-    let (tree, initial) = match connect_server(&connector, &mut cancelled, tools, paths).await {
-        Ok((tree, session, recording)) => {
-            if let Some(cache) = &cache
-                && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
-            {
-                report(format_args!(
-                    "catalog cache: could not store the recording for {label}: {error:#}"
-                ));
+    let template = (naming == NamingPolicy::Posix).then(|| paths.for_replay());
+    let (tree, initial, retry) =
+        match connect_server(&connector, &mut cancelled, tools, paths).await {
+            Ok((tree, session, recording)) => {
+                store_recording(cache.as_ref(), &label, &recording);
+                (tree, Ok(Some(Live::new(label, session))), None)
             }
-            (tree, Ok(Some(Live::new(label, session))))
-        }
-        Err(error) => {
-            let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
-            if error.downcast_ref::<StartupCancelled>().is_none() {
-                report(format_args!("{text}"));
+            Err(error) => {
+                let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
+                if error.downcast_ref::<StartupCancelled>().is_none() {
+                    report(format_args!("{text}"));
+                }
+                live.release();
+                let retry = template.map(|paths| Retry {
+                    connector: Arc::clone(&connector),
+                    paths,
+                    cache,
+                    access: Arc::default(),
+                });
+                (tree::Tree::empty(bytes, naming)?, Err(text), retry)
             }
-            live.release();
-            (tree::Tree::empty(bytes, naming)?, Err(text))
-        }
-    };
+        };
     Ok(Started {
         tree,
         name,
         supervisor: supervise(connector, initial),
+        retry,
     })
+}
+
+fn store_recording(cache: Option<&Cache>, label: &str, recording: &mcp::Recording) {
+    if let Some(cache) = cache
+        && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, recording)
+    {
+        report(format_args!(
+            "catalog cache: could not store the recording for {label}: {error:#}"
+        ));
+    }
+}
+
+/// What the background retry of a failed server's discovery needs. The paths collector is a
+/// template: each attempt takes a fresh one that draws on the mount's shared budgets.
+pub(crate) struct Retry {
+    connector: Arc<Connector>,
+    paths: tree::Paths,
+    cache: Option<Cache>,
+    pub(crate) access: Arc<Access>,
+}
+
+// A successful attempt installs the catalog it found and hands the connected session to the
+// supervisor, so the server is ready without a second connection. Only discovery runs again;
+// no tool call is ever sent twice.
+async fn rediscover(
+    retry: &Retry,
+    server: usize,
+    vfs: &Weak<Vfs>,
+    tools: &ToolForm,
+    cancelled: &mut watch::Receiver<()>,
+) -> Attempt {
+    let connector = &retry.connector;
+    let label = connector.label();
+    let paths = retry.paths.for_replay();
+    let reservation = paths.reservation();
+    let (tree, session, recording) = match connect_server(connector, cancelled, tools, paths).await
+    {
+        Ok(found) => found,
+        Err(error) => {
+            reservation.release();
+            if error.downcast_ref::<StartupCancelled>().is_some() {
+                return Attempt::Cancelled;
+            }
+            return Attempt::Failed(redact_endpoint(format!("{error:#}"), &connector.server.uri));
+        }
+    };
+    let live = Live::new(label.clone(), session);
+    let Some(vfs) = vfs.upgrade() else {
+        reservation.release();
+        stop_link(&live).await;
+        return Attempt::Cancelled;
+    };
+    match vfs.install(server, tree, tools, live) {
+        Ok(()) => {
+            store_recording(retry.cache.as_ref(), &label, &recording);
+            report(format_args!("{label}: discovery succeeded after a retry"));
+            Attempt::Done
+        }
+        Err(Refusal::ShuttingDown(live)) => {
+            reservation.release();
+            stop_link(&live).await;
+            Attempt::Cancelled
+        }
+        Err(Refusal::Graft(live, error)) => {
+            reservation.release();
+            stop_link(&live).await;
+            Attempt::Failed(format!("adding the catalog of {label}: {error:#}"))
+        }
+    }
+}
+
+async fn stop_link(live: &Live) {
+    if let Err(error) = live.stop().await {
+        report(format_args!("{error}"));
+    }
 }
 
 async fn connect_server(
@@ -925,14 +1006,57 @@ async fn connect_server(
 }
 
 /// Keeps the supervisors of a mounted VFS: each one starts its MCP server on first use and
-/// stops it at shutdown.
+/// stops it at shutdown. It also runs the background retries of the servers that failed at
+/// mount.
 pub struct Sessions {
     pub(crate) supervisors: Vec<Arc<Supervisor<Live>>>,
+    cancel: watch::Sender<()>,
+    retries: JoinSet<()>,
 }
 
 impl Sessions {
-    pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.supervisors).await
+    fn new(supervisors: Vec<Arc<Supervisor<Live>>>) -> Self {
+        Self {
+            supervisors,
+            cancel: watch::channel(()).0,
+            retries: JoinSet::new(),
+        }
+    }
+
+    /// Retry each failed server's discovery in the background until it succeeds or the mount
+    /// shuts down. Dropping the sessions ends the retries too.
+    pub(crate) fn retry(&mut self, vfs: &Arc<Vfs>, tools: &ToolForm, retries: Vec<Option<Retry>>) {
+        for (server, retry) in retries.into_iter().enumerate() {
+            let Some(retry) = retry else { continue };
+            let supervisor = Arc::clone(&self.supervisors[server]);
+            let vfs = Arc::downgrade(vfs);
+            let tools = tools.clone();
+            let cancelled = self.cancel.subscribe();
+            let retry = Arc::new(retry);
+            let access = Arc::clone(&retry.access);
+            let attempt = {
+                let cancelled = cancelled.clone();
+                move || -> BoxFuture<'static, Attempt> {
+                    let retry = Arc::clone(&retry);
+                    let vfs = vfs.clone();
+                    let tools = tools.clone();
+                    let mut cancelled = cancelled.clone();
+                    Box::pin(async move {
+                        rediscover(&retry, server, &vfs, &tools, &mut cancelled).await
+                    })
+                }
+            };
+            recovery::spawn(&mut self.retries, supervisor, access, cancelled, attempt);
+        }
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.cancel.send_replace(());
+        let mut stopped = Ok(());
+        while let Some(result) = self.retries.join_next().await {
+            stopped = stopped.and(result.map_err(anyhow::Error::from));
+        }
+        stopped.and(stop_servers(self.supervisors).await)
     }
 }
 
@@ -952,11 +1076,12 @@ async fn stop_servers(servers: Vec<Arc<Supervisor<Live>>>) -> Result<()> {
     stopped.context("closing MCP sessions")
 }
 
-/// The catalog, sessions and names of a started mount.
+/// The catalog, sessions and names of a started mount, with the servers that failed to start.
 pub(crate) struct Mounted {
     pub(crate) tree: tree::Tree,
     pub(crate) sessions: Sessions,
     pub(crate) names: Vec<Option<String>>,
+    pub(crate) retries: Vec<Option<Retry>>,
 }
 
 pub(crate) async fn start_servers(
@@ -1030,10 +1155,12 @@ pub(crate) async fn start_servers(
     let mut catalogs = Vec::with_capacity(started.len());
     let mut supervisors = Vec::with_capacity(started.len());
     let mut names = Vec::with_capacity(started.len());
+    let mut retries = Vec::with_capacity(started.len());
     for (_, server) in started {
         catalogs.push((server.name.clone(), server.tree));
         supervisors.push(server.supervisor);
         names.push(server.name);
+        retries.push(server.retry);
     }
     let tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
         Ok(catalogs.pop().unwrap().1)
@@ -1053,8 +1180,9 @@ pub(crate) async fn start_servers(
     match tree {
         Ok(tree) => Ok(Some(Mounted {
             tree,
-            sessions: Sessions { supervisors },
+            sessions: Sessions::new(supervisors),
             names,
+            retries,
         })),
         Err(error) => {
             // The tree error is the one that surfaces; a failed stop adds nothing to it.
@@ -1095,11 +1223,17 @@ pub(crate) fn render_status<'a>(
     let mut out = String::new();
     for (name, snapshot) in servers {
         let (state, detail) = match (snapshot.phase, snapshot.failure.as_deref()) {
-            (Phase::Running, _) => ("ready", ""),
-            (Phase::Starting, _) => ("starting", ""),
-            (Phase::Stopping, _) => ("stopping", ""),
-            (Phase::Stopped, Some(detail)) => ("failed", detail),
-            (Phase::Stopped, None) => ("cold", ""),
+            (Phase::Running, _) => ("ready", String::new()),
+            (Phase::Starting, _) => ("starting", String::new()),
+            (Phase::Stopping, _) => ("stopping", String::new()),
+            (Phase::Stopped, Some(detail)) => (
+                "failed",
+                match snapshot.retry {
+                    Some(retry) => format!("{detail} (next retry {})", rfc3339(retry)),
+                    None => detail.to_owned(),
+                },
+            ),
+            (Phase::Stopped, None) => ("cold", String::new()),
         };
         let detail = detail.replace(['\t', '\n'], " ");
         out.push_str(&format!(
@@ -1170,6 +1304,7 @@ mod tests {
             phase: Phase::Stopped,
             since: SystemTime::UNIX_EPOCH,
             failure: Some("x\ty\nz".into()),
+            retry: None,
         };
         assert_eq!(
             String::from_utf8(render_status([(Some("a\tb\nc"), snapshot)])).unwrap(),
@@ -2471,6 +2606,47 @@ mod tests {
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         let empty_cost = before - probe.remaining();
         assert_eq!(bytes.remaining(), before - empty_cost);
+    }
+
+    #[tokio::test]
+    async fn failed_retries_keep_none_of_their_catalog_charges() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = vec![
+            OsString::from("/mnt"),
+            OsString::from("--server"),
+            OsString::from("a"),
+            OsString::from("stdio://"),
+            OsString::from("--command"),
+            OsString::from(python),
+            script.into_os_string(),
+            OsString::from("--fail-tools-page-2"),
+        ];
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let server = servers.pop().unwrap();
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let bytes = paths.bytes.clone();
+        let tools = ToolForm::bash("oxmcp-tool");
+        let (_cancel, cancelled) = watch::channel(());
+        let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+            .await
+            .unwrap();
+        let retry = started.retry.expect("a failed server has a retry");
+        let (bytes_left, nodes_left) = (
+            bytes.remaining(),
+            retry.paths.reservation().remaining_nodes(),
+        );
+        for _ in 0..2 {
+            let mut cancelled = cancelled.clone();
+            let Attempt::Failed(error) =
+                rediscover(&retry, 0, &Weak::new(), &tools, &mut cancelled).await
+            else {
+                panic!("the server fails its discovery every time");
+            };
+            assert!(error.contains("tools page 2"), "{error}");
+            assert_eq!(bytes.remaining(), bytes_left);
+            assert_eq!(retry.paths.reservation().remaining_nodes(), nodes_left);
+        }
     }
 
     // Mutation: drop the `replayed.release()` call in `start_server` -> this goes RED.

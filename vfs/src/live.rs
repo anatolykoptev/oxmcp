@@ -1,7 +1,9 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+use anyhow::Result;
 
 use crate::tree::{Kind, Node, Tree};
-use crate::{DirEntry, FileKind, FsError, InodeKind};
+use crate::{DirEntry, FileKind, FsError, InodeKind, ToolForm};
 
 /// One immutable catalog. Everything a filesystem call answers comes from exactly one of these.
 ///
@@ -30,6 +32,20 @@ impl View {
     /// When this catalog was built: the modification time of every directory and of `search`.
     pub(crate) fn modified(&self) -> SystemTime {
         self.modified
+    }
+
+    /// The next generation, with a failed server's discovered catalog below its directory.
+    pub(crate) fn grafted(&self, server: usize, source: Tree, tools: &ToolForm) -> Result<Self> {
+        Ok(Self {
+            tree: self.tree.graft(server, source, tools)?,
+            number: self.number + 1,
+            modified: SystemTime::now().max(self.modified + Duration::from_nanos(1)),
+        })
+    }
+
+    /// The directory inode of a server: the mount root unless the mount merges several servers.
+    pub(crate) fn server_root(&self, server: usize) -> u64 {
+        self.tree.server_root(server)
     }
 
     /// The one door from `lib.rs` to the tree, for the methods that also need the handle table.

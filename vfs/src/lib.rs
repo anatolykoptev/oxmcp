@@ -10,6 +10,7 @@ mod http;
 mod live;
 mod mcp;
 mod policy;
+mod recovery;
 mod search;
 mod session;
 mod stdio;
@@ -35,6 +36,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::cache::{Cache, FetchTime};
+use crate::recovery::Access;
 use crate::tree::{Kind, MIME, Node};
 
 pub use live::View;
@@ -205,6 +207,10 @@ pub struct MountOptions {
     pub request_timeout: Duration,
     pub naming: NamingPolicy,
     pub tools: ToolForm,
+    /// Retry a server that failed at mount in the background and add its catalog to the
+    /// mounted tree. Set it only for an adapter that takes a fresh [`Vfs::view`] for every
+    /// request and can show a catalog that appears later. It has no effect with Windows names.
+    pub retry_failed: bool,
 }
 
 impl MountOptions {
@@ -214,6 +220,7 @@ impl MountOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             naming: NamingPolicy::Posix,
             tools: ToolForm::bash(helper),
+            retry_failed: false,
         }
     }
 
@@ -223,6 +230,7 @@ impl MountOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             naming: NamingPolicy::Windows,
             tools: ToolForm::Executable(image),
+            retry_failed: false,
         }
     }
 }
@@ -363,10 +371,22 @@ impl Drop for InvalidateAfterTool<'_> {
     }
 }
 
-/// An MCP namespace with live clients, cached resource reads and open handles.
+/// Why a recovered server's catalog was not installed. Both carry the connected session back
+/// for the caller to close.
+pub(crate) enum Refusal {
+    ShuttingDown(Arc<session::Live>),
+    Graft(Arc<session::Live>, anyhow::Error),
+}
+
+/// An MCP namespace with live clients, cached resource reads and open handles. A server that
+/// failed at mount gains its catalog when a background retry discovers it.
 pub struct Vfs {
     catalog: watch::Sender<Arc<View>>,
+    publishing: Mutex<()>,
     supervisors: Vec<Arc<supervisor::Supervisor<session::Live>>>,
+    // The directory inode of each server, and the retry that a first access to it moves forward.
+    roots: Vec<u64>,
+    accesses: Vec<Option<Arc<Access>>>,
     request_timeouts: Vec<Duration>,
     names: Vec<Option<String>>,
     handles: Mutex<Handles>,
@@ -428,17 +448,33 @@ impl Vfs {
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
         let policy = session::command_policy(&servers);
+        let tools = options.tools.clone();
         let Some(session::Mounted {
             tree,
-            sessions,
+            mut sessions,
             names,
+            retries,
         }) = session::start_servers(servers, options.naming, options.tools, stop).await?
         else {
             return Ok(None);
         };
+        let retries = if options.retry_failed {
+            retries
+        } else {
+            retries.into_iter().map(|_| None).collect()
+        };
         let mounted = SystemTime::now();
-        let vfs = Self {
-            catalog: watch::channel(Arc::new(View::new(tree, mounted))).0,
+        let view = View::new(tree, mounted);
+        let vfs = Arc::new(Self {
+            roots: (0..names.len())
+                .map(|server| view.server_root(server))
+                .collect(),
+            accesses: retries
+                .iter()
+                .map(|retry| retry.as_ref().map(|retry| Arc::clone(&retry.access)))
+                .collect(),
+            catalog: watch::channel(Arc::new(view)).0,
+            publishing: Mutex::new(()),
             supervisors: sessions.supervisors.clone(),
             request_timeouts: timeouts,
             names,
@@ -447,8 +483,42 @@ impl Vfs {
             policy,
             next: AtomicU64::new(1),
             mounted,
+        });
+        sessions.retry(&vfs, &tools, retries);
+        Ok(Some((vfs, sessions)))
+    }
+
+    /// Adds the catalog a failed server has discovered, and hands its connected session to the
+    /// supervisor. The two happen together, so a tool never shows without a session to call.
+    pub(crate) fn install(
+        &self,
+        server: usize,
+        source: tree::Tree,
+        tools: &ToolForm,
+        live: Arc<session::Live>,
+    ) -> Result<(), Refusal> {
+        // One publisher at a time, so no catalog is built from a view another one replaces.
+        let _publishing = self.publishing.lock().unwrap();
+        let next = match self.view().grafted(server, source, tools) {
+            Ok(next) => next,
+            Err(error) => return Err(Refusal::Graft(live, error)),
         };
-        Ok(Some((Arc::new(vfs), sessions)))
+        self.supervisors[server]
+            .adopt(live)
+            .map_err(Refusal::ShuttingDown)?;
+        self.catalog.send_replace(Arc::new(next));
+        Ok(())
+    }
+
+    /// The first access to a failed server's directory moves its next retry forward.
+    fn touch(&self, ino: u64) {
+        for (root, access) in self.roots.iter().zip(&self.accesses) {
+            if *root == ino
+                && let Some(access) = access
+            {
+                access.touch();
+            }
+        }
     }
 
     /// Leases the server's link within its request timeout and returns what is left of that
@@ -487,6 +557,11 @@ impl Vfs {
         self.catalog.borrow().clone()
     }
 
+    #[cfg(test)]
+    fn watch_view(&self) -> watch::Receiver<Arc<View>> {
+        self.catalog.subscribe()
+    }
+
     /// Return the server's request timeout for content fetched over MCP.
     #[cfg(target_os = "macos")]
     pub fn fetch_request_timeout(
@@ -506,6 +581,7 @@ impl Vfs {
         if FileKind::of(dir) != FileKind::Directory {
             return Err(FsError::NotDirectory);
         }
+        self.touch(parent);
         let ino = match name.to_str() {
             Some(".") => parent,
             Some("..") => dir.parent,
@@ -517,6 +593,7 @@ impl Vfs {
 
     pub fn attr(&self, view: &View, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
         let node = view.node(ino)?;
+        self.touch(ino);
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, view.modified()),
             Kind::Tool(tool) => (0o500, tool.executable.image.len() as u64, self.mounted),
@@ -1223,6 +1300,260 @@ mod tests {
             failed[3].starts_with("connecting to MCP server: "),
             "{failed:?}"
         );
+        sessions.shutdown().await.unwrap();
+    }
+
+    fn retrying() -> MountOptions {
+        let mut options = MountOptions::posix("oxmcp-tool");
+        options.retry_failed = true;
+        options
+    }
+
+    // A stdio fixture that exits 1 the first time it starts and serves the second time.
+    fn refusing_once(marker: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let script =
+            "if [ ! -e \"$1\" ]; then : > \"$1\"; exit 1; fi; exec python3 \"$2\" --modern";
+        [
+            OsStr::new("stdio://"),
+            OsStr::new("--command"),
+            OsStr::new("sh"),
+            OsStr::new("-c"),
+            OsStr::new(script),
+            OsStr::new("sh"),
+            marker.as_os_str(),
+            fixture.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
+    async fn next_view(changes: &mut watch::Receiver<Arc<View>>, number: u64) -> Arc<View> {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            changes.wait_for(|view| view.number() == number),
+        )
+        .await
+        .expect("the retry must install a catalog")
+        .unwrap()
+        .clone()
+    }
+
+    async fn call(vfs: &Vfs, view: &View, tool: u64) -> ToolOutput {
+        let opened = vfs.open(view, tool).await.unwrap();
+        vfs.invoke(view, tool, opened.fh, Map::new()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_its_first_connection_is_ready_without_a_remount() {
+        let cache = tempfile::tempdir().unwrap();
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        // The port is free again, so the first connection to it is refused.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let uri = format!("http://127.0.0.1:{port}/mcp");
+        let args: Vec<std::ffi::OsString> = [
+            OsStr::new("--cache-dir"),
+            cache.path().as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("good"),
+            OsStr::new("stdio://"),
+            OsStr::new("--command"),
+            OsStr::new("python3"),
+            fixture.as_os_str(),
+            OsStr::new("--modern"),
+            OsStr::new("--server"),
+            OsStr::new("down"),
+            OsStr::new(&uri),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let mut http = tokio::process::Command::new("python3");
+        let mut http = http
+            .arg(&fixture)
+            .args(["--http", "--port", &port.to_string()])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut ready = tokio::io::BufReader::new(http.stdout.take().unwrap());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncBufReadExt::read_line(&mut ready, &mut String::new()),
+        )
+        .await
+        .expect("the HTTP fixture reports its port")
+        .unwrap();
+        let mut changes = vfs.watch_view();
+        let view = vfs.view();
+        assert_eq!(view.number(), 0);
+        let good = vfs.lookup(&view, ROOT, OsStr::new("good")).unwrap().ino;
+        let good_tools = vfs.lookup(&view, good, OsStr::new("tools")).unwrap().ino;
+        let good_tool = vfs
+            .lookup(&view, good_tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+        let before = String::from_utf8(read_all(&vfs, status).await).unwrap();
+        let down_row = before
+            .lines()
+            .find(|line| line.starts_with("down\tfailed\t"))
+            .unwrap_or_else(|| panic!("{before}"));
+        assert!(down_row.contains(&uri), "{down_row}");
+        assert!(down_row.contains(" (next retry 20"), "{down_row}");
+        // The first access to the failed server's directory retries it at once.
+        let access = vfs.accesses[1].clone().expect("down failed at mount");
+        assert!(vfs.accesses[0].is_none());
+        assert!(!access.touched());
+        let down = vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap();
+        assert!(access.touched());
+        let view = next_view(&mut changes, 1).await;
+        assert!(vfs.attr(&view, ROOT, None).unwrap().modified > down.modified);
+        assert_eq!(
+            vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap().ino,
+            down.ino
+        );
+        assert_eq!(
+            vfs.lookup(&view, ROOT, OsStr::new("good")).unwrap().ino,
+            good
+        );
+        assert_eq!(
+            vfs.lookup(&view, good_tools, OsStr::new("do_stuff"))
+                .unwrap()
+                .ino,
+            good_tool
+        );
+        assert_eq!(
+            vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino,
+            status
+        );
+        let tools = vfs
+            .lookup(&view, down.ino, OsStr::new("tools"))
+            .unwrap()
+            .ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert_ne!(call(&vfs, &view, tool).await.status, ToolStatus::Error);
+        // The name the first server already holds stays with it; the newcomer is prefixed.
+        let merged = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert_eq!(
+            vfs.lookup(&view, merged, OsStr::new("do_stuff"))
+                .unwrap()
+                .ino,
+            good_tool
+        );
+        let prefixed = vfs
+            .lookup(&view, merged, OsStr::new("down:do_stuff"))
+            .unwrap()
+            .ino;
+        assert_eq!(prefixed, tool);
+        let search = vfs.lookup(&view, ROOT, OsStr::new("search")).unwrap().ino;
+        let script = String::from_utf8(read_all(&vfs, search).await).unwrap();
+        assert!(script.contains("down:do_stuff"), "{script}");
+        let after = String::from_utf8(read_all(&vfs, status).await).unwrap();
+        let rows: Vec<Vec<&str>> = after.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 2, "{after}");
+        for row in &rows {
+            assert_eq!((row[1], row[3]), ("ready", ""), "{after}");
+        }
+        let stored = std::fs::read_dir(cache.path())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .count();
+        assert_eq!(stored, 2, "the retried catalog is cached like a first one");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_single_server_that_refuses_its_first_connection_gains_its_tools() {
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("started");
+        let mut args: Vec<std::ffi::OsString> = ["stdio://", "/mount", "--"].map(Into::into).into();
+        args.extend(refusing_once(&marker).into_iter().skip(2));
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let mut changes = vfs.watch_view();
+        let view = vfs.view();
+        assert_eq!(listing(&view, ROOT), [".", "..", "search", "status"]);
+        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+        let search = vfs.lookup(&view, ROOT, OsStr::new("search")).unwrap();
+        let view = next_view(&mut changes, 1).await;
+        assert_eq!(
+            vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino,
+            status
+        );
+        // A client that cached the old script sees a new modification time.
+        let found = vfs.lookup(&view, ROOT, OsStr::new("search")).unwrap();
+        assert_eq!(found.ino, search.ino);
+        assert!(found.modified > search.modified);
+        assert!(found.size > search.size);
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert_ne!(call(&vfs, &view, tool).await.status, ToolStatus::Error);
+        let ready = status_fields(&vfs).await;
+        assert_eq!((ready[0].as_str(), ready[1].as_str()), ("-", "ready"));
+        assert_eq!(ready[3], "");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutting_down_ends_the_retry_of_a_failed_server() {
+        let args: Vec<std::ffi::OsString> =
+            ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
+                .map(Into::into)
+                .into();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let changes = vfs.watch_view();
+        vfs.attr(&vfs.view(), ROOT, None).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sessions.shutdown())
+            .await
+            .expect("shutdown waits for no retry")
+            .unwrap();
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(vfs.view().number(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_server_is_not_retried_unless_the_adapter_asks() {
+        let args: Vec<std::ffi::OsString> =
+            ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
+                .map(Into::into)
+                .into();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        assert!(vfs.accesses.iter().all(Option::is_none));
+        let failed = status_fields(&vfs).await;
+        assert!(!failed[3].contains("next retry"), "{failed:?}");
         sessions.shutdown().await.unwrap();
     }
 

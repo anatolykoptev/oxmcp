@@ -28,6 +28,8 @@ pub(crate) struct Snapshot {
     pub(crate) phase: Phase,
     pub(crate) since: SystemTime,
     pub(crate) failure: Option<String>,
+    /// When the next background retry of a failed server is due.
+    pub(crate) retry: Option<SystemTime>,
 }
 
 #[derive(Debug)]
@@ -96,6 +98,7 @@ struct State<L: Link> {
     phase: Phase,
     since: SystemTime,
     failure: Option<String>,
+    retry: Option<SystemTime>,
     link: Option<Arc<L>>,
     attempt: Option<Arc<Attempt<L>>>,
     shutdown: Option<watch::Receiver<Option<Result<(), String>>>>,
@@ -128,6 +131,7 @@ impl<L: Link> Supervisor<L> {
                 phase,
                 since: SystemTime::now(),
                 failure,
+                retry: None,
                 link,
                 attempt: None,
                 shutdown: None,
@@ -202,7 +206,51 @@ impl<L: Link> Supervisor<L> {
             phase: state.phase,
             since: state.since,
             failure: state.failure.clone(),
+            retry: state.retry,
         }
+    }
+
+    /// Records when the next retry of a failed server is due.
+    pub(crate) fn schedule_retry(&self, at: SystemTime) {
+        self.state.lock().unwrap().retry = Some(at);
+    }
+
+    /// Marks a discovery retry as running. False once shutdown has begun.
+    pub(crate) fn begin_retry(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown.is_some() {
+            return false;
+        }
+        state.phase = Phase::Starting;
+        state.since = SystemTime::now();
+        state.retry = None;
+        true
+    }
+
+    /// Returns a server whose retry failed to the failed state with the new reason.
+    pub(crate) fn retry_failed(&self, detail: String) {
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown.is_some() {
+            return;
+        }
+        state.phase = Phase::Stopped;
+        state.since = SystemTime::now();
+        state.failure = Some(detail);
+    }
+
+    /// Takes the link a successful retry connected. Once shutdown has begun the link comes back
+    /// for the caller to stop.
+    pub(crate) fn adopt(&self, link: Arc<L>) -> Result<(), Arc<L>> {
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown.is_some() {
+            return Err(link);
+        }
+        state.link = Some(link);
+        state.phase = Phase::Running;
+        state.since = SystemTime::now();
+        state.failure = None;
+        state.retry = None;
+        Ok(())
     }
 
     /// Cancels a pending connect and waits for link cleanup, returning how the stop ended. Later
