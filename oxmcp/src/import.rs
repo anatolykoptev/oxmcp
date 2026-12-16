@@ -21,7 +21,6 @@ name in a later one. List the local scope first, then the project scope, then th
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SHOWN_CHARS: usize = 64;
-const RESERVED_NAMES: [&str; 5] = ["tools", "resources", "skills", "search", "status"];
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// Runs `oxmcp import ARGS`.
@@ -286,10 +285,12 @@ fn analyse(name: &str, entry: &Value, file: usize) -> Row {
     if name.is_empty() {
         row.raise(Status::Invalid, "server name is empty");
     }
-    if RESERVED_NAMES
-        .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(name))
-    {
+    let naming = if cfg!(windows) {
+        oxmcp_vfs::NamingPolicy::Windows
+    } else {
+        oxmcp_vfs::NamingPolicy::Posix
+    };
+    if naming.reserves_server_name(name) {
         row.notes.push(format!(
             "the name is reserved at the mount root; it would appear as ~server-{}",
             row.name

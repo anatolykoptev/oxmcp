@@ -44,7 +44,7 @@ docs  file 2 (user.json)  http  https://docs.example.test/<path>
 - `type: "http"` and `"streamable-http"` map to an `http` server. `Authorization: Bearer ${VAR}` maps to `--bearer-token-env VAR`. A literal bearer token is reported as `<redacted, literal>`; move it to a `0600` file and use `--bearer-token-file` ([Security](security.md)).
 - `type: "stdio"`, or a `command` without `type`, maps to `stdio://` with `--command`. The preview always asks you to review the program: a configuration file in a repository is someone else's choice of command.
 - `${VAR}` and `${VAR:-default}` stay as written and are reported by name. OxMCP does not expand them. A URL that holds a variable shows no host.
-- A name that OxMCP reserves at the mount root (`tools`, `resources`, `skills`, `search`, `status`) is reported with the `~server-` name it would get.
+- A name that OxMCP reserves at the mount root (`tools`, `resources`, `skills`, `search`, `status` on Unix, with `search.exe` replacing `search` and case ignored on Windows) is reported with the `~server-` name it would get.
 - Two names with the same endpoint, where the URLs differ only in scheme or host case, the default port or a trailing slash, are both listed; the second is `needs-review`.
 
 ## Limits

@@ -179,6 +179,7 @@ fn credentials_are_checked_and_never_printed() {
           "both": { "type": "http", "url": "https://user:PASSWORD-SECRET@api.example.test/mcp",
                     "headers": { "Authorization": "Bearer ${TRACKER_TOKEN}" } },
           "variable": { "type": "http", "url": "https://${HOST_NAME}/mcp?k=${API_KEY}" },
+          "Tools": { "type": "http", "url": "https://tools.example.test/mcp" },
           "search": { "type": "http", "url": "https://api.example.test/mcp" }
         } }"#,
     );
@@ -240,7 +241,14 @@ fn credentials_are_checked_and_never_printed() {
     );
 
     let search = block(&report, "search  file 1 (mcp.json)");
-    assert_note(search, "would appear as ~server-search");
+    let mixed = block(&report, "Tools  file 1 (mcp.json)");
+    if cfg!(windows) {
+        assert_note(mixed, "would appear as ~server-Tools");
+        assert!(!search.contains("~server-search"));
+    } else {
+        assert!(!mixed.contains("~server-Tools"));
+        assert_note(search, "would appear as ~server-search");
+    }
 }
 
 #[cfg(unix)]
