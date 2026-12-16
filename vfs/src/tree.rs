@@ -235,20 +235,29 @@ struct Grown {
     bytes: CatalogBudget,
     nodes: Arc<Mutex<usize>>,
     taken: Mutex<BTreeMap<usize, (usize, usize)>>,
+    // How many servers of the mount read each cache file.
+    files: Mutex<BTreeMap<String, usize>>,
 }
 
-/// Bytes and nodes set aside for one server's changed catalog. Dropped before `commit`, it
-/// gives back what it took.
+/// Bytes and nodes set aside for one server's changed catalog. Until `commit` the server keeps
+/// the larger of its old and new entry, so nothing another server takes meanwhile is lost if
+/// the write fails; dropped before `commit`, it restores the old entry.
 pub(crate) struct Growth {
     grown: Arc<Grown>,
     server: usize,
     before: Option<(usize, usize)>,
+    target: (usize, usize),
     committed: bool,
 }
 
 impl Growth {
     pub(crate) fn commit(mut self) {
         self.committed = true;
+        self.grown
+            .taken
+            .lock()
+            .unwrap()
+            .insert(self.server, self.target);
     }
 }
 
@@ -364,6 +373,7 @@ impl Paths {
             bytes: bytes.clone(),
             nodes: Arc::clone(&remaining),
             taken: Mutex::default(),
+            files: Mutex::default(),
         });
         Ok((0..servers)
             .map(|index| Self {
@@ -461,13 +471,39 @@ impl Paths {
             bytes <= left_bytes && nodes <= left_nodes,
             "the catalog needs {bytes} bytes and {nodes} projected nodes; the mount has {left_bytes} bytes and {left_nodes} nodes left after the other servers' changed catalogs"
         );
-        let before = taken.insert(server, (bytes, nodes));
+        let before = taken.get(&server).copied();
+        let held = before.map_or((bytes, nodes), |(old_bytes, old_nodes)| {
+            (bytes.max(old_bytes), nodes.max(old_nodes))
+        });
+        taken.insert(server, held);
         Ok(Growth {
             grown: Arc::clone(&self.grown),
             server,
             before,
+            target: (bytes, nodes),
             committed: false,
         })
+    }
+
+    /// Records that this server of the mount reads the cache file `file`.
+    pub(crate) fn claim_file(&self, file: &str) {
+        *self
+            .grown
+            .files
+            .lock()
+            .unwrap()
+            .entry(file.to_owned())
+            .or_default() += 1;
+    }
+
+    /// Whether more than one server of the mount reads the cache file `file`.
+    pub(crate) fn file_is_shared(&self, file: &str) -> bool {
+        self.grown
+            .files
+            .lock()
+            .unwrap()
+            .get(file)
+            .is_some_and(|readers| *readers > 1)
     }
 
     /// Leaves the mount only `bytes` and `nodes` for catalogs that change after it began.
@@ -1267,6 +1303,22 @@ impl Default for Paths {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_smaller_reservation_is_not_given_away_before_it_commits() {
+        let mount = Paths::for_mount(2, false).unwrap();
+        mount[0].leave(20, 20);
+        mount[0].reserve_growth(15, 15).unwrap().commit();
+
+        let shrinking = mount[0].reserve_growth(5, 5).unwrap();
+        assert!(mount[1].reserve_growth(15, 15).is_err());
+        // A failed write puts the old entry back, and the other server still finds it held.
+        drop(shrinking);
+        assert!(mount[1].reserve_growth(15, 15).is_err());
+
+        mount[0].reserve_growth(5, 5).unwrap().commit();
+        mount[1].reserve_growth(15, 15).unwrap().commit();
+    }
 
     #[test]
     fn the_shared_launcher_image_charge_survives_a_failed_first_server() {

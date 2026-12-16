@@ -802,6 +802,24 @@ struct Fetched {
 }
 
 impl Revalidation {
+    fn new(
+        connector: Arc<Connector>,
+        cache: Cache,
+        mounted: Option<mcp::RecordingDigest>,
+        template: tree::Paths,
+        tools: ToolForm,
+    ) -> Self {
+        template.claim_file(&cache.key.to_string());
+        Self {
+            connector,
+            cache,
+            mounted,
+            template,
+            tools,
+            publishing: Arc::default(),
+        }
+    }
+
     async fn fetch(&self, client: &mcp::Client) -> Result<Fetched> {
         let server = &self.connector.server;
         let source = mcp::Source::live(client.clone())?;
@@ -855,7 +873,9 @@ impl Revalidation {
     // A stopped session records nothing: its stop waits for the guard, and the next session's
     // fetch is newer. In a mount of several servers the catalog first takes its bytes and
     // nodes from what the mount has left after the other servers' changed catalogs, because
-    // the next mount builds all of them together; a failed write gives them back.
+    // the next mount builds all of them together; a failed write gives them back. The cost
+    // is that of the file as fetched now: the same digest can replay at another size, since
+    // cursors count against the budget but not in the digest.
     fn record(
         &self,
         stopped: &AtomicBool,
@@ -865,18 +885,23 @@ impl Revalidation {
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
+        let (dir, key) = (&self.cache.dir, &self.cache.key);
+        let stored = catalog_cache::load(dir, key).map(|stored| stored.digest());
+        if stored == Some(fresh) && self.mounted == Some(fresh) {
+            // The file still holds the catalog the mount was built from.
+            return Ok(());
+        }
         let growth = if self.template.mount_servers() > 1 {
-            let (bytes, nodes) = if self.mounted == Some(fresh) {
-                (0, 0)
-            } else {
-                (fetched.bytes, fetched.nodes)
-            };
-            Some(self.template.reserve_growth(bytes, nodes)?)
+            // Another server of the mount would read the replaced file too, and its share of the
+            // budget is not known here.
+            ensure!(
+                !self.template.file_is_shared(&key.to_string()),
+                "the cache file is read by more than one server of the mount; the recorded catalog was kept"
+            );
+            Some(self.template.reserve_growth(fetched.bytes, fetched.nodes)?)
         } else {
             None
         };
-        let (dir, key) = (&self.cache.dir, &self.cache.key);
-        let stored = catalog_cache::load(dir, key).map(|stored| stored.digest());
         if stored != Some(fresh) {
             catalog_cache::store(dir, key, &fetched.recording)?;
         }
@@ -1082,14 +1107,9 @@ async fn start_server(
         let (connector, cache, tools) = (Arc::clone(&connector), cache.clone(), tools.clone());
         move |mounted| {
             cache.zip(template).map(|(cache, template)| {
-                Arc::new(Revalidation {
-                    connector,
-                    cache,
-                    mounted,
-                    template,
-                    tools,
-                    publishing: Arc::default(),
-                })
+                Arc::new(Revalidation::new(
+                    connector, cache, mounted, template, tools,
+                ))
             })
         }
     };
@@ -2852,17 +2872,16 @@ mod tests {
         let cache = server
             .cache(&server.bearer_token())
             .expect("the fixture is cached");
-        Revalidation {
-            connector: Arc::new(Connector {
+        Revalidation::new(
+            Arc::new(Connector {
                 server,
                 token_envs: Arc::from([]),
             }),
             cache,
-            mounted: None,
+            None,
             template,
-            tools: ToolForm::bash("oxmcp-tool"),
-            publishing: Arc::default(),
-        }
+            ToolForm::bash("oxmcp-tool"),
+        )
     }
 
     fn one_server() -> tree::Paths {
@@ -2959,8 +2978,9 @@ mod tests {
 
     #[tokio::test]
     async fn changed_catalogs_of_one_mount_are_held_to_what_the_mount_has_left_together() {
-        // Room for one changed catalog and a half.
-        let pair = pair(|bytes, nodes| (bytes + bytes / 2, nodes + nodes / 2)).await;
+        // Room for one changed catalog and a half in bytes, and plenty of nodes: only the bytes
+        // can refuse the second.
+        let pair = pair(|bytes, nodes| (bytes + bytes / 2, nodes * 4)).await;
         let stopped = Arc::default();
 
         pair.first.run(pair.session.peer(), &stopped).await.unwrap();
@@ -3019,6 +3039,73 @@ mod tests {
             .unwrap();
         assert!(recorded(&pair.second));
         pair.session.cancel().await.unwrap();
+    }
+
+    fn fetched(tool: &str, bytes: usize, nodes: usize) -> Fetched {
+        Fetched {
+            recording: serde_json::from_value(serde_json::json!({
+                "capabilities": {"resources": false, "tools": true, "skills": null},
+                "pages": [{"method": "tools/list", "directory": null, "answers": [{"tools": [tool]}]}]
+            }))
+            .unwrap(),
+            bytes,
+            nodes,
+        }
+    }
+
+    #[test]
+    fn a_cache_file_that_two_servers_read_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = tree::Paths::for_mount(2, false).unwrap();
+        mount[0].leave(1000, 1000);
+        // Both servers have the fixture's command line, so they read the same file.
+        let (first, second) = (
+            fixture_revalidation(dir.path(), mount[0].restarted().unwrap()),
+            fixture_revalidation(dir.path(), mount[1].restarted().unwrap()),
+        );
+        let catalog = fetched("echo", 1, 1);
+
+        let error = first
+            .record(
+                &AtomicBool::new(false),
+                &catalog,
+                catalog.recording.digest(),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("more than one server"),
+            "{error:#}"
+        );
+        assert!(!recorded(&first) && !recorded(&second));
+    }
+
+    #[test]
+    fn a_catalog_back_at_the_mounted_digest_still_takes_what_its_file_costs() {
+        let (dirs, mount) = (
+            [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()],
+            tree::Paths::for_mount(2, false).unwrap(),
+        );
+        mount[0].leave(100, 100);
+        let back = fetched("echo", 60, 60);
+        let mut first = fixture_revalidation(dirs[0].path(), mount[0].restarted().unwrap());
+        first.mounted = Some(back.recording.digest());
+        // An earlier session left a catalog with another digest in the file.
+        let other = fetched("other", 0, 0);
+        catalog_cache::store(&first.cache.dir, &first.cache.key, &other.recording).unwrap();
+        let second = fixture_revalidation(dirs[1].path(), mount[1].restarted().unwrap());
+        let stopped = AtomicBool::new(false);
+
+        first
+            .record(&stopped, &back, back.recording.digest())
+            .unwrap();
+        let later = fetched("later", 60, 60);
+        let error = second
+            .record(&stopped, &later, later.recording.digest())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("left after the other servers"),
+            "{error:#}"
+        );
     }
 
     #[test]
