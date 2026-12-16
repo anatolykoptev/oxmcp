@@ -328,13 +328,7 @@ impl<L: Link> Supervisor<L> {
                     state.phase = Phase::Running;
                     state.failure = None;
                     state.leases += 1;
-                    Some((
-                        Arc::clone(link),
-                        Lease {
-                            supervisor: Arc::clone(&this),
-                            link: Arc::clone(link),
-                        },
-                    ))
+                    Some(Arc::clone(link))
                 }
                 Err(failure) => {
                     state.phase = Phase::Stopped;
@@ -345,7 +339,13 @@ impl<L: Link> Supervisor<L> {
             attempt.store(outcome);
             state.attempt = None;
             drop(state);
-            if let Some((link, lease)) = ready {
+            // Reserve the lease under the lock, but only construct it after unlocking.
+            // Dropping a lease during unwinding takes the same lock.
+            if let Some(link) = ready {
+                let lease = Lease {
+                    supervisor: this,
+                    link: Arc::clone(&link),
+                };
                 link.ready(lease);
             }
         });
@@ -801,7 +801,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_started_link_holds_a_lease_and_its_note_shows_only_while_running() {
         let supervisor = Supervisor::new(
             Arc::new(|| {
@@ -815,16 +815,24 @@ mod tests {
         );
         assert_eq!(supervisor.snapshot().note, None);
 
-        drop(supervisor.lease().await.unwrap());
+        drop(
+            tokio::time::timeout(Duration::from_secs(30), supervisor.lease())
+                .await
+                .expect("the start must wake its waiter")
+                .unwrap(),
+        );
         assert_eq!(supervisor.state.lock().unwrap().leases, 1);
         assert_eq!(supervisor.snapshot().note.as_deref(), Some("revalidating"));
 
-        supervisor.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), supervisor.shutdown())
+            .await
+            .expect("shutdown must release the lease")
+            .unwrap();
         assert_eq!(supervisor.state.lock().unwrap().leases, 0);
         assert_eq!(supervisor.snapshot().note, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failure_message_replaces_the_generic_text_and_keeps_the_detail_for_status() {
         let supervisor = Supervisor::<FakeLink>::new(
             Arc::new(|| {
@@ -834,7 +842,11 @@ mod tests {
             }),
             Ok(None),
         );
-        let error = supervisor.lease().await.err().expect("the start fails");
+        let error = tokio::time::timeout(Duration::from_secs(30), supervisor.lease())
+            .await
+            .expect("the start must wake its waiter")
+            .err()
+            .expect("the start fails");
         assert_eq!(error.to_string(), "custom");
         assert_eq!(supervisor.snapshot().failure.as_deref(), Some("refused"));
     }
