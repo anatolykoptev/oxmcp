@@ -336,7 +336,7 @@ for _ in msgs:
 
     #[test]
     fn stubborn_server_is_stopped_after_client_eof() {
-        for blocked in [false, true] {
+        for queued in [Some(2), Some(0), None] {
             let server = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/mcp_server.py");
             let mut proxy = Proxy::start(&["python3", server, "--stop-reading"]);
             proxy.rpc(
@@ -345,12 +345,15 @@ for _ in msgs:
                 json!({"protocolVersion":"2025-11-25"}),
             );
             proxy.rpc(json!(2), "tools/list", json!({}));
-            if blocked {
+            if queued.is_some() {
                 proxy.send(
                     json!(3),
                     "tools/call",
                     json!({"name":"stub","arguments":{"text":"x".repeat(1024*1024)}}),
                 );
+            }
+            for id in 4..4 + queued.unwrap_or_default() {
+                proxy.send(json!(id), "ping", json!({}));
             }
             proxy.input = None;
             let started = Instant::now();

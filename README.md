@@ -190,7 +190,9 @@ sees the reminder and a request to read `oxmcp_guide` first. That read-only tool
 the original text from memory without calling the server. Put this command outside
 a lazy launcher to keep its cached discovery path. A changed or missing guide passes
 through unchanged. The name `oxmcp_guide` is reserved while deferral is active.
-A collision stops the connection with a diagnostic.
+A collision stops the connection with a diagnostic. If the server stops reading
+and a write to its input pipe makes no progress for five seconds, the relay stops
+the server. This timeout does not limit how long a tool can take to respond.
 
 This mode starts the specified program directly. It does not mount a filesystem,
 apply mount policy or enforce that the client reads the guide. Use it only for

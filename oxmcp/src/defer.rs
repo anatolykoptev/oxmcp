@@ -206,7 +206,17 @@ async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<Exi
                 continue;
             }
             line.push('\n');
-            input.write_all(line.as_bytes()).await?;
+            // A full queue can prevent the reader from reaching EOF. Bound a
+            // stalled pipe write, not the duration of a running tool or a
+            // large transfer that continues to make progress.
+            let mut rest = line.as_bytes();
+            while !rest.is_empty() {
+                let n = tokio::time::timeout(oxmcp_vfs::DEFAULT_REQUEST_TIMEOUT, input.write(rest))
+                    .await
+                    .context("stdio server stopped reading requests")??;
+                ensure!(n != 0, "stdio server input closed");
+                rest = &rest[n..];
+            }
         }
         Ok::<_, anyhow::Error>(())
     };
@@ -234,7 +244,13 @@ async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<Exi
     // One deadline covers draining queued requests, replies and process exit.
     let drained = tokio::select! {
         _ = eof => false,
-        result = &mut relay => { result?; true }
+        result = &mut relay => {
+            if let Err(error) = result {
+                let _ = child.kill().await;
+                return Err(error);
+            }
+            true
+        }
     };
     let finish = async {
         if !drained {
