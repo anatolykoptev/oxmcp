@@ -50,9 +50,9 @@ pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
 /// The option text every mount adapter prints under its own synopsis: one copy, so the
 /// adapters cannot drift apart.
 pub const MOUNT_OPTIONS_HELP: &str = "\
---cache-dir DIR stores each server's catalog under DIR and mounts a server that fails to
-start from its cached catalog. Without it, the mount uses the operating system's cache
-directory.
+--cache-dir DIR stores each server's catalog under DIR. A server with a cached catalog
+mounts from it without starting and starts on its first tool call or resource read. Without
+the option, the mount uses the operating system's cache directory.
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds, at most
 3600). Within a named server's options it overrides the mount default for that server.
 --tool-timeout is a deprecated alias of --request-timeout.
@@ -829,31 +829,35 @@ impl Vfs {
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
-        if let Some(policy) = &self.policy {
-            let closed = async {
-                if let Some(cancelled) = &mut cancelled {
-                    let _ = cancelled.await;
-                } else {
-                    std::future::pending().await
-                }
-            };
-            let error = tokio::select! {
-                biased;
-                _ = closed => Some("tool handle closed".to_owned()),
-                result = policy.check(node.server, &tool.name, &arguments) => {
-                    result.err().map(|reason| format!("denied by policy: {reason}"))
-                }
-            };
-            if let Some(error) = error {
-                let status = mcp::write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
-                return Ok(Ok((writer, status)));
+        let closed = async {
+            if let Some(cancelled) = &mut cancelled {
+                let _ = cancelled.await;
+            } else {
+                std::future::pending().await
             }
-        }
-        let lease = match self.supervisors[node.server].lease().await {
+        };
+        // The policy decides before the server is started, and a closed handle ends the wait for
+        // a start without cancelling it: the start is shared with every other caller.
+        let acquired = async {
+            if let Some(policy) = &self.policy
+                && let Err(reason) = policy.check(node.server, &tool.name, &arguments).await
+            {
+                return Err(format!("denied by policy: {reason}"));
+            }
+            self.supervisors[node.server]
+                .lease()
+                .await
+                .map_err(|not_running| not_running.to_string())
+        };
+        let acquired = tokio::select! {
+            biased;
+            _ = closed => Err("tool handle closed".to_owned()),
+            acquired = acquired => acquired,
+        };
+        let lease = match acquired {
             Ok(lease) => lease,
-            Err(not_running) => {
-                let status =
-                    mcp::write_call_error(&mut writer, not_running).map(|()| ToolStatus::Error);
+            Err(error) => {
+                let status = mcp::write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
                 return Ok(Ok((writer, status)));
             }
         };
@@ -1359,6 +1363,99 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
+    // The server waits on a named pipe before it starts, so a start stays in flight until the
+    // test writes to the pipe.
+    #[cfg(unix)]
+    fn gated_fixture_args(
+        cache: &std::path::Path,
+        gate: &std::path::Path,
+        extra: &str,
+    ) -> Vec<std::ffi::OsString> {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let script = format!("cat \"$1\" > /dev/null; exec python3 \"$2\" --modern{extra}");
+        [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("stdio://"),
+            OsStr::new("/mount"),
+            OsStr::new("--"),
+            OsStr::new("sh"),
+            OsStr::new("-c"),
+            OsStr::new(script.as_str()),
+            OsStr::new("sh"),
+            gate.as_os_str(),
+            fixture.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
+    #[cfg(unix)]
+    fn open_gate(gate: &std::path::Path) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        let gate = gate.to_owned();
+        tokio::task::spawn_blocking(move || std::fs::write(gate, b""))
+    }
+
+    // Mutation: await the lease outside the select over the closed handle -> the first
+    // `now_or_never` after the cancel returns None.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_handle_ends_the_wait_for_a_start_without_cancelling_it() {
+        use futures::FutureExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, log) = (dir.path().join("gate"), dir.path().join("log"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let extra = format!(" --request-log {}", log.display());
+        let args = gated_fixture_args(dir.path(), &gate, &extra);
+        let release = open_gate(&gate);
+        let handshake = populate(&args, &log).await;
+        release.await.unwrap().unwrap();
+
+        let (vfs, sessions) = mount(&args).await;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        let opened = vfs.open(&view, tool).await.unwrap();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let mut first =
+            Box::pin(vfs.invoke_cancellable(&view, tool, opened.fh, Map::new(), cancelled));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert_eq!(status_fields(&vfs).await[1], "starting");
+        cancel.send(()).unwrap();
+        let output = first
+            .as_mut()
+            .now_or_never()
+            .expect("a closed handle must not wait for the start")
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(error_message(&output), "tool handle closed");
+        assert_eq!(status_fields(&vfs).await[1], "starting");
+
+        let release = open_gate(&gate);
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        release.await.unwrap().unwrap();
+        assert_eq!(handshakes(&log), handshake);
+        let calls = logged(&log)
+            .iter()
+            .filter(|method| *method == "tools/call")
+            .count();
+        assert_eq!(calls, 1);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn shutdown_stops_a_lazily_started_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -1379,6 +1476,9 @@ mod tests {
         assert!(!exited.exists());
         sessions.shutdown().await.unwrap();
         assert!(exited.exists());
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(error_message(&output), "server not running: shutting down");
 
         std::fs::write(&log, b"").unwrap();
         let (_vfs, sessions) = mount(&args).await;

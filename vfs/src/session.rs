@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -84,6 +85,7 @@ pub struct Server {
     command: Vec<OsString>,
     policy_command: Option<(PathBuf, Duration)>,
     cache_dir: Option<PathBuf>,
+    legacy_token_reported: std::sync::atomic::AtomicBool,
 }
 
 impl Server {
@@ -109,6 +111,7 @@ impl Server {
             command: Vec::new(),
             policy_command: None,
             cache_dir: None,
+            legacy_token_reported: std::sync::atomic::AtomicBool::new(false),
         };
         while !options.is_empty() {
             match options {
@@ -353,7 +356,8 @@ impl Server {
             Ok(Some(token))
         } else if self.name.is_none() && self.uri != "stdio://" {
             let (token, legacy) = default_env_token(env_value);
-            if legacy {
+            // The token is resolved at mount and again on every connect attempt.
+            if legacy && !self.legacy_token_reported.swap(true, Ordering::Relaxed) {
                 report(format_args!(
                     "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
                 ));
@@ -1890,6 +1894,25 @@ mod tests {
                 Some(format!("token-of-{name}"))
             );
         }
+    }
+
+    // Mutation: drop the `legacy_token_reported` swap in `bearer_token_with` -> the second count is 2.
+    #[test]
+    fn the_deprecated_default_token_name_is_reported_once_per_server() {
+        let captured = crate::Captured::start();
+        let args = ["https://example.invalid", "/mnt"].map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let legacy = |name: &str| (name == LEGACY_TOKEN_ENV).then(|| "old".to_owned());
+        for _ in 0..3 {
+            assert_eq!(
+                servers[0].bearer_token_with(legacy).unwrap(),
+                Some("old".into())
+            );
+        }
+        assert_eq!(
+            captured.lines(),
+            ["MCPFS_BEARER_TOKEN is deprecated, use OXMCP_BEARER_TOKEN"]
+        );
     }
 
     fn mount_args(extra: &[&str]) -> Vec<OsString> {
