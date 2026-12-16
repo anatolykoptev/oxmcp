@@ -191,6 +191,15 @@ impl<L: Link> Supervisor<L> {
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         let state = self.state.lock().unwrap();
+        let exited = state.phase == Phase::Running
+            && state.link.as_ref().is_some_and(|link| link.is_closed());
+        if exited {
+            return Snapshot {
+                phase: Phase::Stopped,
+                since: state.since,
+                failure: Some("server exited".to_string()),
+            };
+        }
         Snapshot {
             phase: state.phase,
             since: state.since,
@@ -217,7 +226,8 @@ impl<L: Link> Supervisor<L> {
                 let shared_state = Arc::clone(&self.state);
                 tokio::spawn(async move {
                     if let Some(attempt) = attempt {
-                        // The start task handles the outcome, including stopping a late link.
+                        // The start task installs a link that connected late before it stores
+                        // its outcome, so the stop below covers it.
                         let _ = attempt.result().await;
                     }
                     let link = shared_state.lock().unwrap().link.take();
@@ -252,41 +262,31 @@ impl<L: Link> Supervisor<L> {
                 outcome = async { connect().await } => Some(outcome),
                 () = attempt.cancel.cancelled() => None,
             };
-            let late_link = {
-                let mut state = this.state.lock().unwrap();
-                if state.shutdown.is_some() {
-                    match outcome {
-                        Some(Ok(link)) => link,
-                        _ => {
-                            attempt.store(Err("shutting down".to_string()));
-                            state.attempt = None;
-                            return;
-                        }
-                    }
-                } else {
-                    let outcome = outcome.expect("only shutdown cancels a start");
-                    state.since = SystemTime::now();
-                    match &outcome {
-                        Ok(link) => {
-                            state.link = Some(link.clone());
-                            state.phase = Phase::Running;
-                            state.failure = None;
-                        }
-                        Err(detail) => {
-                            state.phase = Phase::Stopped;
-                            state.failure = Some(detail.clone());
-                        }
-                    }
-                    attempt.store(outcome);
-                    state.attempt = None;
-                    return;
-                }
-            };
-            if let Err(error) = late_link.stop().await {
-                crate::report(format_args!("{error}"));
-            }
             let mut state = this.state.lock().unwrap();
-            attempt.store(Err("shutting down".to_string()));
+            if state.shutdown.is_some() {
+                // A link that connected after shutdown began is handed to the shutdown task,
+                // which stops it and reports the result to every shutdown caller.
+                if let Some(Ok(link)) = outcome {
+                    state.link = Some(link);
+                }
+                attempt.store(Err("shutting down".to_string()));
+                state.attempt = None;
+                return;
+            }
+            let outcome = outcome.expect("only shutdown cancels a start");
+            state.since = SystemTime::now();
+            match &outcome {
+                Ok(link) => {
+                    state.link = Some(link.clone());
+                    state.phase = Phase::Running;
+                    state.failure = None;
+                }
+                Err(detail) => {
+                    state.phase = Phase::Stopped;
+                    state.failure = Some(detail.clone());
+                }
+            }
+            attempt.store(outcome);
             state.attempt = None;
         });
     }
@@ -612,6 +612,38 @@ mod tests {
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
     }
 
+    // Mutation: stop the late link in the start task again -> shutdown returns Ok.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stop_of_a_link_that_connected_during_shutdown_reaches_the_caller() {
+        let supervisor = Supervisor::new(
+            Arc::new(|| Box::pin(async { Ok(Arc::new(StopFails)) })),
+            Ok(None),
+        );
+        let mut lease = Box::pin(supervisor.lease());
+        assert!(lease.as_mut().now_or_never().is_none());
+        let mut shutdown = Box::pin(supervisor.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+
+        assert_eq!(shutdown.await, Err("closing: broken pipe".to_string()));
+        let error = lease.await.err().expect("shutdown ends the start");
+        assert_eq!(error.to_string(), "server not running: shutting down");
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_link_is_reported_as_exited_without_a_connect() {
+        let link = FakeLink::new();
+        let (calls, connect) = scripted_connect(vec![]);
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))));
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+
+        link.closed.store(true, Ordering::Relaxed);
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        assert_eq!(snapshot.failure.as_deref(), Some("server exited"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_cancels_a_pending_connect() {
         let (started, connecting) = tokio::sync::oneshot::channel();
@@ -652,22 +684,23 @@ mod tests {
         assert!(shutdown.as_mut().now_or_never().is_none());
         assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
 
-        // The advance pumps the connect task: it stops the link it made, and the attempt,
-        // and with it shutdown, are still in flight while the stop runs.
+        // The advance pumps the connect task: it hands the link it made to the shutdown task and
+        // ends the attempt, so the lease fails while the stop, and with it shutdown, still runs.
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
         assert_eq!(link.stops.load(Ordering::Relaxed), 0);
-        assert!(lease.as_mut().now_or_never().is_none());
         assert!(shutdown.as_mut().now_or_never().is_none());
-
-        // Parking on the lease lets the runtime reach the stop's deadline on its own.
         let error = lease
             .await
             .err()
             .expect("the attempt failed with the shutdown detail");
         assert_eq!(error.to_string(), "server not running: shutting down");
-        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+
+        // Parking on shutdown lets the runtime reach the stop's deadline on its own.
         shutdown.await.unwrap();
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
 
         let error = supervisor

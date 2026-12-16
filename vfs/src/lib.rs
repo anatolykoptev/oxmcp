@@ -444,6 +444,28 @@ impl Vfs {
         Ok(Some((Arc::new(vfs), sessions)))
     }
 
+    /// Leases the server's link within its request timeout and returns what is left of that
+    /// timeout for the request. A waiter that runs out of time drops its lease future; the
+    /// start it waited on goes on for the other callers.
+    async fn lease(
+        &self,
+        server: usize,
+    ) -> Result<(supervisor::Lease<session::Live>, Duration), String> {
+        let timeout = self.request_timeouts[server];
+        let expired =
+            || format!("request timed out after {timeout:?} while the server was starting");
+        let started = tokio::time::Instant::now();
+        let lease = tokio::time::timeout(timeout, self.supervisors[server].lease())
+            .await
+            .map_err(|_| expired())?
+            .map_err(|not_running| not_running.to_string())?;
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(expired());
+        }
+        Ok((lease, left))
+    }
+
     fn status_bytes(&self) -> Vec<u8> {
         session::render_status(
             self.names
@@ -554,16 +576,16 @@ impl Vfs {
                 )
             }
             Kind::Resource(resource) => {
-                let lease = match self.supervisors[node.server].lease().await {
-                    Ok(lease) => lease,
-                    Err(not_running) => {
-                        report(format_args!("{not_running}"));
+                let (lease, budget) = match self.lease(node.server).await {
+                    Ok(leased) => leased,
+                    Err(error) => {
+                        report(format_args!("{error}"));
                         return Err(FsError::Io);
                     }
                 };
                 let data = lease
                     .cache()
-                    .read(lease.client(), resource, self.request_timeouts[node.server])
+                    .read(lease.client(), resource, budget)
                     .await
                     .map_err(|e| {
                         report(format_args!("resources/read: {e:#}"));
@@ -844,10 +866,7 @@ impl Vfs {
             {
                 return Err(format!("denied by policy: {reason}"));
             }
-            self.supervisors[node.server]
-                .lease()
-                .await
-                .map_err(|not_running| not_running.to_string())
+            self.lease(node.server).await
         };
         let acquired = tokio::select! {
             biased;
@@ -855,19 +874,20 @@ impl Vfs {
             acquired = acquired => acquired,
         };
         let lease = match acquired {
-            Ok(lease) => lease,
+            Ok(leased) => leased,
             Err(error) => {
                 let status = mcp::write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
                 return Ok(Ok((writer, status)));
             }
         };
+        let (lease, budget) = lease;
         // A failed or cancelled invocation may still have changed remote state.
         let _invalidate = InvalidateAfterTool(lease.cache());
         Ok(mcp::call(
             lease.client(),
             &tool.name,
             arguments,
-            self.request_timeouts[node.server],
+            budget,
             cancelled,
             reservation,
             writer,
@@ -1233,7 +1253,7 @@ mod tests {
 
     fn logged(log: &std::path::Path) -> Vec<String> {
         std::fs::read_to_string(log)
-            .unwrap_or_default()
+            .expect("the request log is readable")
             .lines()
             .map(str::to_owned)
             .collect()
@@ -1247,8 +1267,10 @@ mod tests {
     }
 
     async fn mount(args: &[std::ffi::OsString]) -> (Arc<Vfs>, Sessions) {
-        let (_, servers, _) = parse_mount(args).unwrap();
-        Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+        let (_, servers, request_timeout) = parse_mount(args).unwrap();
+        let mut options = MountOptions::posix("oxmcp-tool");
+        options.request_timeout = request_timeout;
+        Vfs::connect(servers, options, None)
             .await
             .expect("a cached server must not fail the mount")
     }
@@ -1462,6 +1484,79 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
+    fn resource_ino(vfs: &Vfs) -> u64 {
+        let view = vfs.view();
+        ["resources", "foo", "a", "b", "c"]
+            .into_iter()
+            .fold(ROOT, |dir, name| {
+                vfs.lookup(&view, dir, OsStr::new(name)).unwrap().ino
+            })
+    }
+
+    #[tokio::test]
+    async fn a_resource_read_can_be_the_first_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        let handshake = populate(&args, &log).await;
+
+        let (vfs, sessions) = mount(&args).await;
+        let ino = resource_ino(&vfs);
+        assert_eq!(logged(&log), Vec::<String>::new());
+        assert_eq!(read_all(&vfs, ino).await, b"foo://a/b/c\n");
+        assert_eq!(handshakes(&log), handshake);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    // The first call waits on the start inside its request timeout and the request gets what
+    // is left. Mutation: await the lease outside `tokio::time::timeout` in `Vfs::lease` -> the
+    // outer 30 second limit expires.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_request_timeout_covers_the_wait_for_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, log) = (dir.path().join("gate"), dir.path().join("log"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let extra = format!(" --request-log {}", log.display());
+        let mut args: Vec<std::ffi::OsString> = ["--request-timeout", "2"].map(Into::into).into();
+        args.extend(gated_fixture_args(dir.path(), &gate, &extra));
+        let mut release = open_gate(&gate);
+        let handshake = populate(&args, &log).await;
+        assert!(release.wait().await.unwrap().success());
+
+        let (vfs, sessions) = mount(&args).await;
+        let ino = resource_ino(&vfs);
+        let view = vfs.view();
+        let (output, opened) = tokio::time::timeout(Duration::from_secs(30), async {
+            futures::join!(call_do_stuff(&vfs), vfs.open(&view, ino))
+        })
+        .await
+        .expect("the request timeout must end the wait for the start");
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(
+            error_message(&output),
+            "request timed out after 2s while the server was starting"
+        );
+        assert_eq!(opened.err(), Some(FsError::Io));
+        assert_eq!(status_fields(&vfs).await[1], "starting");
+
+        let mut release = open_gate(&gate);
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert!(release.wait().await.unwrap().success());
+        assert_eq!(handshakes(&log), handshake);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn shutdown_stops_a_lazily_started_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -1520,16 +1615,19 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // An HTTP fixture that answers 401 unless the request carries the token now in `required`.
+    // An HTTP fixture. With `required` it answers 401 unless the request carries the token now
+    // in that file.
     #[cfg(unix)]
-    async fn auth_fixture(required: &std::path::Path) -> (tokio::process::Child, String) {
+    async fn http_fixture(required: Option<&std::path::Path>) -> (tokio::process::Child, String) {
         use tokio::io::{AsyncBufReadExt as _, BufReader};
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        let mut server = tokio::process::Command::new("python3")
-            .arg(fixture)
-            .args(["--http", "--require-token-file"])
-            .arg(required)
+        let mut command = tokio::process::Command::new("python3");
+        command.arg(fixture).arg("--http");
+        if let Some(required) = required {
+            command.arg("--require-token-file").arg(required);
+        }
+        let mut server = command
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -1581,7 +1679,7 @@ mod tests {
         let token = dir.path().join("token");
         write_token(&required, "first-token");
         write_token(&token, "first-token");
-        let (mut server, uri) = auth_fixture(&required).await;
+        let (mut server, uri) = http_fixture(Some(&required)).await;
         let args = http_cached_args(&cache, &token, &uri);
         assert!(mounted_tools(&args).await);
         let stored = std::fs::read_dir(&cache).map_or(0, Iterator::count);
@@ -1591,6 +1689,34 @@ mod tests {
         );
         server.kill().await.unwrap();
         assert!(!mounted_tools(&args).await);
+    }
+
+    // The cache key ignores credentials, so a catalog recorded by a plain mount is on disk
+    // under the key a credential mount of the same endpoint would load.
+    // Mutation: drop the `sends_credential` check in `Server::cache` -> the second mount lists tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_sends_a_credential_is_not_mounted_from_a_recorded_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, token) = (dir.path().join("cache"), dir.path().join("token"));
+        write_token(&token, "first-token");
+        let (mut server, uri) = http_fixture(None).await;
+        let plain: Vec<std::ffi::OsString> = [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri.as_str()),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        assert!(mounted_tools(&plain).await);
+        assert_eq!(std::fs::read_dir(&cache).map_or(0, Iterator::count), 1);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&plain).await);
+        assert!(!mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
     }
 
     #[tokio::test]

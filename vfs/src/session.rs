@@ -246,18 +246,19 @@ impl Server {
     }
 
     /// Whether the server sends a credential: a bearer token (`token` is what
-    /// `bearer_token` resolved) or HTTP Basic userinfo in the URL, which the HTTP
-    /// client sends on every request.
-    fn sends_credential(&self, token: &Result<Option<String>>) -> bool {
+    /// `bearer_token` resolved), HTTP Basic userinfo in the URL, which the HTTP client sends
+    /// on every request, or a query string, which may carry one.
+    fn sends_credential(&self, token: &Result<Option<Token>>) -> bool {
         self.token_source_count() > 0
             || !matches!(token, Ok(None))
-            || url::Url::parse(&self.uri)
-                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+            || url::Url::parse(&self.uri).is_ok_and(|url| {
+                !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+            })
     }
 
     // No cache directory (the library default), no readable working directory, or a
     // server that sends a credential: the server mounts without a cache.
-    fn cache(&self, token: &Result<Option<String>>) -> Option<Cache> {
+    fn cache(&self, token: &Result<Option<Token>>) -> Option<Cache> {
         if self.sends_credential(token) {
             return None;
         }
@@ -335,20 +336,21 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
-    fn bearer_token(&self) -> Result<Option<String>> {
+    fn bearer_token(&self) -> Result<Option<Token>> {
         self.bearer_token_with(env_value)
     }
 
     fn bearer_token_with(
         &self,
         env_value: impl Fn(&str) -> Option<String>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Token>> {
         if self.token_command.is_some() || self.has_token_file() {
             // The command and the file are read per request; no copy is held here.
             Ok(None)
         } else if let Some(env) = &self.token_env {
-            let token =
-                env_value(env).with_context(|| format!("reading bearer token from {env}"))?;
+            let token = env_value(env)
+                .map(Token::new)
+                .with_context(|| format!("reading bearer token from {env}"))?;
             ensure!(
                 !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
                 "invalid bearer token in {env}"
@@ -362,12 +364,15 @@ impl Server {
                     "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
                 ));
             }
-            Ok(token)
+            Ok(token.map(Token::new))
         } else {
             Ok(None)
         }
     }
 }
+
+/// A bearer token read from the environment, wiped when dropped.
+type Token = zeroize::Zeroizing<String>;
 
 struct Cache {
     dir: PathBuf,
@@ -674,7 +679,7 @@ impl std::fmt::Display for StartupCancelled {
 impl std::error::Error for StartupCancelled {}
 
 /// A server's connection settings, kept for the life of the mount. Credentials are read again
-/// on every attempt, so a rotated token or a repaired token file needs no remount.
+/// on every attempt, so a reconnect to a server that has a namespace uses a rotated token.
 struct Connector {
     server: Server,
     token_envs: Arc<[String]>,
@@ -707,11 +712,7 @@ impl Connector {
         let connecting = || format!("connecting to {label}");
         #[cfg(unix)]
         self.server.check_token_file().with_context(connecting)?;
-        let token = self
-            .server
-            .bearer_token()
-            .map(|token| token.map(zeroize::Zeroizing::new))
-            .with_context(connecting)?;
+        let token = self.server.bearer_token().with_context(connecting)?;
         self.server
             .check_bearer_transport(token.is_some())
             .with_context(connecting)?;
@@ -802,8 +803,7 @@ async fn start_server(
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = server.name.clone();
-    let token = server.bearer_token();
-    let cache = server.cache(&token);
+    let cache = server.cache(&server.bearer_token());
     let replay = cache.as_ref().map(|_| paths.for_replay());
     let connector = Arc::new(Connector { server, token_envs });
     let label = connector.label();
@@ -1487,10 +1487,11 @@ mod tests {
 
     #[test]
     fn a_url_with_userinfo_keeps_no_catalog_cache() {
-        // Mutation: drop the userinfo check in `sends_credential` -> this test fails.
+        // Mutation: drop the userinfo or query check in `sends_credential` -> this test fails.
         for (uri, cached) in [
             ("https://user:secret@example.test/mcp", false),
             ("https://user@example.test/mcp", false),
+            ("https://example.test/mcp?key=secret", false),
             ("https://example.test/mcp", true),
         ] {
             let args = ["--cache-dir", "/tmp/oxmcp-cache", uri, "/mnt"];
@@ -1889,9 +1890,10 @@ mod tests {
             ]
             .map(OsString::from);
             let (_, servers, _) = parse_mount(&args).unwrap();
+            let token = servers[0].bearer_token_with(snapshot).unwrap();
             assert_eq!(
-                servers[0].bearer_token_with(snapshot).unwrap(),
-                Some(format!("token-of-{name}"))
+                token.as_ref().map(|token| token.as_str()),
+                Some(format!("token-of-{name}").as_str())
             );
         }
     }
@@ -1904,10 +1906,8 @@ mod tests {
         let (_, servers, _) = parse_mount(&args).unwrap();
         let legacy = |name: &str| (name == LEGACY_TOKEN_ENV).then(|| "old".to_owned());
         for _ in 0..3 {
-            assert_eq!(
-                servers[0].bearer_token_with(legacy).unwrap(),
-                Some("old".into())
-            );
+            let token = servers[0].bearer_token_with(legacy).unwrap();
+            assert_eq!(token.as_ref().map(|token| token.as_str()), Some("old"));
         }
         assert_eq!(
             captured.lines(),
