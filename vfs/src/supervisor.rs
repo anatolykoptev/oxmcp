@@ -190,15 +190,13 @@ impl<L: Link> Supervisor<L> {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let exited = state.phase == Phase::Running
             && state.link.as_ref().is_some_and(|link| link.is_closed());
         if exited {
-            return Snapshot {
-                phase: Phase::Stopped,
-                since: state.since,
-                failure: Some("server exited".to_string()),
-            };
+            state.phase = Phase::Stopped;
+            state.since = SystemTime::now();
+            state.failure = Some("server exited".to_string());
         }
         Snapshot {
             phase: state.phase,
@@ -637,8 +635,11 @@ mod tests {
         let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))));
         assert_eq!(supervisor.snapshot().phase, Phase::Running);
 
+        supervisor.state.lock().unwrap().since = std::time::UNIX_EPOCH;
         link.closed.store(true, Ordering::Relaxed);
         let snapshot = supervisor.snapshot();
+        assert_ne!(snapshot.since, std::time::UNIX_EPOCH);
+        assert_eq!(snapshot.since, supervisor.snapshot().since);
         assert_eq!(snapshot.phase, Phase::Stopped);
         assert_eq!(snapshot.failure.as_deref(), Some("server exited"));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
