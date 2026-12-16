@@ -12,7 +12,6 @@ use futures::future::BoxFuture;
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
-use crate::catalog_budget::CatalogBudget;
 use crate::catalog_cache;
 use crate::supervisor::{Lease, Link, Phase, Snapshot, StartFailure, Supervisor};
 use crate::tool_filter::ToolFilter;
@@ -789,25 +788,26 @@ struct Revalidation {
     connector: Arc<Connector>,
     cache: Cache,
     mounted: Option<mcp::RecordingDigest>,
-    // The pool this server's mounted catalog was charged to, shared with the mount's servers.
-    pool: CatalogBudget,
     template: tree::Paths,
     tools: ToolForm,
     // Held for the whole of a cache replacement, so a stop can wait for one in flight.
     publishing: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// A catalog fetched from a server that the mount could build, with what building it took.
+struct Fetched {
+    recording: mcp::Recording,
+    bytes: usize,
+    nodes: usize,
+}
+
 impl Revalidation {
-    async fn run(
-        self: &Arc<Self>,
-        client: &mcp::Client,
-        stopped: &Arc<AtomicBool>,
-    ) -> Result<CatalogState> {
+    async fn fetch(&self, client: &mcp::Client) -> Result<Fetched> {
         let server = &self.connector.server;
         let source = mcp::Source::live(client.clone())?;
         // The fetch charges budgets of its own: what the mount already charged is not its to use.
         let paths = self.template.restarted()?;
-        let budget = paths.bytes.clone();
+        let (budget, attempt) = (paths.bytes.clone(), paths.reservation());
         let before = budget.remaining();
         let tree = tokio::time::timeout(
             mcp::TIMEOUT,
@@ -823,24 +823,26 @@ impl Revalidation {
         .context("timed out")??;
         // A catalog the mount could not finish building is not worth recording.
         finalize(vec![(server.name.clone(), tree)], &self.tools)?;
-        if self.template.mount_servers() > 1 {
-            // The other servers' catalogs are not at hand, so a catalog larger than what the
-            // mount has left is kept out rather than guessed to fit.
-            let needed = before - budget.remaining();
-            let left = self.pool.remaining();
-            ensure!(
-                needed <= left,
-                "the catalog needs {needed} bytes and the mount has {left} left; the recorded catalog was kept"
-            );
-        }
-        let recording = source.recording();
-        let fresh = recording.digest();
+        Ok(Fetched {
+            recording: source.recording(),
+            bytes: before - budget.remaining(),
+            nodes: attempt.nodes(),
+        })
+    }
+
+    async fn run(
+        self: &Arc<Self>,
+        client: &mcp::Client,
+        stopped: &Arc<AtomicBool>,
+    ) -> Result<CatalogState> {
+        let fetched = self.fetch(client).await?;
+        let fresh = fetched.recording.digest();
         let guard = Arc::clone(&self.publishing).lock_owned().await;
         let (this, stopped) = (Arc::clone(self), Arc::clone(stopped));
         // The write runs on after an abort, holding the guard until it is done.
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            this.publish(&stopped, &recording, fresh)
+            this.record(&stopped, &fetched, fresh)
         })
         .await??;
         Ok(if self.mounted == Some(fresh) {
@@ -851,20 +853,35 @@ impl Revalidation {
     }
 
     // A stopped session records nothing: its stop waits for the guard, and the next session's
-    // fetch is newer.
-    fn publish(
+    // fetch is newer. In a mount of several servers the catalog first takes its bytes and
+    // nodes from what the mount has left after the other servers' changed catalogs, because
+    // the next mount builds all of them together; a failed write gives them back.
+    fn record(
         &self,
         stopped: &AtomicBool,
-        recording: &mcp::Recording,
+        fetched: &Fetched,
         fresh: mcp::RecordingDigest,
     ) -> Result<()> {
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
+        let growth = if self.template.mount_servers() > 1 {
+            let (bytes, nodes) = if self.mounted == Some(fresh) {
+                (0, 0)
+            } else {
+                (fetched.bytes, fetched.nodes)
+            };
+            Some(self.template.reserve_growth(bytes, nodes)?)
+        } else {
+            None
+        };
         let (dir, key) = (&self.cache.dir, &self.cache.key);
         let stored = catalog_cache::load(dir, key).map(|stored| stored.digest());
         if stored != Some(fresh) {
-            catalog_cache::store(dir, key, recording)?;
+            catalog_cache::store(dir, key, &fetched.recording)?;
+        }
+        if let Some(growth) = growth {
+            growth.commit();
         }
         Ok(())
     }
@@ -989,17 +1006,11 @@ impl Link for Live {
             return;
         }
         let stopped = Arc::clone(&background.stopped);
-        let mut activity = lease.activity();
-        let baseline = activity.borrow().released;
         let task = tokio::spawn(async move {
             // The first call comes first: a server that answers one request at a time would
-            // hold it up behind a discovery sent ahead of it. Only this lease is left once no
-            // call is running.
-            let waited = activity
-                .wait_for(|activity| activity.released > baseline && activity.held <= 1)
-                .await
-                .map(drop);
-            if waited.is_err() {
+            // hold it up behind a discovery sent ahead of it. A connection that is replaced
+            // meanwhile leaves its successor to check.
+            if !lease.behind_calls().await {
                 return;
             }
             lease.catalog.send_replace(CatalogState::Revalidating);
@@ -1069,14 +1080,12 @@ async fn start_server(
     let label = connector.label();
     let revalidation = {
         let (connector, cache, tools) = (Arc::clone(&connector), cache.clone(), tools.clone());
-        let pool = bytes.clone();
         move |mounted| {
             cache.zip(template).map(|(cache, template)| {
                 Arc::new(Revalidation {
                     connector,
                     cache,
                     mounted,
-                    pool,
                     template,
                     tools,
                     publishing: Arc::default(),
@@ -2835,11 +2844,7 @@ mod tests {
     }
 
     // The revalidation of the fixture server, which the cache directory `dir` is for.
-    fn fixture_revalidation(
-        dir: &Path,
-        template: tree::Paths,
-        pool: CatalogBudget,
-    ) -> Arc<Revalidation> {
+    fn fixture_revalidation(dir: &Path, template: tree::Paths) -> Revalidation {
         let marker = dir.join("fail");
         let args = crate::tests::cached_fixture_args(dir, &marker, "");
         let (_, mut servers, _) = parse_mount(&args).unwrap();
@@ -2847,18 +2852,17 @@ mod tests {
         let cache = server
             .cache(&server.bearer_token())
             .expect("the fixture is cached");
-        Arc::new(Revalidation {
+        Revalidation {
             connector: Arc::new(Connector {
                 server,
                 token_envs: Arc::from([]),
             }),
             cache,
             mounted: None,
-            pool,
             template,
             tools: ToolForm::bash("oxmcp-tool"),
             publishing: Arc::default(),
-        })
+        }
     }
 
     fn one_server() -> tree::Paths {
@@ -2872,7 +2876,7 @@ mod tests {
     #[tokio::test]
     async fn a_catalog_the_mount_could_not_finish_building_is_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        let probe = fixture_revalidation(dir.path(), one_server(), CatalogBudget::default());
+        let probe = fixture_revalidation(dir.path(), one_server());
         let session = probe.connector.open().await.unwrap();
 
         // What building the tree takes from the pool, and what finishing it takes after that.
@@ -2894,11 +2898,10 @@ mod tests {
         let finished = full - budget.remaining();
         assert!(finished > built);
 
-        let short = fixture_revalidation(
+        let short = Arc::new(fixture_revalidation(
             dir.path(),
             one_server().tightened((built + finished) / 2),
-            CatalogBudget::default(),
-        );
+        ));
         let error = short
             .run(session.peer(), &Arc::default())
             .await
@@ -2906,11 +2909,10 @@ mod tests {
         assert!(format!("{error:#}").contains("byte limit"), "{error:#}");
         assert!(!recorded(&short));
 
-        let exact = fixture_revalidation(
+        let exact = Arc::new(fixture_revalidation(
             dir.path(),
             one_server().tightened(finished),
-            CatalogBudget::default(),
-        );
+        ));
         assert_eq!(
             exact.run(session.peer(), &Arc::default()).await.unwrap(),
             CatalogState::Changed
@@ -2919,60 +2921,133 @@ mod tests {
         session.cancel().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn in_a_mount_of_several_servers_a_catalog_that_exceeds_what_is_left_is_not_recorded() {
-        let dir = tempfile::tempdir().unwrap();
-        let two_servers = || tree::Paths::for_mount(2, false).unwrap().pop().unwrap();
-        let session = fixture_revalidation(dir.path(), one_server(), CatalogBudget::default())
-            .connector
-            .open()
-            .await
-            .unwrap();
+    // Two servers of one mount, each with a cache directory of its own, and what the first
+    // one's catalog takes from the mount.
+    struct Pair {
+        first: Arc<Revalidation>,
+        second: Arc<Revalidation>,
+        nodes: usize,
+        session: mcp::Session,
+        _dirs: [tempfile::TempDir; 2],
+    }
 
-        let crowded = fixture_revalidation(dir.path(), two_servers(), CatalogBudget::with_limit(1));
-        let error = crowded
-            .run(session.peer(), &Arc::default())
+    async fn pair(leave: impl FnOnce(usize, usize) -> (usize, usize)) -> Pair {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let probe = fixture_revalidation(dirs[0].path(), one_server());
+        let session = probe.connector.open().await.unwrap();
+        let fetched = probe.fetch(session.peer()).await.unwrap();
+        let (bytes, nodes) = (fetched.bytes, fetched.nodes);
+        assert!(nodes >= 2);
+
+        let mount = tree::Paths::for_mount(2, false).unwrap();
+        let (left_bytes, left_nodes) = leave(bytes, nodes);
+        mount[0].leave(left_bytes, left_nodes);
+        let revalidation = |index: usize| {
+            Arc::new(fixture_revalidation(
+                dirs[index].path(),
+                mount[index].restarted().unwrap(),
+            ))
+        };
+        Pair {
+            first: revalidation(0),
+            second: revalidation(1),
+            nodes,
+            session,
+            _dirs: dirs,
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_catalogs_of_one_mount_are_held_to_what_the_mount_has_left_together() {
+        // Room for one changed catalog and a half.
+        let pair = pair(|bytes, nodes| (bytes + bytes / 2, nodes + nodes / 2)).await;
+        let stopped = Arc::default();
+
+        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        assert!(recorded(&pair.first));
+        let error = pair
+            .second
+            .run(pair.session.peer(), &stopped)
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("the recorded catalog was kept"),
+            format!("{error:#}").contains("left after the other servers' changed catalogs"),
             "{error:#}"
         );
-        assert!(!recorded(&crowded));
+        assert!(!recorded(&pair.second));
 
-        let roomy = fixture_revalidation(
-            dir.path(),
-            two_servers(),
-            CatalogBudget::with_limit(1 << 30),
+        // Its own earlier entry is replaced, not added to.
+        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_nodes_a_changed_catalog_projects_count_against_the_mount_too() {
+        let pair = pair(|bytes, nodes| (bytes * 4, nodes - 1)).await;
+        let error = pair
+            .first
+            .run(pair.session.peer(), &Arc::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("and {} nodes left", pair.nodes - 1)),
+            "{error:#}"
         );
-        roomy.run(session.peer(), &Arc::default()).await.unwrap();
-        assert!(recorded(&roomy));
-        session.cancel().await.unwrap();
+        assert!(!recorded(&pair.first));
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_catalog_that_could_not_be_written_gives_back_what_it_took() {
+        let pair = pair(|bytes, nodes| (bytes + bytes / 2, nodes + nodes / 2)).await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // The first server's cache directory is a file, so the write fails after the reservation.
+        let unwritable = Arc::new(fixture_revalidation(
+            file.path(),
+            pair.first.template.restarted().unwrap(),
+        ));
+        assert!(
+            unwritable
+                .run(pair.session.peer(), &Arc::default())
+                .await
+                .is_err()
+        );
+
+        pair.second
+            .run(pair.session.peer(), &Arc::default())
+            .await
+            .unwrap();
+        assert!(recorded(&pair.second));
+        pair.session.cancel().await.unwrap();
     }
 
     #[test]
     fn a_stopped_session_records_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let revalidation = fixture_revalidation(dir.path(), one_server(), CatalogBudget::default());
-        let recording: mcp::Recording = serde_json::from_value(serde_json::json!({
-            "capabilities": {"resources": false, "tools": true, "skills": null},
-            "pages": []
-        }))
-        .unwrap();
-        let fresh = recording.digest();
+        let revalidation = fixture_revalidation(dir.path(), one_server());
+        let fetched = Fetched {
+            recording: serde_json::from_value(serde_json::json!({
+                "capabilities": {"resources": false, "tools": true, "skills": null},
+                "pages": []
+            }))
+            .unwrap(),
+            bytes: 0,
+            nodes: 0,
+        };
+        let fresh = fetched.recording.digest();
 
         let stopped = AtomicBool::new(true);
-        revalidation.publish(&stopped, &recording, fresh).unwrap();
+        revalidation.record(&stopped, &fetched, fresh).unwrap();
         assert!(!recorded(&revalidation));
         stopped.store(false, Ordering::Release);
-        revalidation.publish(&stopped, &recording, fresh).unwrap();
+        revalidation.record(&stopped, &fetched, fresh).unwrap();
         assert!(recorded(&revalidation));
     }
 
     #[tokio::test]
     async fn a_stop_waits_for_a_cache_write_already_begun() {
         let dir = tempfile::tempdir().unwrap();
-        let revalidation = fixture_revalidation(dir.path(), one_server(), CatalogBudget::default());
+        let revalidation = Arc::new(fixture_revalidation(dir.path(), one_server()));
         let session = revalidation.connector.open().await.unwrap();
         let live = Live::new("fixture".into(), session, Some(Arc::clone(&revalidation)));
 

@@ -1588,6 +1588,18 @@ mod tests {
         vfs.supervisors[0].link().expect("the server is running")
     }
 
+    // The fixture creates a marker file when it receives the request it was told to hold; it
+    // has no other signal to give.
+    async fn appeared(marker: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !marker.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the fixture never received the held request");
+    }
+
     // Waits for the background revalidation that the first start began.
     async fn revalidated(vfs: &Vfs) {
         tokio::time::timeout(Duration::from_secs(30), live(vfs).revalidated())
@@ -1703,6 +1715,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), live.fetching())
             .await
             .expect("the revalidation never began");
+        // The server has the discovery request in hand and will not answer it.
+        appeared(&held).await;
         let status = status_fields(&vfs).await;
         assert_eq!(
             (status[1].as_str(), status[3].as_str()),

@@ -225,6 +225,44 @@ struct Start {
     nodes: usize,
     fixed_bytes: usize,
     servers: usize,
+    index: usize,
+}
+
+/// What a mount's servers have set aside, since the mount began, for catalogs that changed
+/// later. A server's entry replaces its earlier one, and each reservation is checked under one
+/// lock against what the mount has left less the other servers' entries.
+struct Grown {
+    bytes: CatalogBudget,
+    nodes: Arc<Mutex<usize>>,
+    taken: Mutex<BTreeMap<usize, (usize, usize)>>,
+}
+
+/// Bytes and nodes set aside for one server's changed catalog. Dropped before `commit`, it
+/// gives back what it took.
+pub(crate) struct Growth {
+    grown: Arc<Grown>,
+    server: usize,
+    before: Option<(usize, usize)>,
+    committed: bool,
+}
+
+impl Growth {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Growth {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut taken = self.grown.taken.lock().unwrap();
+        match self.before {
+            Some(before) => taken.insert(self.server, before),
+            None => taken.remove(&self.server),
+        };
+    }
 }
 
 pub(crate) struct Paths {
@@ -238,6 +276,7 @@ pub(crate) struct Paths {
     windows_prefix: usize,
     windows_skill_roots: BTreeMap<usize, String>,
     start: Start,
+    grown: Arc<Grown>,
 }
 
 /// The bytes and projected nodes one catalog build attempt took from the budgets its
@@ -252,6 +291,11 @@ impl Reservation {
     #[cfg(test)]
     pub(crate) fn remaining_nodes(&self) -> usize {
         *self.remaining.lock().unwrap()
+    }
+
+    /// The projected nodes this attempt has taken so far.
+    pub(crate) fn nodes(&self) -> usize {
+        *self.nodes.lock().unwrap()
     }
 
     pub(crate) fn release(&self) {
@@ -316,8 +360,13 @@ impl Paths {
         let remaining_nodes = remaining;
         let remaining = Arc::new(Mutex::new(remaining));
         let bytes = CatalogBudget::default();
+        let grown = Arc::new(Grown {
+            bytes: bytes.clone(),
+            nodes: Arc::clone(&remaining),
+            taken: Mutex::default(),
+        });
         Ok((0..servers)
-            .map(|_| Self {
+            .map(|index| Self {
                 paths: BTreeMap::new(),
                 entries: Vec::new(),
                 bytes: bytes.child(),
@@ -331,7 +380,9 @@ impl Paths {
                     nodes: remaining_nodes,
                     fixed_bytes: 0,
                     servers,
+                    index,
                 },
+                grown: Arc::clone(&grown),
             })
             .collect())
     }
@@ -358,6 +409,7 @@ impl Paths {
             windows_prefix: self.windows_prefix,
             windows_skill_roots: BTreeMap::new(),
             start: self.start,
+            grown: Arc::clone(&self.grown),
         }
     }
 
@@ -377,12 +429,53 @@ impl Paths {
             windows_prefix: self.windows_prefix,
             windows_skill_roots: BTreeMap::new(),
             start: self.start,
+            grown: Arc::clone(&self.grown),
         })
     }
 
     /// How many servers the mount this collector was made for has.
     pub(crate) fn mount_servers(&self) -> usize {
         self.start.servers
+    }
+
+    /// Sets aside `bytes` and `nodes` for this server's changed catalog, in place of what it set
+    /// aside before. They must fit what the mount has left after the other servers' changed
+    /// catalogs; if they do not, nothing changes.
+    pub(crate) fn reserve_growth(&self, bytes: usize, nodes: usize) -> Result<Growth> {
+        let server = self.start.index;
+        let mut taken = self.grown.taken.lock().unwrap();
+        let (others_bytes, others_nodes) = taken
+            .iter()
+            .filter(|(index, _)| **index != server)
+            .fold((0, 0), |(bytes, nodes), (_, (more_bytes, more_nodes))| {
+                (bytes + more_bytes, nodes + more_nodes)
+            });
+        let left_bytes = self.grown.bytes.remaining().saturating_sub(others_bytes);
+        let left_nodes = self
+            .grown
+            .nodes
+            .lock()
+            .unwrap()
+            .saturating_sub(others_nodes);
+        ensure!(
+            bytes <= left_bytes && nodes <= left_nodes,
+            "the catalog needs {bytes} bytes and {nodes} projected nodes; the mount has {left_bytes} bytes and {left_nodes} nodes left after the other servers' changed catalogs"
+        );
+        let before = taken.insert(server, (bytes, nodes));
+        Ok(Growth {
+            grown: Arc::clone(&self.grown),
+            server,
+            before,
+            committed: false,
+        })
+    }
+
+    /// Leaves the mount only `bytes` and `nodes` for catalogs that change after it began.
+    #[cfg(test)]
+    pub(crate) fn leave(&self, bytes: usize, nodes: usize) {
+        let pool = &self.grown.bytes;
+        pool.charge_fixed(pool.remaining() - bytes).unwrap();
+        *self.grown.nodes.lock().unwrap() = nodes;
     }
 
     /// The same collector, restarting with only `remaining` bytes of the pool left.
