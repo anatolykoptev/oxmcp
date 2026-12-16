@@ -1393,9 +1393,15 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn open_gate(gate: &std::path::Path) -> tokio::task::JoinHandle<std::io::Result<()>> {
-        let gate = gate.to_owned();
-        tokio::task::spawn_blocking(move || std::fs::write(gate, b""))
+    fn open_gate(gate: &std::path::Path) -> tokio::process::Child {
+        // A failed start can leave the pipe without a reader. Drop the writer with the test
+        // so runtime shutdown never waits for a blocking open.
+        tokio::process::Command::new("sh")
+            .args(["-c", r#": > "$1""#, "sh"])
+            .arg(gate)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
     }
 
     // Mutation: await the lease outside the select over the closed handle -> the first
@@ -1415,9 +1421,9 @@ mod tests {
         );
         let extra = format!(" --request-log {}", log.display());
         let args = gated_fixture_args(dir.path(), &gate, &extra);
-        let release = open_gate(&gate);
+        let mut release = open_gate(&gate);
         let handshake = populate(&args, &log).await;
-        release.await.unwrap().unwrap();
+        assert!(release.wait().await.unwrap().success());
 
         let (vfs, sessions) = mount(&args).await;
         let view = vfs.view();
@@ -1442,10 +1448,10 @@ mod tests {
         assert_eq!(error_message(&output), "tool handle closed");
         assert_eq!(status_fields(&vfs).await[1], "starting");
 
-        let release = open_gate(&gate);
+        let mut release = open_gate(&gate);
         let output = call_do_stuff(&vfs).await;
         assert_ne!(output.status, ToolStatus::Error);
-        release.await.unwrap().unwrap();
+        assert!(release.wait().await.unwrap().success());
         assert_eq!(handshakes(&log), handshake);
         let calls = logged(&log)
             .iter()
