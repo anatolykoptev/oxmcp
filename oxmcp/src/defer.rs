@@ -7,12 +7,14 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::process::{ExitCode, Stdio};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
 const USAGE: &str = "oxmcp defer SHA256 REMINDER -- PROGRAM [ARG ...]";
 const GUIDE: &str = "oxmcp_guide";
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub fn run(args: &[OsString]) -> ExitCode {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
@@ -37,12 +39,7 @@ fn start(args: &[OsString]) -> Result<ExitCode> {
     let digest = digest.to_str().context(USAGE)?;
     let reminder = reminder.to_str().context(USAGE)?;
     ensure!(
-        separator == "--"
-            && !reminder.trim().is_empty()
-            && digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        separator == "--" && !reminder.trim().is_empty() && oxmcp_vfs::is_sha256_hex(digest),
         "{USAGE}"
     );
     let mut command = Command::new(program);
@@ -58,7 +55,7 @@ fn start(args: &[OsString]) -> Result<ExitCode> {
 }
 
 enum Discovery {
-    Handshake { modern: bool },
+    Handshake { modern: bool, seq: u64 },
     Tools { first: bool },
 }
 
@@ -66,17 +63,42 @@ enum Discovery {
 struct Session {
     pending: HashMap<Value, Discovery>,
     guide: Option<Value>,
+    sent: u64,
+    // Newest handshake request that has a success reply. Older replies no longer apply.
+    settled: u64,
+}
+
+fn same_id(a: &Value, b: &Value) -> bool {
+    // Match rmcp's compatibility with servers that echo numeric IDs as strings.
+    matches!((a, b), (Value::Number(n), Value::String(s)) | (Value::String(s), Value::Number(n))
+        if n.as_i64().is_some_and(|n| s.parse::<i64>() == Ok(n)))
 }
 
 impl Session {
+    fn take(&mut self, id: &Value) -> Option<Discovery> {
+        if let Some(discovery) = self.pending.remove(id) {
+            return Some(discovery);
+        }
+        let key = self.pending.keys().find(|key| same_id(key, id))?.clone();
+        self.pending.remove(&key)
+    }
+
     fn request(&mut self, message: Value) -> Option<Value> {
         let method = message["method"].as_str()?;
         let params = &message["params"];
+        if method == "notifications/cancelled" {
+            self.take(&params["requestId"]);
+            return None;
+        }
         let id = message.get("id")?;
         let discovery = match method {
-            "initialize" | "server/discover" => Discovery::Handshake {
-                modern: method == "server/discover",
-            },
+            "initialize" | "server/discover" => {
+                self.sent += 1;
+                Discovery::Handshake {
+                    modern: method == "server/discover",
+                    seq: self.sent,
+                }
+            }
             "tools/list" => Discovery::Tools {
                 first: params["cursor"].is_null(),
             },
@@ -103,14 +125,18 @@ impl Session {
         if message.get("method").is_some() {
             return Ok(false);
         }
-        let Some(discovery) = self.pending.remove(&message["id"]) else {
+        let Some(discovery) = self.take(&message["id"]) else {
             return Ok(false);
         };
         let Some(result) = message.get_mut("result") else {
             return Ok(false);
         };
         match discovery {
-            Discovery::Handshake { modern } => {
+            Discovery::Handshake { modern, seq } => {
+                if seq < self.settled {
+                    return Ok(false);
+                }
+                self.settled = seq;
                 self.guide = None;
                 let Some(text) = result["instructions"].as_str() else {
                     return Ok(false);
@@ -198,12 +224,23 @@ async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<Exi
     };
     // Drain replies after client EOF. Server EOF ends the session even on an open terminal.
     tokio::pin!(responses);
+    let mut client_closed = false;
     tokio::select! {
-        result = requests => { result?; responses.await?; }
+        result = requests => { result?; client_closed = true; }
         result = &mut responses => result?,
     }
-    let status = child.wait().await?;
-    Ok(status
+    // A server that stops reading stdin or keeps running after EOF is stopped.
+    let finish = async {
+        if client_closed {
+            responses.await?;
+        }
+        Ok::<_, anyhow::Error>(child.wait().await?)
+    };
+    let Ok(status) = tokio::time::timeout(SHUTDOWN_GRACE, finish).await else {
+        child.kill().await?;
+        return Ok(ExitCode::FAILURE);
+    };
+    Ok(status?
         .code()
         .and_then(|n| u8::try_from(n).ok())
         .map_or(ExitCode::FAILURE, ExitCode::from))

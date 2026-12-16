@@ -38,6 +38,7 @@ use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node};
 
 pub use live::View;
+pub use mcp::is_sha256_hex;
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{
     BearerRefusal, SERVER_FLAG, Server, Sessions, apply_default_cache_dir, bearer_refusal,
