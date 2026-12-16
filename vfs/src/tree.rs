@@ -1348,6 +1348,12 @@ mod tests {
         assert!(mount[1].reserve_growth(1, 3).is_err());
         drop(changing);
 
+        // Nodes shrink while bytes grow. Neither can be spent before commit.
+        let changing = mount[0].reserve_growth(18, 5).unwrap();
+        assert!(mount[1].reserve_growth(1, 6).is_err());
+        assert!(mount[1].reserve_growth(3, 1).is_err());
+        drop(changing);
+
         // The old entry is back, not the intermediate one: exactly 5 and 5 are left.
         assert_eq!(mount[0].taken(), Some((15, 15)));
         assert!(mount[1].reserve_growth(6, 5).is_err());

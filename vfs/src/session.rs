@@ -2948,7 +2948,6 @@ mod tests {
     }
 
     async fn pair(shared: bool, leave: impl FnOnce(usize, usize) -> (usize, usize)) -> Pair {
-        use tree::Reader as _;
         let dirs: Vec<_> = (0..if shared { 1 } else { 2 })
             .map(|_| tempfile::tempdir().unwrap())
             .collect();
@@ -2959,14 +2958,21 @@ mod tests {
 
         // Measured on a mount of its own, so that the real one starts untouched.
         let measuring = tree::Paths::for_mount(2, false).unwrap();
-        let measured = fixture_revalidation(dir(0), measuring[0].restarted().unwrap());
-        measured
-            .reserve(&recording)
-            .await
-            .unwrap()
-            .unwrap()
-            .commit();
-        let cost = measuring[0].taken().unwrap();
+        let paths = measuring[0].restarted().unwrap();
+        let (budget, attempt) = (paths.bytes.clone(), paths.reservation());
+        let before = budget.remaining();
+        let server = &probe.connector.server;
+        let tree = mcp::catalog(
+            &mcp::Source::replay(recording),
+            &server.resources,
+            &server.tool_filter,
+            &probe.tools,
+            paths,
+        )
+        .await
+        .unwrap();
+        finalize(vec![(server.name.clone(), tree)], &probe.tools).unwrap();
+        let cost = (before - budget.remaining(), attempt.nodes());
         assert!(cost.1 >= 2);
 
         let mount = tree::Paths::for_mount(2, false).unwrap();
@@ -3002,6 +3008,59 @@ mod tests {
         );
         assert!(!recorded(&pair.second));
         assert_eq!(pair.second.template.taken(), None);
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn returning_to_the_mounted_catalog_still_charges_for_the_replacement() {
+        let pair = pair(false, |bytes, nodes| (bytes + bytes / 2, nodes * 4)).await;
+        let mounted = pair
+            .first
+            .fetch(pair.session.peer())
+            .await
+            .unwrap()
+            .digest();
+        let first = Arc::into_inner(pair.first).unwrap();
+        let first = Revalidation::new(
+            first.connector,
+            first.cache,
+            Some(mounted),
+            first.template,
+            first.tools,
+        );
+        let previous = serde_json::from_value(serde_json::json!({
+            "capabilities": {"resources": true, "tools": true, "skills": null},
+            "pages": []
+        }))
+        .unwrap();
+        catalog_cache::store(&first.cache.dir, &first.cache.key, &previous).unwrap();
+        assert_ne!(
+            catalog_cache::load(&first.cache.dir, &first.cache.key)
+                .unwrap()
+                .digest(),
+            mounted
+        );
+        let stopped = Arc::default();
+        assert_eq!(
+            first.run(pair.session.peer(), &stopped).await.unwrap(),
+            CatalogState::Current
+        );
+        assert_eq!(
+            catalog_cache::load(&first.cache.dir, &first.cache.key)
+                .unwrap()
+                .digest(),
+            mounted
+        );
+        assert_eq!(first.template.taken(), Some(pair.cost));
+        let error = pair
+            .second
+            .run(pair.session.peer(), &stopped)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("left after the other servers"),
+            "{error:#}"
+        );
         pair.session.cancel().await.unwrap();
     }
 
