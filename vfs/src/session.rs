@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
+use futures::future::BoxFuture;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::catalog_cache;
+use crate::supervisor::{Link, Phase, Snapshot, Supervisor};
 use crate::tool_filter::ToolFilter;
 use crate::{
     DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
@@ -361,23 +363,6 @@ impl Server {
             Ok(None)
         }
     }
-
-    fn auth<'a>(
-        &mut self,
-        token: Option<&'a str>,
-        token_envs: Arc<[String]>,
-    ) -> Option<credential::Auth<'a>> {
-        if let Some(program) = self.token_command.take() {
-            return Some(credential::Auth::Command(credential::TokenCommand::new(
-                program, token_envs,
-            )));
-        }
-        #[cfg(unix)]
-        if let Some(file) = self.token_file.take() {
-            return Some(credential::Auth::File(file));
-        }
-        token.map(credential::Auth::Static)
-    }
 }
 
 struct Cache {
@@ -666,17 +651,10 @@ pub fn apply_default_cache_dir(servers: &mut [Server]) {
     }
 }
 
-/// How one server's startup ended, as shown in the mount's `status` file.
-pub(crate) struct ServerStatus {
-    pub(crate) name: Option<String>,
-    pub(crate) since: SystemTime,
-    pub(crate) outcome: Result<(), String>,
-}
-
 struct Started {
     tree: tree::Tree,
-    service: Option<mcp::Session>,
-    status: ServerStatus,
+    name: Option<String>,
+    supervisor: Arc<Supervisor<Live>>,
 }
 
 /// A startup stopped by a cancel signal: not a server failure, so nothing is reported for it.
@@ -691,8 +669,127 @@ impl std::fmt::Display for StartupCancelled {
 
 impl std::error::Error for StartupCancelled {}
 
+/// A server's connection settings, kept for the life of the mount. Credentials are read again
+/// on every attempt, so a rotated token or a repaired token file needs no remount.
+struct Connector {
+    server: Server,
+    token_envs: Arc<[String]>,
+}
+
+impl Connector {
+    fn label(&self) -> String {
+        self.server
+            .name
+            .clone()
+            .unwrap_or_else(|| "MCP server".into())
+    }
+
+    fn auth<'a>(&self, token: Option<&'a str>) -> Option<credential::Auth<'a>> {
+        if let Some(program) = &self.server.token_command {
+            return Some(credential::Auth::Command(credential::TokenCommand::new(
+                program.clone(),
+                self.token_envs.clone(),
+            )));
+        }
+        #[cfg(unix)]
+        if let Some(file) = &self.server.token_file {
+            return Some(credential::Auth::File(file.clone()));
+        }
+        token.map(credential::Auth::Static)
+    }
+
+    async fn open(&self) -> Result<mcp::Session> {
+        let label = self.label();
+        let connecting = || format!("connecting to {label}");
+        #[cfg(unix)]
+        self.server.check_token_file().with_context(connecting)?;
+        let token = self
+            .server
+            .bearer_token()
+            .map(|token| token.map(zeroize::Zeroizing::new))
+            .with_context(connecting)?;
+        self.server
+            .check_bearer_transport(token.is_some())
+            .with_context(connecting)?;
+        let auth = self.auth(token.as_ref().map(|token| token.as_str()));
+        mcp::connect(
+            &self.server.uri,
+            &self.server.command,
+            auth,
+            &self.token_envs,
+        )
+        .await
+        .with_context(connecting)
+    }
+}
+
+/// A running MCP session as the supervisor keeps it.
+pub(crate) struct Live {
+    label: String,
+    client: mcp::Client,
+    cache: crate::cache::Cache,
+    session: std::sync::Mutex<Option<mcp::Session>>,
+}
+
+impl Live {
+    fn new(label: String, session: mcp::Session) -> Arc<Self> {
+        mcp::watch_resources(&session);
+        Arc::new(Self {
+            label,
+            client: session.peer().clone(),
+            cache: session.service().clone(),
+            session: std::sync::Mutex::new(Some(session)),
+        })
+    }
+
+    pub(crate) fn client(&self) -> &mcp::Client {
+        &self.client
+    }
+
+    pub(crate) fn cache(&self) -> &crate::cache::Cache {
+        &self.cache
+    }
+}
+
+impl Link for Live {
+    fn is_closed(&self) -> bool {
+        self.client.is_transport_closed()
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let session = self.session.lock().unwrap().take();
+            let Some(session) = session else {
+                return Ok(());
+            };
+            session
+                .cancel()
+                .await
+                .map(drop)
+                .map_err(|error| format!("closing {}: {error:#}", self.label))
+        })
+    }
+}
+
+fn supervise(
+    connector: Arc<Connector>,
+    initial: Result<Option<Arc<Live>>, String>,
+) -> Arc<Supervisor<Live>> {
+    let connect = Arc::new(move || -> BoxFuture<'static, Result<Arc<Live>, String>> {
+        let connector = Arc::clone(&connector);
+        Box::pin(async move {
+            connector
+                .open()
+                .await
+                .map(|session| Live::new(connector.label(), session))
+                .map_err(|error| redact_endpoint(format!("{error:#}"), &connector.server.uri))
+        })
+    });
+    Supervisor::new(connect, initial)
+}
+
 async fn start_server(
-    mut server: Server,
+    server: Server,
     token_envs: Arc<[String]>,
     mut cancelled: watch::Receiver<()>,
     tools: &ToolForm,
@@ -701,22 +798,42 @@ async fn start_server(
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = server.name.clone();
-    let label = name.clone().unwrap_or_else(|| "MCP server".into());
     let token = server.bearer_token();
     let cache = server.cache(&token);
     let replay = cache.as_ref().map(|_| paths.for_replay());
-    let live = paths.reservation();
-    let (tree, service, outcome) = match connect_server(
-        &mut server,
-        token,
-        &token_envs,
-        &mut cancelled,
-        tools,
-        paths,
-    )
-    .await
+    let connector = Arc::new(Connector { server, token_envs });
+    let label = connector.label();
+    if let (Some(cache), Some(paths)) = (&cache, replay)
+        && let Some(recording) = catalog_cache::load(&cache.dir, &cache.key)
     {
-        Ok((tree, service, recording)) => {
+        let replayed = paths.reservation();
+        match mcp::catalog(
+            &mcp::Source::replay(recording),
+            &connector.server.resources,
+            &connector.server.tool_filter,
+            tools,
+            paths,
+        )
+        .await
+        {
+            Ok(tree) => {
+                return Ok(Started {
+                    tree,
+                    name,
+                    supervisor: supervise(connector, Ok(None)),
+                });
+            }
+            Err(replay_error) => {
+                replayed.release();
+                report(format_args!(
+                    "catalog cache: could not replay the recording for {label}: {replay_error:#}"
+                ));
+            }
+        }
+    }
+    let live = paths.reservation();
+    let (tree, initial) = match connect_server(&connector, &mut cancelled, tools, paths).await {
+        Ok((tree, session, recording)) => {
             if let Some(cache) = &cache
                 && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
             {
@@ -724,78 +841,36 @@ async fn start_server(
                     "catalog cache: could not store the recording for {label}: {error:#}"
                 ));
             }
-            (tree, Some(service), Ok(()))
+            (tree, Ok(Some(Live::new(label, session))))
         }
         Err(error) => {
-            let text = redact_endpoint(format!("{error:#}"), &server.uri);
+            let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
             if error.downcast_ref::<StartupCancelled>().is_none() {
                 report(format_args!("{text}"));
             }
             live.release();
-            let cached = cache
-                .as_ref()
-                .and_then(|cache| catalog_cache::load(&cache.dir, &cache.key));
-            let tree = match (replay, cached) {
-                (Some(paths), Some(recording)) => {
-                    let replayed = paths.reservation();
-                    match mcp::catalog(
-                        &mcp::Source::replay(recording),
-                        &server.resources,
-                        &server.tool_filter,
-                        tools,
-                        paths,
-                    )
-                    .await
-                    {
-                        Ok(tree) => tree,
-                        Err(replay_error) => {
-                            replayed.release();
-                            report(format_args!(
-                                "catalog cache: could not replay the recording for {label}: {replay_error:#}"
-                            ));
-                            tree::Tree::empty(bytes, naming)?
-                        }
-                    }
-                }
-                _ => tree::Tree::empty(bytes, naming)?,
-            };
-            (tree, None, Err(text))
+            (tree::Tree::empty(bytes, naming)?, Err(text))
         }
     };
     Ok(Started {
-        status: ServerStatus {
-            name,
-            since: SystemTime::now(),
-            outcome,
-        },
         tree,
-        service,
+        name,
+        supervisor: supervise(connector, initial),
     })
 }
 
 async fn connect_server(
-    server: &mut Server,
-    token: Result<Option<String>>,
-    token_envs: &Arc<[String]>,
+    connector: &Connector,
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
 ) -> Result<(tree::Tree, mcp::Session, mcp::Recording)> {
-    let label = server.name.clone().unwrap_or_else(|| "MCP server".into());
-    #[cfg(unix)]
-    server
-        .check_token_file()
-        .with_context(|| format!("connecting to {label}"))?;
-    let token = token.with_context(|| format!("connecting to {label}"))?;
-    server
-        .check_bearer_transport(token.is_some())
-        .with_context(|| format!("connecting to {label}"))?;
-    let auth = server.auth(token.as_deref(), token_envs.clone());
-    let connect = mcp::connect(&server.uri, &server.command, auth, token_envs);
+    let label = connector.label();
+    let server = &connector.server;
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
-        result = connect => result.with_context(|| format!("connecting to {label}")),
+        result = connector.open() => result,
     }?;
     let source = mcp::Source::live(service.peer().clone())
         .with_context(|| format!("connecting to {label}"))?;
@@ -828,24 +903,28 @@ async fn connect_server(
     }
 }
 
-/// Keeps the MCP clients and their resource watchers alive for a mounted VFS.
-/// A server that failed to start has no session.
-pub struct Sessions(pub(crate) Vec<Option<mcp::Session>>);
+/// Keeps the supervisors of a mounted VFS: each one starts its MCP server on first use and
+/// stops it at shutdown.
+pub struct Sessions(pub(crate) Vec<Arc<Supervisor<Live>>>);
 
 impl Sessions {
     pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.0.into_iter().flatten().collect()).await
+        stop_servers(self.0).await
     }
 }
 
-async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
+async fn stop_servers(servers: Vec<Arc<Supervisor<Live>>>) -> Result<()> {
     let mut pending = JoinSet::new();
-    for service in services {
-        pending.spawn(service.cancel());
+    for server in servers {
+        pending.spawn(async move { server.shutdown().await });
     }
     let mut stopped = Ok(());
     while let Some(result) = pending.join_next().await {
-        stopped = stopped.and(result.and_then(|result| result).map(|_| ()));
+        let outcome = match result {
+            Ok(stop) => stop.map_err(anyhow::Error::msg),
+            Err(error) => Err(error.into()),
+        };
+        stopped = stopped.and(outcome);
     }
     stopped.context("closing MCP sessions")
 }
@@ -855,7 +934,7 @@ pub(crate) async fn start_servers(
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
-) -> Result<Option<(tree::Tree, Sessions, Vec<ServerStatus>)>> {
+) -> Result<Option<(tree::Tree, Sessions, Vec<Option<String>>)>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
@@ -906,25 +985,25 @@ pub(crate) async fn start_servers(
         }
     }
     if stop_requested || failure.is_some() {
-        let services = started
+        let supervisors = started
             .into_iter()
-            .filter_map(|(_, server)| server.service)
+            .map(|(_, server)| server.supervisor)
             .collect();
-        let stopped = stop_servers(services).await;
+        let stopped = stop_servers(supervisors).await;
         if stop_requested {
             return stopped.map(|()| None);
         }
         return Err(failure.unwrap());
     }
-    // The merged tree records each backend by its position in the services slice.
+    // The merged tree records each backend by its position in the supervisors slice.
     started.sort_unstable_by_key(|(index, _)| *index);
     let mut catalogs = Vec::with_capacity(started.len());
-    let mut services = Vec::with_capacity(started.len());
-    let mut statuses = Vec::with_capacity(started.len());
+    let mut supervisors = Vec::with_capacity(started.len());
+    let mut names = Vec::with_capacity(started.len());
     for (_, server) in started {
-        catalogs.push((server.status.name.clone(), server.tree));
-        services.push(server.service);
-        statuses.push(server.status);
+        catalogs.push((server.name.clone(), server.tree));
+        supervisors.push(server.supervisor);
+        names.push(server.name);
     }
     let tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
         Ok(catalogs.pop().unwrap().1)
@@ -942,14 +1021,10 @@ pub(crate) async fn start_servers(
         Ok(tree)
     });
     match tree {
-        Ok(tree) => {
-            for service in services.iter().flatten() {
-                mcp::watch_resources(service);
-            }
-            Ok(Some((tree, Sessions(services), statuses)))
-        }
+        Ok(tree) => Ok(Some((tree, Sessions(supervisors), names))),
         Err(error) => {
-            let _ = stop_servers(services.into_iter().flatten().collect()).await;
+            // The tree error is the one that surfaces; a failed stop adds nothing to it.
+            let _ = stop_servers(supervisors).await;
             Err(error)
         }
     }
@@ -980,22 +1055,23 @@ fn redact_endpoint(error: String, uri: &str) -> String {
 }
 
 /// The `status` file: one tab-separated line per server, `name state since detail`.
-pub(crate) fn render_status(statuses: &[ServerStatus]) -> Vec<u8> {
+pub(crate) fn render_status<'a>(
+    servers: impl IntoIterator<Item = (Option<&'a str>, Snapshot)>,
+) -> Vec<u8> {
     let mut out = String::new();
-    for status in statuses {
-        let (state, detail) = match &status.outcome {
-            Ok(()) => ("ready", ""),
-            Err(error) => ("failed", error.as_str()),
+    for (name, snapshot) in servers {
+        let (state, detail) = match (snapshot.phase, snapshot.failure.as_deref()) {
+            (Phase::Running, _) => ("ready", ""),
+            (Phase::Starting, _) => ("starting", ""),
+            (Phase::Stopping, _) => ("stopping", ""),
+            (Phase::Stopped, Some(detail)) => ("failed", detail),
+            (Phase::Stopped, None) => ("cold", ""),
         };
         let detail = detail.replace(['\t', '\n'], " ");
         out.push_str(&format!(
             "{}\t{state}\t{}\t{detail}\n",
-            status
-                .name
-                .as_deref()
-                .unwrap_or("-")
-                .replace(['\t', '\n'], " "),
-            rfc3339(status.since),
+            name.unwrap_or("-").replace(['\t', '\n'], " "),
+            rfc3339(snapshot.since),
         ));
     }
     out.into_bytes()
@@ -1056,13 +1132,13 @@ mod tests {
 
     #[test]
     fn a_status_row_keeps_one_line_and_four_columns() {
-        let status = ServerStatus {
-            name: Some("a\tb\nc".into()),
+        let snapshot = Snapshot {
+            phase: Phase::Stopped,
             since: SystemTime::UNIX_EPOCH,
-            outcome: Err("x\ty\nz".into()),
+            failure: Some("x\ty\nz".into()),
         };
         assert_eq!(
-            String::from_utf8(render_status(&[status])).unwrap(),
+            String::from_utf8(render_status([(Some("a\tb\nc"), snapshot)])).unwrap(),
             "a b c\tfailed\t1970-01-01T00:00:00Z\tx y z\n"
         );
     }
@@ -1757,7 +1833,11 @@ mod tests {
         let (_, mut servers, _) = parse_mount(&args).unwrap();
         let policy = command_policy(&servers).unwrap();
         let token_envs = token_environment(&servers);
-        let Some(credential::Auth::Command(helper)) = servers[0].auth(None, token_envs) else {
+        let connector = Connector {
+            server: servers.remove(0),
+            token_envs,
+        };
+        let Some(credential::Auth::Command(helper)) = connector.auth(None) else {
             panic!("expected a credential helper");
         };
         let expected = [
@@ -2086,7 +2166,7 @@ mod tests {
             .map(Into::into)
             .collect();
         let (_, servers, _) = parse_mount(&args).unwrap();
-        let (_, sessions, statuses) = start_servers(
+        let (_, sessions, _) = start_servers(
             servers,
             NamingPolicy::Posix,
             ToolForm::bash("oxmcp-tool"),
@@ -2095,11 +2175,11 @@ mod tests {
         .await
         .unwrap()
         .expect("a failed server must not fail the mount");
-        assert!(sessions.0.iter().all(Option::is_none));
-        statuses[0]
-            .outcome
-            .clone()
-            .expect_err("startup must fail: nothing serves these URLs")
+        let snapshot = sessions.0[0].snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        snapshot
+            .failure
+            .expect("startup must fail: nothing serves these URLs")
     }
 
     #[tokio::test]
@@ -2332,7 +2412,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let error = started.status.outcome.as_ref().unwrap_err();
+        let error = started.supervisor.snapshot().failure.unwrap();
         assert!(error.contains("tools page 2"), "{error}");
         let probe = CatalogBudget::with_limit(before);
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
@@ -2359,18 +2439,19 @@ mod tests {
         let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
             .await
             .unwrap();
-        started.status.outcome.as_ref().unwrap();
-        started.service.unwrap().cancel().await.unwrap();
+        assert_eq!(started.supervisor.snapshot().phase, Phase::Running);
+        started.supervisor.shutdown().await.unwrap();
 
-        // With the marker the live attempt fails at once and the replay is the only build:
-        // one byte less than it needs makes it fail part-way.
+        // With the marker the replay is the only build: one byte less than it needs makes it
+        // fail part-way.
         std::fs::write(&marker, b"").unwrap();
         let (server, paths) = start(1 << 30);
         let bytes = paths.bytes.clone();
         let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
             .await
             .unwrap();
-        assert!(started.status.outcome.is_err());
+        assert_eq!(started.supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(started.supervisor.snapshot().failure, None);
         let limit = (1 << 30) - bytes.remaining() - 1;
         let (server, paths) = start(limit);
         let bytes = paths.bytes.clone();
@@ -2379,7 +2460,7 @@ mod tests {
         let started = start_server(server, Arc::from([]), cancelled, &tools, paths)
             .await
             .expect("the empty fallback must fit what the discarded replay released");
-        assert!(started.status.outcome.is_err());
+        assert!(started.supervisor.snapshot().failure.is_some());
         let probe = CatalogBudget::with_limit(limit);
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         assert_eq!(bytes.remaining(), probe.remaining());
@@ -2408,7 +2489,7 @@ mod tests {
         .await
         .unwrap();
         assert!(captured.lines().is_empty(), "{:?}", captured.lines());
-        let error = started.status.outcome.as_ref().unwrap_err();
+        let error = started.supervisor.snapshot().failure.unwrap();
         assert!(error.contains("startup cancelled"), "{error}");
     }
 
@@ -2430,7 +2511,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(started.status.outcome.is_err());
+        assert!(started.supervisor.snapshot().failure.is_some());
         assert_eq!(captured.lines().len(), 1, "{:?}", captured.lines());
     }
 }

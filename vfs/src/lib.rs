@@ -13,10 +13,6 @@ mod policy;
 mod search;
 mod session;
 mod stdio;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the mount by the next step of #43")
-)]
 mod supervisor;
 #[cfg(unix)]
 mod token;
@@ -356,11 +352,6 @@ impl Handles {
     }
 }
 
-struct Backend {
-    client: mcp::Client,
-    cache: Cache,
-}
-
 struct InvalidateAfterTool<'a>(&'a Cache);
 
 impl Drop for InvalidateAfterTool<'_> {
@@ -372,9 +363,9 @@ impl Drop for InvalidateAfterTool<'_> {
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
 pub struct Vfs {
     view: Arc<View>,
-    backends: Vec<Option<Backend>>,
+    supervisors: Vec<Arc<supervisor::Supervisor<session::Live>>>,
     request_timeouts: Vec<Duration>,
-    status: Vec<session::ServerStatus>,
+    names: Vec<Option<String>>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
@@ -434,26 +425,16 @@ impl Vfs {
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
         let policy = session::command_policy(&servers);
-        let Some((tree, sessions, status)) =
+        let Some((tree, sessions, names)) =
             session::start_servers(servers, options.naming, options.tools, stop).await?
         else {
             return Ok(None);
         };
-        let backends = sessions
-            .0
-            .iter()
-            .map(|service| {
-                service.as_ref().map(|service| Backend {
-                    client: service.peer().clone(),
-                    cache: service.service().clone(),
-                })
-            })
-            .collect();
         let vfs = Self {
             view: Arc::new(View::new(tree)),
-            backends,
+            supervisors: sessions.0.clone(),
             request_timeouts: timeouts,
-            status,
+            names,
             handles: Mutex::default(),
             open_budget,
             policy,
@@ -463,19 +444,13 @@ impl Vfs {
         Ok(Some((Arc::new(vfs), sessions)))
     }
 
-    fn backend(&self, server: usize) -> Option<&Backend> {
-        self.backends[server].as_ref()
-    }
-
-    // The text a cached mount reports where a server that failed at startup
-    // would answer: the first line of its failed status detail.
-    fn server_not_running(&self, server: usize) -> String {
-        let detail = self.status[server]
-            .outcome
-            .as_ref()
-            .err()
-            .and_then(|detail| detail.lines().next());
-        format!("server not running: {}", detail.unwrap_or(""))
+    fn status_bytes(&self) -> Vec<u8> {
+        session::render_status(
+            self.names
+                .iter()
+                .zip(&self.supervisors)
+                .map(|(name, supervisor)| (name.as_deref(), supervisor.snapshot())),
+        )
     }
 
     /// The catalog as of now. An adapter takes it once per kernel request.
@@ -531,7 +506,7 @@ impl Vfs {
                     })
                     .unwrap_or_else(|| {
                         let size = match node.entry.kind {
-                            Kind::Status => session::render_status(&self.status).len() as u64,
+                            Kind::Status => self.status_bytes().len() as u64,
                             _ => node.entry.size,
                         };
                         (size, self.mounted)
@@ -571,7 +546,7 @@ impl Vfs {
             Kind::Tool(tool) => (tool.executable.image.clone(), None),
             Kind::Search(executable) => (executable.image.clone(), None),
             Kind::Status => {
-                let bytes = session::render_status(&self.status);
+                let bytes = self.status_bytes();
                 let digest = Sha256::digest(&bytes).into();
                 (
                     bytes.into(),
@@ -579,18 +554,16 @@ impl Vfs {
                 )
             }
             Kind::Resource(resource) => {
-                let Some(backend) = self.backend(node.server) else {
-                    let message = self.server_not_running(node.server);
-                    report(format_args!("{message}"));
-                    return Err(FsError::Io);
+                let lease = match self.supervisors[node.server].lease().await {
+                    Ok(lease) => lease,
+                    Err(not_running) => {
+                        report(format_args!("{not_running}"));
+                        return Err(FsError::Io);
+                    }
                 };
-                let data = backend
-                    .cache
-                    .read(
-                        &backend.client,
-                        resource,
-                        self.request_timeouts[node.server],
-                    )
+                let data = lease
+                    .cache()
+                    .read(lease.client(), resource, self.request_timeouts[node.server])
                     .await
                     .map_err(|e| {
                         report(format_args!("resources/read: {e:#}"));
@@ -856,11 +829,6 @@ impl Vfs {
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
-        let Some(backend) = self.backend(node.server) else {
-            let message = self.server_not_running(node.server);
-            let status = mcp::write_call_error(&mut writer, message).map(|()| ToolStatus::Error);
-            return Ok(Ok((writer, status)));
-        };
         if let Some(policy) = &self.policy {
             let closed = async {
                 if let Some(cancelled) = &mut cancelled {
@@ -881,10 +849,18 @@ impl Vfs {
                 return Ok(Ok((writer, status)));
             }
         }
+        let lease = match self.supervisors[node.server].lease().await {
+            Ok(lease) => lease,
+            Err(not_running) => {
+                let status =
+                    mcp::write_call_error(&mut writer, not_running).map(|()| ToolStatus::Error);
+                return Ok(Ok((writer, status)));
+            }
+        };
         // A failed or cancelled invocation may still have changed remote state.
-        let _invalidate = InvalidateAfterTool(&backend.cache);
+        let _invalidate = InvalidateAfterTool(lease.cache());
         Ok(mcp::call(
-            &backend.client,
+            lease.client(),
             &tool.name,
             arguments,
             self.request_timeouts[node.server],
@@ -1196,24 +1172,218 @@ mod tests {
             .lookup(&view, tools, OsStr::new("do_stuff"))
             .unwrap()
             .ino;
-        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
-        let text = String::from_utf8(read_all(&vfs, status).await).unwrap();
-        let fields: Vec<_> = text.trim_end().splitn(4, '\t').collect();
-        assert_eq!(fields[..2], ["-", "failed"], "{text}");
-        assert!(
-            fields[3].starts_with("connecting to MCP server: "),
-            "{text}"
-        );
+        let cold = status_fields(&vfs).await;
+        assert_eq!((cold[0].as_str(), cold[1].as_str()), ("-", "cold"));
+        assert_eq!(cold[3], "");
         let opened = vfs.open(&view, tool).await.unwrap();
         let output = vfs
             .invoke(&view, tool, opened.fh, Map::new())
             .await
             .unwrap();
         assert_eq!(output.status, ToolStatus::Error);
-        let body: Value = serde_json::from_slice(&output.bytes).unwrap();
-        let message = body["error"]["message"].as_str().expect("an error message");
-        assert!(message.starts_with("server not running: "), "{message}");
+        let message = error_message(&output);
+        assert!(
+            message.starts_with("server not running: connecting to MCP server: "),
+            "{message}"
+        );
+        let failed = status_fields(&vfs).await;
+        assert_eq!((failed[0].as_str(), failed[1].as_str()), ("-", "failed"));
+        assert!(
+            failed[3].starts_with("connecting to MCP server: "),
+            "{failed:?}"
+        );
         sessions.shutdown().await.unwrap();
+    }
+
+    async fn status_fields(vfs: &Vfs) -> Vec<String> {
+        let view = vfs.view();
+        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+        let text = String::from_utf8(read_all(vfs, status).await).unwrap();
+        text.strip_suffix('\n')
+            .expect("a status line ends with a newline")
+            .splitn(4, '\t')
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn error_message(output: &ToolOutput) -> String {
+        let body: Value = serde_json::from_slice(&output.bytes).unwrap();
+        body["error"]["message"]
+            .as_str()
+            .expect("an error message")
+            .to_owned()
+    }
+
+    async fn call_do_stuff(vfs: &Vfs) -> ToolOutput {
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        let opened = vfs.open(&view, tool).await.unwrap();
+        vfs.invoke(&view, tool, opened.fh, Map::new())
+            .await
+            .unwrap()
+    }
+
+    fn logged(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn handshakes(log: &std::path::Path) -> usize {
+        logged(log)
+            .iter()
+            .filter(|method| matches!(method.as_str(), "initialize" | "server/discover"))
+            .count()
+    }
+
+    async fn mount(args: &[std::ffi::OsString]) -> (Arc<Vfs>, Sessions) {
+        let (_, servers, _) = parse_mount(args).unwrap();
+        Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a cached server must not fail the mount")
+    }
+
+    // Mounts once so the catalog cache holds the server, and returns the handshake lines that
+    // mount logged. The log is empty again when this returns.
+    async fn populate(args: &[std::ffi::OsString], log: &std::path::Path) -> usize {
+        let (_vfs, sessions) = mount(args).await;
+        sessions.shutdown().await.unwrap();
+        let handshake = handshakes(log);
+        assert!(handshake > 0, "{:?}", logged(log));
+        std::fs::write(log, b"").unwrap();
+        handshake
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_at_mount_when_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        let handshake = populate(&args, &log).await;
+
+        let (vfs, sessions) = mount(&args).await;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert!(listing(&view, tools).contains(&"do_stuff".to_owned()));
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert!(!read_all(&vfs, tool).await.is_empty());
+        let cold = status_fields(&vfs).await;
+        assert_eq!(
+            (cold[0].as_str(), cold[1].as_str(), cold[3].as_str()),
+            ("-", "cold", "")
+        );
+        assert_eq!(logged(&log), Vec::<String>::new());
+
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(handshakes(&log), handshake);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_calls_start_one_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        let handshake = populate(&args, &log).await;
+
+        let (vfs, sessions) = mount(&args).await;
+        let outputs = futures::future::join_all((0..8).map(|_| call_do_stuff(vfs.as_ref()))).await;
+        assert_eq!(outputs.len(), 8);
+        assert!(
+            outputs
+                .iter()
+                .all(|output| output.status != ToolStatus::Error)
+        );
+        assert_eq!(handshakes(&log), handshake);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_denied_call_does_not_start_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+
+        let mut denying: Vec<std::ffi::OsString> = ["--policy-command", "/usr/bin/false"]
+            .map(Into::into)
+            .into();
+        denying.extend(args);
+        let (vfs, sessions) = mount(&denying).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        let message = error_message(&output);
+        assert!(message.starts_with("denied by policy: "), "{message}");
+        assert_eq!(logged(&log), Vec::<String>::new());
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_is_retried_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+
+        std::fs::write(&marker, b"").unwrap();
+        let (vfs, sessions) = mount(&args).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        let message = error_message(&output);
+        assert!(
+            message.starts_with("server not running: connecting to MCP server: "),
+            "{message}"
+        );
+        assert_eq!(status_fields(&vfs).await[1], "failed");
+
+        std::fs::remove_file(&marker).unwrap();
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_a_lazily_started_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --request-log {} --exit-marker {}",
+            log.display(),
+            exited.display()
+        );
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+        std::fs::remove_file(&exited).unwrap();
+
+        let (vfs, sessions) = mount(&args).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert!(!exited.exists());
+        sessions.shutdown().await.unwrap();
+        assert!(exited.exists());
+
+        std::fs::write(&log, b"").unwrap();
+        let (_vfs, sessions) = mount(&args).await;
+        sessions.shutdown().await.unwrap();
+        assert_eq!(logged(&log), Vec::<String>::new());
     }
 
     #[tokio::test]
