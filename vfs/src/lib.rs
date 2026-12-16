@@ -1867,6 +1867,47 @@ mod tests {
         }
     }
 
+    // The token is unchanged, so the warm mount replays without asking the server. The first
+    // call is the first request, and it is where a refusal shows. The server stops accepting the
+    // token with a JSON-RPC error body and no challenge header, and the entry must go, or every
+    // later mount would list a catalog the token may no longer see.
+    // Mutation: call `open(None)` instead of `reopen` in `supervise` -> the entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revoked_token_drops_the_entry_on_the_first_call_after_a_replay() {
+        for status in ["401", "403"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+            let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
+            write_token(&required, "synthetic-one");
+            write_token(&token, "synthetic-one");
+            let (mut server, uri) = http_fixture(
+                Some(&required),
+                &[
+                    OsStr::new("--refuse"),
+                    OsStr::new("initialize"),
+                    OsStr::new(status),
+                    marker.as_os_str(),
+                ],
+            )
+            .await;
+            let args = http_cached_args(&cache, &token, &uri);
+            assert!(mounted_tools(&args).await);
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+
+            std::fs::write(&marker, b"").unwrap();
+            let (vfs, sessions) = mount(&args).await;
+            assert!(listing(&vfs.view(), ROOT).contains(&"tools".to_owned()));
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+            let output = call_do_stuff(&vfs).await;
+            assert_eq!(output.status, ToolStatus::Error, "{status}");
+            assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new(), "{status}");
+            sessions.shutdown().await.unwrap();
+            server.kill().await.unwrap();
+            assert!(!mounted_tools(&args).await, "{status}");
+        }
+    }
+
     // The cache key ignores credentials, so a catalog recorded for no credential is on disk
     // under the key a credential mount of the same endpoint would load, and the reverse.
     // Mutation: compare only `entry.credential.is_some()` in `Connector::replayable` -> the

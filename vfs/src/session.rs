@@ -273,15 +273,17 @@ impl Server {
     // No cache directory (the library default), no readable working directory, or a credential
     // the cache cannot bind to: the server mounts without a cache. `token` is what
     // `bearer_token` resolved. A bearer token on an http(s) server binds each entry to the
-    // token's keyed digest. A token on a stdio server, an unreadable token, HTTP Basic userinfo
-    // in the URL and a query string, which may carry a credential, keep no cache.
+    // token's keyed digest, on platforms that can keep the key file private. A token on a stdio
+    // server, an unreadable token, HTTP Basic userinfo in the URL and a query string, which may
+    // carry a credential, keep no cache.
     fn cache(&self, token: &Result<Option<Token>>) -> Option<Cache> {
         let dir = self.cache_dir.clone()?;
         let bearer = self.token_source_count() > 0 || matches!(token, Ok(Some(_)));
         let url_credential = url::Url::parse(&self.uri).is_ok_and(|url| {
             !url.username().is_empty() || url.password().is_some() || url.query().is_some()
         });
-        if token.is_err() || url_credential || (bearer && self.uri == "stdio://") {
+        let unbindable = self.uri == "stdio://" || cfg!(not(unix));
+        if token.is_err() || url_credential || (bearer && unbindable) {
             return None;
         }
         let cwd = std::env::current_dir().ok()?;
@@ -402,6 +404,7 @@ impl Server {
 /// A bearer token read from the environment, wiped when dropped.
 type Token = zeroize::Zeroizing<String>;
 
+#[derive(Clone)]
 struct Cache {
     dir: PathBuf,
     key: catalog_cache::Key,
@@ -713,6 +716,7 @@ impl std::error::Error for StartupCancelled {}
 struct Connector {
     server: Server,
     token_envs: Arc<[String]>,
+    cache: Option<Cache>,
 }
 
 impl Connector {
@@ -764,6 +768,22 @@ impl Connector {
             .context("the server has no bearer token")?
             .digest(key)
             .await
+    }
+
+    // Open a session outside a discovery: the first call after a replayed mount, or a restart. A
+    // 401 or 403 on the way drops the cached catalog, so a token the server revoked without
+    // changing it does not keep replaying.
+    async fn reopen(&self) -> Result<mcp::Session> {
+        let ledger = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.credential.clone())
+            .map(|key| Arc::new(credential::Ledger::new(key)));
+        let session = self.open(ledger.clone()).await;
+        if let Some(cache) = &self.cache {
+            settle(cache, &self.label(), ledger.as_deref(), None);
+        }
+        session
     }
 
     async fn open(&self, ledger: Option<Arc<credential::Ledger>>) -> Result<mcp::Session> {
@@ -844,7 +864,7 @@ fn supervise(
         let connector = Arc::clone(&connector);
         Box::pin(async move {
             connector
-                .open(None)
+                .reopen()
                 .await
                 .map(|session| Live::new(connector.label(), session))
                 .map_err(|error| redact_endpoint(format!("{error:#}"), &connector.server.uri))
@@ -865,7 +885,11 @@ async fn start_server(
     let name = server.name.clone();
     let cache = server.cache(&server.bearer_token());
     let replay = cache.as_ref().map(|_| paths.for_replay());
-    let connector = Arc::new(Connector { server, token_envs });
+    let connector = Arc::new(Connector {
+        server,
+        token_envs,
+        cache: cache.clone(),
+    });
     let label = connector.label();
     if let (Some(cache), Some(paths)) = (&cache, replay)
         && let Some(recording) = connector.replayable(cache).await
@@ -1978,6 +2002,7 @@ mod tests {
         let connector = Connector {
             server: servers.remove(0),
             token_envs,
+            cache: None,
         };
         let Some(credential::Auth::Command(helper)) = connector.auth(None) else {
             panic!("expected a credential helper");
