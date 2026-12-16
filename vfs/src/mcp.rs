@@ -88,11 +88,33 @@ pub(crate) struct Recording {
 pub(crate) type RecordingDigest = [u8; 32];
 
 impl Recording {
-    /// Equal for recordings of the same answers, whatever order concurrent listings
-    /// recorded their pages in.
+    /// Equal for recordings with the same entries, whatever order concurrent listings
+    /// recorded their pages in and however the server cut them into pages: the pagination
+    /// cursors are transport, not catalog.
     pub(crate) fn digest(&self) -> RecordingDigest {
-        let mut pages: Vec<_> = self.pages.iter().collect();
-        pages.sort_by(|a, b| (&a.method, &a.directory).cmp(&(&b.method, &b.directory)));
+        let mut pages: Vec<_> = self
+            .pages
+            .iter()
+            .map(|page| {
+                let entries: Vec<&Value> = page
+                    .answers
+                    .iter()
+                    .flat_map(|answer| match answer.as_object() {
+                        Some(fields) => fields
+                            .iter()
+                            .filter(|(name, _)| *name != "nextCursor")
+                            .flat_map(|(_, field)| match field {
+                                Value::Array(items) => items.iter().collect(),
+                                other => vec![other],
+                            })
+                            .collect(),
+                        None => vec![answer],
+                    })
+                    .collect();
+                (&page.method, &page.directory, entries)
+            })
+            .collect();
+        pages.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let bytes = serde_json::to_vec(&(&self.capabilities, pages))
             .expect("a recording of JSON values serializes");
         Sha256::digest(bytes).into()

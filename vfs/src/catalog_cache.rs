@@ -235,6 +235,24 @@ mod tests {
     }
 
     #[test]
+    fn pagination_cursors_and_page_boundaries_do_not_change_the_digest() {
+        let listed = |answers: serde_json::Value| -> Recording {
+            serde_json::from_value(json!({
+                "capabilities": {"resources": true, "tools": true, "skills": null},
+                "pages": [{"method": "tools/list", "directory": null, "answers": answers}]
+            }))
+            .unwrap()
+        };
+        let paged = listed(json!([{"tools": [1, 2], "nextCursor": "a"}, {"tools": [3]}]));
+        let recut = listed(json!([{"tools": [1], "nextCursor": "x"}, {"tools": [2, 3]}]));
+        let one_page = listed(json!([{"tools": [1, 2, 3]}]));
+        assert_eq!(paged.digest(), recut.digest());
+        assert_eq!(paged.digest(), one_page.digest());
+        let changed = listed(json!([{"tools": [1, 2], "nextCursor": "a"}, {"tools": [4]}]));
+        assert_ne!(paged.digest(), changed.digest());
+    }
+
+    #[test]
     fn no_temp_file_is_left_in_the_directory_after_a_store() {
         let dir = tempfile::tempdir().unwrap();
         let key = key("stdio://", &[OsString::from("server")], None);

@@ -224,6 +224,7 @@ const MAX_PROJECTED_NODES: usize = 262_144;
 struct Start {
     nodes: usize,
     fixed_bytes: usize,
+    servers: usize,
 }
 
 pub(crate) struct Paths {
@@ -329,6 +330,7 @@ impl Paths {
                 start: Start {
                     nodes: remaining_nodes,
                     fixed_bytes: 0,
+                    servers,
                 },
             })
             .collect())
@@ -376,6 +378,18 @@ impl Paths {
             windows_skill_roots: BTreeMap::new(),
             start: self.start,
         })
+    }
+
+    /// How many servers the mount this collector was made for has.
+    pub(crate) fn mount_servers(&self) -> usize {
+        self.start.servers
+    }
+
+    /// The same collector, restarting with only `remaining` bytes of the pool left.
+    #[cfg(test)]
+    pub(crate) fn tightened(mut self, remaining: usize) -> Self {
+        self.start.fixed_bytes = CatalogBudget::default().remaining() - remaining;
+        self
     }
 
     pub(crate) fn naming(&self) -> NamingPolicy {

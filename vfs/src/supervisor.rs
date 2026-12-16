@@ -136,6 +136,13 @@ impl<L: Link> Attempt<L> {
     }
 }
 
+/// How many leases are held, and how many have been released since the supervisor began.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Activity {
+    pub(crate) held: usize,
+    pub(crate) released: u64,
+}
+
 struct State<L: Link> {
     phase: Phase,
     since: SystemTime,
@@ -143,7 +150,20 @@ struct State<L: Link> {
     link: Option<Arc<L>>,
     attempt: Option<Arc<Attempt<L>>>,
     shutdown: Option<watch::Receiver<Option<Result<(), String>>>>,
-    leases: usize,
+    activity: watch::Sender<Activity>,
+}
+
+impl<L: Link> State<L> {
+    fn hold(&self) {
+        self.activity.send_modify(|activity| activity.held += 1);
+    }
+
+    fn release(&self) {
+        self.activity.send_modify(|activity| {
+            activity.held -= 1;
+            activity.released += 1;
+        });
+    }
 }
 
 pub(crate) struct Supervisor<L: Link> {
@@ -175,7 +195,7 @@ impl<L: Link> Supervisor<L> {
                 link,
                 attempt: None,
                 shutdown: None,
-                leases: 0,
+                activity: watch::Sender::new(Activity::default()),
             })),
         })
     }
@@ -190,7 +210,7 @@ impl<L: Link> Supervisor<L> {
             }
             if let Some(link) = state.link.clone() {
                 if !link.is_closed() {
-                    state.leases += 1;
+                    state.hold();
                     return Ok(Lease {
                         supervisor: Arc::clone(self),
                         link,
@@ -215,7 +235,7 @@ impl<L: Link> Supervisor<L> {
             Err(failure) => return Err(NotRunning::failed(failure)),
         };
         // The attempt's link is held only while this same lock section still finds it running.
-        let mut state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap();
         if state.shutdown.is_some() {
             return Err(NotRunning::new("shutting down"));
         }
@@ -226,11 +246,21 @@ impl<L: Link> Supervisor<L> {
         if !held {
             return Err(NotRunning::new("server exited"));
         }
-        state.leases += 1;
+        state.hold();
         Ok(Lease {
             supervisor: Arc::clone(self),
             link,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.state.lock().unwrap().activity.borrow().held
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link(&self) -> Option<Arc<L>> {
+        self.state.lock().unwrap().link.clone()
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -327,7 +357,7 @@ impl<L: Link> Supervisor<L> {
                     state.link = Some(link.clone());
                     state.phase = Phase::Running;
                     state.failure = None;
-                    state.leases += 1;
+                    state.hold();
                     Some(Arc::clone(link))
                 }
                 Err(failure) => {
@@ -359,6 +389,13 @@ pub(crate) struct Lease<L: Link> {
     link: Arc<L>,
 }
 
+impl<L: Link> Lease<L> {
+    /// Follows how many leases the supervisor holds, so background work can wait behind calls.
+    pub(crate) fn activity(&self) -> watch::Receiver<Activity> {
+        self.supervisor.state.lock().unwrap().activity.subscribe()
+    }
+}
+
 impl<L: Link> Deref for Lease<L> {
     type Target = L;
 
@@ -369,7 +406,7 @@ impl<L: Link> Deref for Lease<L> {
 
 impl<L: Link> Drop for Lease<L> {
     fn drop(&mut self) {
-        self.supervisor.state.lock().unwrap().leases -= 1;
+        self.supervisor.state.lock().unwrap().release();
     }
 }
 
@@ -821,15 +858,43 @@ mod tests {
                 .expect("the start must wake its waiter")
                 .unwrap(),
         );
-        assert_eq!(supervisor.state.lock().unwrap().leases, 1);
+        assert_eq!(supervisor.held(), 1);
         assert_eq!(supervisor.snapshot().note.as_deref(), Some("revalidating"));
 
         tokio::time::timeout(Duration::from_secs(30), supervisor.shutdown())
             .await
             .expect("shutdown must release the lease")
             .unwrap();
-        assert_eq!(supervisor.state.lock().unwrap().leases, 0);
+        assert_eq!(supervisor.held(), 0);
         assert_eq!(supervisor.snapshot().note, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_work_waits_for_the_calls_after_a_start_to_finish() {
+        let supervisor = Supervisor::new(
+            Arc::new(|| {
+                Box::pin(async {
+                    Ok(Arc::new(Busy {
+                        lease: Mutex::new(None),
+                    }))
+                })
+            }),
+            Ok(None),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(30), supervisor.lease())
+            .await
+            .expect("the start must wake its waiter")
+            .unwrap();
+        let second = supervisor.lease().await.unwrap();
+        let mut activity = first.lease.lock().unwrap().as_ref().unwrap().activity();
+        let baseline = activity.borrow().released;
+        let finished = |activity: &Activity| activity.released > baseline && activity.held <= 1;
+
+        assert!(activity.wait_for(finished).now_or_never().is_none());
+        drop(first);
+        assert!(activity.wait_for(finished).now_or_never().is_none());
+        drop(second);
+        assert!(activity.wait_for(finished).now_or_never().is_some());
     }
 
     #[tokio::test(start_paused = true)]

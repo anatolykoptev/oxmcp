@@ -903,6 +903,8 @@ impl Vfs {
 mod tests {
     use std::time::{Instant, UNIX_EPOCH};
 
+    use crate::supervisor::Link as _;
+
     use super::*;
 
     // Mutation: set MAX_REQUEST_TIMEOUT to Duration::from_secs(7200) and this goes RED.
@@ -1580,10 +1582,15 @@ mod tests {
         cache_file(dir, to)
     }
 
+    // The running session of the only server. No lease is held: a held lease would keep the
+    // revalidation waiting behind it.
+    fn live(vfs: &Vfs) -> Arc<session::Live> {
+        vfs.supervisors[0].link().expect("the server is running")
+    }
+
     // Waits for the background revalidation that the first start began.
     async fn revalidated(vfs: &Vfs) {
-        let lease = vfs.supervisors[0].lease().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(30), lease.revalidated())
+        tokio::time::timeout(Duration::from_secs(30), live(vfs).revalidated())
             .await
             .expect("the cached catalog was never revalidated");
     }
@@ -1692,18 +1699,72 @@ mod tests {
 
         let (vfs, sessions) = mount(&holding).await;
         assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        let live = live(&vfs);
+        tokio::time::timeout(Duration::from_secs(30), live.fetching())
+            .await
+            .expect("the revalidation never began");
         let status = status_fields(&vfs).await;
         assert_eq!(
             (status[1].as_str(), status[3].as_str()),
             ("ready", "revalidating catalog")
         );
+        // Taking and dropping a lease gives a handle on the supervisor's lease count.
+        let mut activity = vfs.supervisors[0].lease().await.unwrap().activity();
+
         tokio::time::timeout(Duration::from_secs(30), sessions.shutdown())
             .await
             .expect("shutdown waited for a revalidation the server never answers")
             .unwrap();
         assert!(exited.exists());
+        // The task ended with the session: its lease is gone and it published nothing, not
+        // even the failure that a closed transport would have given it.
+        tokio::time::timeout(Duration::from_secs(30), activity.wait_for(|a| a.held == 0))
+            .await
+            .expect("the revalidation outlived the session")
+            .unwrap();
+        assert_eq!(live.note().as_deref(), Some("revalidating catalog"));
         let status = status_fields(&vfs).await;
         assert_eq!((status[1].as_str(), status[3].as_str()), ("cold", ""));
+    }
+
+    // A server that answers one request at a time and stops reading after its first
+    // discovery reply: a discovery sent ahead of the first call would leave the call unanswered.
+    #[tokio::test]
+    async fn the_first_call_runs_before_the_revalidation_on_a_one_request_at_a_time_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let serial = cached_fixture_args(dir.path(), &marker, &format!("{extra} --stop-reading"));
+        seed(
+            dir.path(),
+            &cache_key("stdio://", &recorded),
+            &cache_key("stdio://", &serial),
+        );
+
+        let (vfs, sessions) = mount(&serial).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(
+            output.status,
+            ToolStatus::Error,
+            "{}",
+            error_message(&output)
+        );
+        let methods = logged(&log);
+        let call = methods.iter().position(|method| method == "tools/call");
+        let list = methods.iter().position(|method| method == "tools/list");
+        assert!(
+            call.is_some() && list.is_none_or(|list| call < Some(list)),
+            "{methods:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(30), live(&vfs).fetching())
+            .await
+            .expect("the revalidation never began after the call");
+        tokio::time::timeout(Duration::from_secs(30), sessions.shutdown())
+            .await
+            .expect("shutdown waited for a server that stopped reading")
+            .unwrap();
     }
 
     #[tokio::test]
