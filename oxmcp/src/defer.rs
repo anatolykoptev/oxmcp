@@ -1,0 +1,210 @@
+// Modified in OxMCP.
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{self, BufRead, Write};
+use std::process::{ExitCode, Stdio};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+const USAGE: &str = "oxmcp defer SHA256 REMINDER -- PROGRAM [ARG ...]";
+const GUIDE: &str = "oxmcp_guide";
+
+pub fn run(args: &[OsString]) -> ExitCode {
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!(
+            "{USAGE}\nKeep REMINDER visible and serve reviewed instructions on demand via {GUIDE}."
+        );
+        return ExitCode::SUCCESS;
+    }
+    match start(args) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("oxmcp defer: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start(args: &[OsString]) -> Result<ExitCode> {
+    let [digest, reminder, separator, program, argv @ ..] = args else {
+        bail!("{USAGE}");
+    };
+    let digest = digest.to_str().context(USAGE)?;
+    let reminder = reminder.to_str().context(USAGE)?;
+    ensure!(
+        separator == "--"
+            && !reminder.trim().is_empty()
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "{USAGE}"
+    );
+    let mut command = Command::new(program);
+    command
+        .args(argv)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(relay(command, digest, reminder))
+}
+
+enum Discovery {
+    Handshake { modern: bool },
+    Tools { first: bool },
+}
+
+#[derive(Default)]
+struct Session {
+    pending: HashMap<Value, Discovery>,
+    guide: Option<Value>,
+}
+
+impl Session {
+    fn request(&mut self, message: Value) -> Option<Value> {
+        let method = message["method"].as_str()?;
+        let params = &message["params"];
+        let id = message.get("id")?;
+        let discovery = match method {
+            "initialize" | "server/discover" => Discovery::Handshake {
+                modern: method == "server/discover",
+            },
+            "tools/list" => Discovery::Tools {
+                first: params["cursor"].is_null(),
+            },
+            "tools/call" if params["name"] == GUIDE => {
+                let guide = self.guide.as_ref()?;
+                if params
+                    .get("arguments")
+                    .is_some_and(|a| a.as_object().is_none_or(|o| !o.is_empty()))
+                {
+                    return Some(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Guide takes no arguments"}}),
+                    );
+                }
+                return Some(json!({"jsonrpc":"2.0","id":id,"result":guide}));
+            }
+            _ => return None,
+        };
+        self.pending.insert(id.clone(), discovery);
+        None
+    }
+
+    fn reply(&mut self, message: &mut Value, digest: &str, reminder: &str) -> Result<bool> {
+        // A server request can share an id with an outstanding client request.
+        if message.get("method").is_some() {
+            return Ok(false);
+        }
+        let Some(discovery) = self.pending.remove(&message["id"]) else {
+            return Ok(false);
+        };
+        let Some(result) = message.get_mut("result") else {
+            return Ok(false);
+        };
+        match discovery {
+            Discovery::Handshake { modern } => {
+                self.guide = None;
+                let Some(text) = result["instructions"].as_str() else {
+                    return Ok(false);
+                };
+                if !result["capabilities"]["tools"].is_object()
+                    || text.is_empty()
+                    || format!("{:x}", Sha256::digest(text)) != digest
+                {
+                    return Ok(false);
+                }
+                let mut result_body = json!({"content":[{"type":"text","text":text}]});
+                if modern {
+                    result_body["resultType"] = "complete".into();
+                }
+                self.guide = Some(result_body);
+                result["instructions"] = format!("Read {GUIDE} first. {reminder}").into();
+            }
+            Discovery::Tools { first } => {
+                if self.guide.is_none() {
+                    return Ok(false);
+                }
+                let tools = result
+                    .get_mut("tools")
+                    .and_then(Value::as_array_mut)
+                    .context("invalid tools/list reply")?;
+                ensure!(
+                    !tools.iter().any(|t| t["name"] == GUIDE),
+                    "server uses reserved tool {GUIDE}"
+                );
+                if !first {
+                    return Ok(false);
+                }
+                tools.push(json!({
+                    "name":GUIDE,
+                    "description":"Read the full server instructions before using its tools.",
+                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                    "annotations":{"readOnlyHint":true,"openWorldHint":false}
+                }));
+            }
+        }
+        Ok(true)
+    }
+}
+
+async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<ExitCode> {
+    let mut child = command.spawn().context("starting stdio server")?;
+    let mut input = child.stdin.take().context("server stdin")?;
+    let mut replies = BufReader::new(child.stdout.take().context("server stdout")?).lines();
+    // A blocking read on the terminal must not keep the runtime alive after the server exits.
+    let (tx, mut client) = mpsc::channel(1);
+    std::thread::Builder::new().spawn(move || {
+        for line in io::stdin().lock().lines() {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    })?;
+    let session = RefCell::new(Session::default());
+    let session_ref = &session;
+    let requests = async move {
+        while let Some(line) = client.recv().await {
+            let mut line = line?;
+            if let Ok(message) = serde_json::from_str(&line)
+                && let Some(reply) = session_ref.borrow_mut().request(message)
+            {
+                writeln!(io::stdout().lock(), "{reply}")?;
+                continue;
+            }
+            line.push('\n');
+            input.write_all(line.as_bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let responses = async {
+        while let Some(mut line) = replies.next_line().await? {
+            if !session.borrow().pending.is_empty()
+                && let Ok(mut message) = serde_json::from_str(&line)
+                && session.borrow_mut().reply(&mut message, digest, reminder)?
+            {
+                line = message.to_string();
+            }
+            writeln!(io::stdout().lock(), "{line}")?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    // Drain replies after client EOF. Server EOF ends the session even on an open terminal.
+    tokio::pin!(responses);
+    tokio::select! {
+        result = requests => { result?; responses.await?; }
+        result = &mut responses => result?,
+    }
+    let status = child.wait().await?;
+    Ok(status
+        .code()
+        .and_then(|n| u8::try_from(n).ok())
+        .map_or(ExitCode::FAILURE, ExitCode::from))
+}
