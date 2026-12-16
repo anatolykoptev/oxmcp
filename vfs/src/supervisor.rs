@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 /// The connected thing a supervisor keeps alive.
 pub(crate) trait Link: Send + Sync + 'static {
     fn is_closed(&self) -> bool;
-    fn stop(&self) -> BoxFuture<'_, ()>;
+    fn stop(&self) -> BoxFuture<'_, Result<(), String>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,13 +26,6 @@ pub(crate) enum Phase {
 
 pub(crate) struct Snapshot {
     pub(crate) phase: Phase,
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "read by the status surface that consumes the supervisor (#43)"
-        )
-    )]
     pub(crate) since: SystemTime,
     pub(crate) failure: Option<String>,
 }
@@ -105,7 +98,7 @@ struct State<L: Link> {
     failure: Option<String>,
     link: Option<Arc<L>>,
     attempt: Option<Arc<Attempt<L>>>,
-    shutdown: Option<watch::Receiver<bool>>,
+    shutdown: Option<watch::Receiver<Option<Result<(), String>>>>,
     leases: usize,
 }
 
@@ -118,9 +111,13 @@ impl<L: Link> Supervisor<L> {
     /// The connect future must release partially initialized resources when dropped.
     pub(crate) fn new(
         connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
-        running: Option<Arc<L>>,
+        initial: Result<Option<Arc<L>>, String>,
     ) -> Arc<Self> {
-        let phase = if running.is_some() {
+        let (link, failure) = match initial {
+            Ok(link) => (link, None),
+            Err(detail) => (None, Some(detail)),
+        };
+        let phase = if link.is_some() {
             Phase::Running
         } else {
             Phase::Stopped
@@ -130,8 +127,8 @@ impl<L: Link> Supervisor<L> {
             state: Arc::new(Mutex::new(State {
                 phase,
                 since: SystemTime::now(),
-                failure: None,
-                link: running,
+                failure,
+                link,
                 attempt: None,
                 shutdown: None,
                 leases: 0,
@@ -193,7 +190,14 @@ impl<L: Link> Supervisor<L> {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let exited = state.phase == Phase::Running
+            && state.link.as_ref().is_some_and(|link| link.is_closed());
+        if exited {
+            state.phase = Phase::Stopped;
+            state.since = SystemTime::now();
+            state.failure = Some("server exited".to_string());
+        }
         Snapshot {
             phase: state.phase,
             since: state.since,
@@ -201,14 +205,15 @@ impl<L: Link> Supervisor<L> {
         }
     }
 
-    /// Cancels a pending connect and waits for link cleanup. Later leases fail with "shutting down".
-    pub(crate) async fn shutdown(&self) {
+    /// Cancels a pending connect and waits for link cleanup, returning how the stop ended. Later
+    /// leases fail with "shutting down".
+    pub(crate) async fn shutdown(&self) -> Result<(), String> {
         let mut completion = {
             let mut state = self.state.lock().unwrap();
             if let Some(completion) = &state.shutdown {
                 completion.clone()
             } else {
-                let (finished, completion) = watch::channel(false);
+                let (finished, completion) = watch::channel::<Option<Result<(), String>>>(None);
                 state.shutdown = Some(completion.clone());
                 state.phase = Phase::Stopping;
                 state.since = SystemTime::now();
@@ -219,25 +224,30 @@ impl<L: Link> Supervisor<L> {
                 let shared_state = Arc::clone(&self.state);
                 tokio::spawn(async move {
                     if let Some(attempt) = attempt {
-                        // The start task handles the outcome, including stopping a late link.
+                        // The start task installs a link that connected late before it stores
+                        // its outcome, so the stop below covers it.
                         let _ = attempt.result().await;
                     }
                     let link = shared_state.lock().unwrap().link.take();
-                    if let Some(link) = link {
-                        link.stop().await;
-                    }
+                    let stopped = match link {
+                        Some(link) => link.stop().await,
+                        None => Ok(()),
+                    };
                     let mut state = shared_state.lock().unwrap();
                     state.phase = Phase::Stopped;
                     state.since = SystemTime::now();
-                    finished.send_replace(true);
+                    finished.send_replace(Some(stopped));
                 });
                 completion
             }
         };
-        completion
-            .wait_for(|finished| *finished)
+        let finished = completion
+            .wait_for(Option::is_some)
             .await
             .expect("the shutdown task marks completion before dropping its sender");
+        finished
+            .clone()
+            .expect("wait_for returns only a stored stop result")
     }
 
     // The attempt runs in a spawned task so that dropping a waiting caller cannot cancel it.
@@ -250,39 +260,31 @@ impl<L: Link> Supervisor<L> {
                 outcome = async { connect().await } => Some(outcome),
                 () = attempt.cancel.cancelled() => None,
             };
-            let late_link = {
-                let mut state = this.state.lock().unwrap();
-                if state.shutdown.is_some() {
-                    match outcome {
-                        Some(Ok(link)) => link,
-                        _ => {
-                            attempt.store(Err("shutting down".to_string()));
-                            state.attempt = None;
-                            return;
-                        }
-                    }
-                } else {
-                    let outcome = outcome.expect("only shutdown cancels a start");
-                    state.since = SystemTime::now();
-                    match &outcome {
-                        Ok(link) => {
-                            state.link = Some(link.clone());
-                            state.phase = Phase::Running;
-                            state.failure = None;
-                        }
-                        Err(detail) => {
-                            state.phase = Phase::Stopped;
-                            state.failure = Some(detail.clone());
-                        }
-                    }
-                    attempt.store(outcome);
-                    state.attempt = None;
-                    return;
-                }
-            };
-            late_link.stop().await;
             let mut state = this.state.lock().unwrap();
-            attempt.store(Err("shutting down".to_string()));
+            if state.shutdown.is_some() {
+                // A link that connected after shutdown began is handed to the shutdown task,
+                // which stops it and reports the result to every shutdown caller.
+                if let Some(Ok(link)) = outcome {
+                    state.link = Some(link);
+                }
+                attempt.store(Err("shutting down".to_string()));
+                state.attempt = None;
+                return;
+            }
+            let outcome = outcome.expect("only shutdown cancels a start");
+            state.since = SystemTime::now();
+            match &outcome {
+                Ok(link) => {
+                    state.link = Some(link.clone());
+                    state.phase = Phase::Running;
+                    state.failure = None;
+                }
+                Err(detail) => {
+                    state.phase = Phase::Stopped;
+                    state.failure = Some(detail.clone());
+                }
+            }
+            attempt.store(outcome);
             state.attempt = None;
         });
     }
@@ -343,13 +345,14 @@ mod tests {
             self.closed.load(Ordering::Relaxed)
         }
 
-        fn stop(&self) -> BoxFuture<'_, ()> {
+        fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
                 if !self.stop_delay.is_zero() {
                     tokio::time::sleep(self.stop_delay).await;
                 }
                 self.closed.store(true, Ordering::Relaxed);
                 self.stops.fetch_add(1, Ordering::Relaxed);
+                Ok(())
             })
         }
     }
@@ -394,7 +397,7 @@ mod tests {
             Duration::from_secs(10),
             Arc::clone(&link),
         )]);
-        let supervisor = Supervisor::new(connect, None);
+        let supervisor = Supervisor::new(connect, Ok(None));
 
         let mut first = Box::pin(supervisor.lease());
         assert!(first.as_mut().now_or_never().is_none());
@@ -419,7 +422,7 @@ mod tests {
         let link = FakeLink::new();
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::from_secs(1), Arc::clone(&link))]);
-        let supervisor = Supervisor::new(connect, None);
+        let supervisor = Supervisor::new(connect, Ok(None));
 
         let mut waiters: Vec<_> = (0..8).map(|_| Box::pin(supervisor.lease())).collect();
         for waiter in &mut waiters {
@@ -447,7 +450,7 @@ mod tests {
             Step::Fail(Duration::from_secs(1), "connection refused".to_string()),
             Step::Serve(Duration::from_secs(1), Arc::clone(&link)),
         ]);
-        let supervisor = Supervisor::new(connect, None);
+        let supervisor = Supervisor::new(connect, Ok(None));
 
         let mut first = Box::pin(supervisor.lease());
         assert!(first.as_mut().now_or_never().is_none());
@@ -492,7 +495,7 @@ mod tests {
         // The first lease takes the fast path and never connects; only the replacement does.
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&second))]);
-        let supervisor = Supervisor::new(connect, Some(Arc::clone(&first)));
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&first))));
         assert_eq!(supervisor.snapshot().phase, Phase::Running);
 
         let held = supervisor.lease().await.unwrap();
@@ -516,7 +519,7 @@ mod tests {
         let link = FakeLink::new();
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
-        let supervisor = Supervisor::new(connect, None);
+        let supervisor = Supervisor::new(connect, Ok(None));
 
         let mut first = Box::pin(supervisor.lease());
         assert!(first.as_mut().now_or_never().is_none());
@@ -526,7 +529,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(supervisor.snapshot().phase, Phase::Running);
 
-        supervisor.shutdown().await;
+        supervisor.shutdown().await.unwrap();
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
 
         let error = first
@@ -543,7 +546,7 @@ mod tests {
     async fn shutdown_continues_when_the_first_caller_is_dropped() {
         let link = FakeLink::with_stop_delay(Duration::from_secs(4));
         let (calls, connect) = scripted_connect(vec![]);
-        let supervisor = Supervisor::new(connect, Some(Arc::clone(&link)));
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))));
 
         let mut first = Box::pin(supervisor.shutdown());
         assert!(first.as_mut().now_or_never().is_none());
@@ -557,9 +560,88 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(8), second)
             .await
-            .expect("shutdown must finish after the first caller dropped");
+            .expect("shutdown must finish after the first caller dropped")
+            .unwrap();
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_initial_failure_is_a_stopped_server_that_the_next_lease_connects() {
+        let link = FakeLink::new();
+        let (calls, connect) =
+            scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, Err("connection refused".to_string()));
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        assert_eq!(snapshot.failure.as_deref(), Some("connection refused"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let lease = supervisor.lease().await.unwrap();
+        assert!(Arc::ptr_eq(&lease.link, &link));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(supervisor.snapshot().failure, None);
+    }
+
+    struct StopFails;
+
+    impl Link for StopFails {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Err("closing: broken pipe".to_string()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stop_reaches_every_shutdown_caller() {
+        let supervisor = Supervisor::new(
+            Arc::new(|| Box::pin(std::future::pending())),
+            Ok(Some(Arc::new(StopFails))),
+        );
+        let mut first = Box::pin(supervisor.shutdown());
+        assert!(first.as_mut().now_or_never().is_none());
+        let second = supervisor.shutdown();
+        assert_eq!(first.await, Err("closing: broken pipe".to_string()));
+        assert_eq!(second.await, Err("closing: broken pipe".to_string()));
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+    }
+
+    // Mutation: stop the late link in the start task again -> shutdown returns Ok.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stop_of_a_link_that_connected_during_shutdown_reaches_the_caller() {
+        let supervisor = Supervisor::new(
+            Arc::new(|| Box::pin(async { Ok(Arc::new(StopFails)) })),
+            Ok(None),
+        );
+        let mut lease = Box::pin(supervisor.lease());
+        assert!(lease.as_mut().now_or_never().is_none());
+        let mut shutdown = Box::pin(supervisor.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+
+        assert_eq!(shutdown.await, Err("closing: broken pipe".to_string()));
+        let error = lease.await.err().expect("shutdown ends the start");
+        assert_eq!(error.to_string(), "server not running: shutting down");
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_link_is_reported_as_exited_without_a_connect() {
+        let link = FakeLink::new();
+        let (calls, connect) = scripted_connect(vec![]);
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))));
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+
+        supervisor.state.lock().unwrap().since = std::time::UNIX_EPOCH;
+        link.closed.store(true, Ordering::Relaxed);
+        let snapshot = supervisor.snapshot();
+        assert_ne!(snapshot.since, std::time::UNIX_EPOCH);
+        assert_eq!(snapshot.since, supervisor.snapshot().since);
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        assert_eq!(snapshot.failure.as_deref(), Some("server exited"));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
@@ -572,7 +654,7 @@ mod tests {
                 started.lock().unwrap().take().unwrap().send(()).unwrap();
                 Box::pin(std::future::pending())
             }),
-            None,
+            Ok(None),
         );
         let mut lease = Box::pin(supervisor.lease());
         assert!(lease.as_mut().now_or_never().is_none());
@@ -580,7 +662,8 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(1), supervisor.shutdown())
             .await
-            .expect("shutdown must finish even if connect never completes");
+            .expect("shutdown must finish even if connect never completes")
+            .unwrap();
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
         assert_eq!(supervisor.snapshot().failure, None);
         let error = lease.await.err().expect("shutdown cancels the lease");
@@ -592,7 +675,7 @@ mod tests {
         let link = FakeLink::with_stop_delay(Duration::from_secs(4));
         let (calls, connect) =
             scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
-        let supervisor = Supervisor::new(connect, None);
+        let supervisor = Supervisor::new(connect, Ok(None));
 
         let mut lease = Box::pin(supervisor.lease());
         assert!(lease.as_mut().now_or_never().is_none());
@@ -602,22 +685,23 @@ mod tests {
         assert!(shutdown.as_mut().now_or_never().is_none());
         assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
 
-        // The advance pumps the connect task: it stops the link it made, and the attempt,
-        // and with it shutdown, are still in flight while the stop runs.
+        // The advance pumps the connect task: it hands the link it made to the shutdown task and
+        // ends the attempt, so the lease fails while the stop, and with it shutdown, still runs.
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
         assert_eq!(link.stops.load(Ordering::Relaxed), 0);
-        assert!(lease.as_mut().now_or_never().is_none());
         assert!(shutdown.as_mut().now_or_never().is_none());
-
-        // Parking on the lease lets the runtime reach the stop's deadline on its own.
         let error = lease
             .await
             .err()
             .expect("the attempt failed with the shutdown detail");
         assert_eq!(error.to_string(), "server not running: shutting down");
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+
+        // Parking on shutdown lets the runtime reach the stop's deadline on its own.
+        shutdown.await.unwrap();
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
-        shutdown.await;
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
 
         let error = supervisor
