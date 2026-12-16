@@ -16,6 +16,12 @@ name = "oxmcp"
 path = "src/main.rs"
 test = false
 
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
@@ -32,7 +38,6 @@ libc = { workspace = true, features = ["extra_traits"] }
 nfs3_server = { package = "oxmcp-nfs3-server", path = "../third_party/nfs3_server", version = "0.11.2" }
 oxmcp-ioctl.workspace = true
 oxmcp-vfs.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -50,6 +55,5 @@ windows-sys = { workspace = true, features = [
 ] }
 winfsp = { version = "=0.13.2", default-features = false }
 
-[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
-serde_json.workspace = true
+[dev-dependencies]
 tempfile.workspace = true
