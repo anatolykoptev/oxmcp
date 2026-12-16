@@ -694,12 +694,11 @@ mod tests {
         let refused = client.refusal();
         let url = format!("http://{address}/mcp");
 
-        let answered = tokio::spawn({
-            let (client, url) = (client.clone(), url.clone());
-            async move { client.send(client.client.get(url)).await.is_ok() }
-        });
-        serve_response(&listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
-        assert!(answered.await.unwrap());
+        // A failed connect must end the test even if the listener never accepts a socket.
+        tokio::join!(
+            async { client.send(client.client.get(&url)).await.unwrap() },
+            serve_response(&listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        );
         assert!(!refused.load(Ordering::Relaxed));
 
         drop(listener);
