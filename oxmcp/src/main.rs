@@ -4,6 +4,8 @@
 mod diagnostics;
 #[cfg(windows)]
 mod fs;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod import;
 #[cfg(windows)]
 mod mount;
 #[cfg(windows)]
@@ -13,6 +15,7 @@ mod security;
 #[cfg(windows)]
 mod stop_pipe;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 /// `--version` as the only argument prints the package version on every OS.
@@ -28,6 +31,16 @@ fn print_version_if_asked() -> bool {
 fn main() -> ExitCode {
     if print_version_if_asked() {
         return ExitCode::SUCCESS;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        // The preview reads no environment variable and starts nothing: it runs before either.
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        if let [command, rest @ ..] = args.as_slice()
+            && command == "import"
+        {
+            return import::run(rest);
+        }
     }
     // Before any thread or child process exists: nothing spawned later may inherit the token.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

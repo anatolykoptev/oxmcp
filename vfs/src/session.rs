@@ -40,6 +40,9 @@ enum Spelling {
     Deprecated,
 }
 
+/// Separator between server specifications in a named mount.
+pub const SERVER_FLAG: &str = "--server";
+
 /// Recognise both spellings of the request-timeout flag. Every place that treats the flag
 /// specially (the three parse sites and their mountpoint look-ahead) goes through here.
 fn timeout_flag(arg: &OsStr) -> Option<Spelling> {
@@ -70,6 +73,28 @@ impl Deprecated {
             }
         }
     }
+}
+
+/// Why a bearer token must not be sent to a server URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BearerRefusal {
+    UrlCredentials,
+    PlainHttp,
+}
+
+/// The mount's rule for sending a bearer token to `url`: not next to credentials embedded in the
+/// URL, and over plain `http://` only to a loopback host.
+pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some(BearerRefusal::UrlCredentials);
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    (url.scheme() == "http" && !loopback).then_some(BearerRefusal::PlainHttp)
 }
 
 pub struct Server {
@@ -299,24 +324,16 @@ impl Server {
         let Ok(url) = url::Url::parse(&self.uri) else {
             return Ok(());
         };
-        ensure!(
-            url.username().is_empty() && url.password().is_none(),
-            "{label}: a bearer token cannot be combined with credentials in the server URL"
-        );
-        if url.scheme() == "http" {
-            let loopback = match url.host() {
-                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                None => false,
-            };
-            ensure!(
-                loopback,
+        match bearer_refusal(&url) {
+            Some(BearerRefusal::UrlCredentials) => bail!(
+                "{label}: a bearer token cannot be combined with credentials in the server URL"
+            ),
+            Some(BearerRefusal::PlainHttp) => bail!(
                 "{label}: refusing to send a bearer token over plain http to {}; use https (http is only allowed for loopback hosts)",
                 url.host_str().unwrap_or("?")
-            );
+            ),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Fail at startup, before any network I/O, when the token file is unusable.
@@ -500,8 +517,8 @@ fn leading_options<'a>(
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
-    while !matches!(args, [_, flag, ..] if flag == "--server")
-        && !matches!(args, [_, flag, _, server, ..] if timeout_flag(flag).is_some() && server == "--server")
+    while !matches!(args, [_, flag, ..] if flag == SERVER_FLAG)
+        && !matches!(args, [_, flag, _, server, ..] if timeout_flag(flag).is_some() && server == SERVER_FLAG)
     {
         match args {
             [flag, ..] if timeout_flag(flag).is_some() => {
@@ -594,18 +611,18 @@ fn parse_mount_options<'a>(
                 && seconds != "--"
                 && seconds != "--resource"
                 && seconds != "--bearer-token-command"
-                && server == "--server" =>
+                && server == SERVER_FLAG =>
         {
             take_request_timeout(options, &mut timeout, deprecated)?
         }
         _ => options,
     };
     if let [flag, specs @ ..] = named_options
-        && flag == "--server"
+        && flag == SERVER_FLAG
     {
         let mut names = HashSet::new();
         let mut servers = Vec::new();
-        for spec in specs.split(|arg| arg == "--server") {
+        for spec in specs.split(|arg| arg == SERVER_FLAG) {
             let [name, uri, options @ ..] = spec else {
                 bail!("--server requires NAME and URI");
             };
