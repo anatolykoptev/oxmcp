@@ -32,7 +32,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node};
@@ -363,9 +363,9 @@ impl Drop for InvalidateAfterTool<'_> {
     }
 }
 
-/// A frozen MCP namespace with live clients, cached resource reads and open handles.
+/// An MCP namespace with live clients, cached resource reads and open handles.
 pub struct Vfs {
-    view: Arc<View>,
+    catalog: watch::Sender<Arc<View>>,
     supervisors: Vec<Arc<supervisor::Supervisor<session::Live>>>,
     request_timeouts: Vec<Duration>,
     names: Vec<Option<String>>,
@@ -428,21 +428,25 @@ impl Vfs {
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
         let policy = session::command_policy(&servers);
-        let Some((tree, sessions, names)) =
-            session::start_servers(servers, options.naming, options.tools, stop).await?
+        let Some(session::Mounted {
+            tree,
+            sessions,
+            names,
+        }) = session::start_servers(servers, options.naming, options.tools, stop).await?
         else {
             return Ok(None);
         };
+        let mounted = SystemTime::now();
         let vfs = Self {
-            view: Arc::new(View::new(tree)),
-            supervisors: sessions.0.clone(),
+            catalog: watch::channel(Arc::new(View::new(tree, mounted))).0,
+            supervisors: sessions.supervisors.clone(),
             request_timeouts: timeouts,
             names,
             handles: Mutex::default(),
             open_budget,
             policy,
             next: AtomicU64::new(1),
-            mounted: SystemTime::now(),
+            mounted,
         };
         Ok(Some((Arc::new(vfs), sessions)))
     }
@@ -480,7 +484,7 @@ impl Vfs {
 
     /// The catalog as of now. An adapter takes it once per kernel request.
     pub fn view(&self) -> Arc<View> {
-        self.view.clone()
+        self.catalog.borrow().clone()
     }
 
     /// Return the server's request timeout for content fetched over MCP.
@@ -514,9 +518,9 @@ impl Vfs {
     pub fn attr(&self, view: &View, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
         let node = view.node(ino)?;
         let (perm, size, modified) = match &node.entry.kind {
-            Kind::Directory => (0o500, 0, self.mounted),
+            Kind::Directory => (0o500, 0, view.modified()),
             Kind::Tool(tool) => (0o500, tool.executable.image.len() as u64, self.mounted),
-            Kind::Search(executable) => (0o500, executable.image.len() as u64, self.mounted),
+            Kind::Search(executable) => (0o500, executable.image.len() as u64, view.modified()),
             Kind::Resource(_) | Kind::Status => {
                 let handles = self.handles.lock().unwrap();
                 let (size, modified) = fh

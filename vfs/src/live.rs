@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use crate::tree::{Kind, Node, Tree};
 use crate::{DirEntry, FileKind, FsError, InodeKind};
 
@@ -8,16 +10,26 @@ use crate::{DirEntry, FileKind, FsError, InodeKind};
 pub struct View {
     tree: Tree,
     number: u64,
+    modified: SystemTime,
 }
 
 impl View {
-    pub(crate) fn new(tree: Tree) -> Self {
-        Self { tree, number: 0 }
+    pub(crate) fn new(tree: Tree, modified: SystemTime) -> Self {
+        Self {
+            tree,
+            number: 0,
+            modified,
+        }
     }
 
     /// The generation of this catalog: 0 for the one built at mount time.
     pub fn number(&self) -> u64 {
         self.number
+    }
+
+    /// When this catalog was built: the modification time of every directory and of `search`.
+    pub(crate) fn modified(&self) -> SystemTime {
+        self.modified
     }
 
     /// The one door from `lib.rs` to the tree, for the methods that also need the handle table.

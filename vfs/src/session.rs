@@ -926,11 +926,13 @@ async fn connect_server(
 
 /// Keeps the supervisors of a mounted VFS: each one starts its MCP server on first use and
 /// stops it at shutdown.
-pub struct Sessions(pub(crate) Vec<Arc<Supervisor<Live>>>);
+pub struct Sessions {
+    pub(crate) supervisors: Vec<Arc<Supervisor<Live>>>,
+}
 
 impl Sessions {
     pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.0).await
+        stop_servers(self.supervisors).await
     }
 }
 
@@ -950,12 +952,19 @@ async fn stop_servers(servers: Vec<Arc<Supervisor<Live>>>) -> Result<()> {
     stopped.context("closing MCP sessions")
 }
 
+/// The catalog, sessions and names of a started mount.
+pub(crate) struct Mounted {
+    pub(crate) tree: tree::Tree,
+    pub(crate) sessions: Sessions,
+    pub(crate) names: Vec<Option<String>>,
+}
+
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
-) -> Result<Option<(tree::Tree, Sessions, Vec<Option<String>>)>> {
+) -> Result<Option<Mounted>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
@@ -1042,7 +1051,11 @@ pub(crate) async fn start_servers(
         Ok(tree)
     });
     match tree {
-        Ok(tree) => Ok(Some((tree, Sessions(supervisors), names))),
+        Ok(tree) => Ok(Some(Mounted {
+            tree,
+            sessions: Sessions { supervisors },
+            names,
+        })),
         Err(error) => {
             // The tree error is the one that surfaces; a failed stop adds nothing to it.
             let _ = stop_servers(supervisors).await;
@@ -2206,7 +2219,7 @@ mod tests {
             .map(Into::into)
             .collect();
         let (_, servers, _) = parse_mount(&args).unwrap();
-        let (_, sessions, _) = start_servers(
+        let Mounted { sessions, .. } = start_servers(
             servers,
             NamingPolicy::Posix,
             ToolForm::bash("oxmcp-tool"),
@@ -2215,7 +2228,7 @@ mod tests {
         .await
         .unwrap()
         .expect("a failed server must not fail the mount");
-        let snapshot = sessions.0[0].snapshot();
+        let snapshot = sessions.supervisors[0].snapshot();
         assert_eq!(snapshot.phase, Phase::Stopped);
         snapshot
             .failure
