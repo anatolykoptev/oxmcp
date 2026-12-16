@@ -13,7 +13,7 @@ use oxmcp_vfs::MAX_TOOL_INPUT;
 
 use crate::lookup::{BUFFER_LIMIT, CHUNK_BYTES, Command, DIRECTORY, OpenName};
 use crate::protocol::split_output_flags;
-use crate::{RUN_CONTENT, RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT, write_result};
+use crate::write_result;
 
 fn filesystem(file: &File) -> io::Result<libc::statfs> {
     let mut info = MaybeUninit::uninit();
@@ -117,7 +117,7 @@ fn exchange(session: &File, input: &[u8]) -> Result<(Vec<u8>, i32)> {
         .context("reading tool status")?;
     let status = i32::from_le_bytes(status);
     ensure!(
-        matches!(status, RUN_SUCCEEDED | RUN_FAILED | RUN_TEXT | RUN_CONTENT),
+        crate::protocol::is_final_status(status),
         "invalid tool status"
     );
     let mut bytes = Vec::new();

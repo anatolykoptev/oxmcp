@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 mod protocol;
 
 #[cfg(any(target_os = "macos", test))]
@@ -11,7 +12,9 @@ pub use macos::invoke_cli;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{APPEND, Ioctls, NEXT, Prepared, RUN, RUN_EXT, Run, errno, invoke_cli, listxattr};
+pub use linux::{
+    APPEND, Ioctls, NEXT, Prepared, RUN, RUN_EXT, Run, errno, invoke_cli, is_run, listxattr,
+};
 
 pub mod windows;
 

@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,8 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::{APPEND, DESCRIBE, MAX_WAIT_MS, NEXT, RUN, RUN_EXT, WAIT};
+use crate::FRAME;
 use crate::protocol::{PAYLOAD, frame, payload};
-use crate::{FRAME, RUN_CONTENT, RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT};
 
 /// Windows client using one read-only handle for descriptor and invocation.
 pub struct Client(File);
@@ -103,7 +104,7 @@ impl Client {
         }
         let status = i32::from_le_bytes(status);
         ensure!(
-            matches!(status, RUN_SUCCEEDED | RUN_FAILED | RUN_TEXT | RUN_CONTENT),
+            crate::protocol::is_final_status(status),
             "invalid tool status {status}"
         );
         let bytes = self

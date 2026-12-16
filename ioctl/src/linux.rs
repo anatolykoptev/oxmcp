@@ -28,6 +28,11 @@ pub const RUN: u32 = nix::request_code_none!(b'M', 0x71) as u32;
 pub const NEXT: u32 = nix::request_code_read!(b'M', 0x72, FRAME) as u32;
 /// RUN for a caller that understands RUN_CONTENT. A daemon without it answers ENOTTY.
 pub const RUN_EXT: u32 = nix::request_code_none!(b'M', 0x73) as u32;
+
+/// Only a well-formed execution request needs a worker slot.
+pub fn is_run(cmd: u32, input: usize, output: u32) -> bool {
+    matches!(cmd, RUN | RUN_EXT) && input == 0 && output == 0
+}
 pub fn errno(error: FsError) -> i32 {
     match error {
         FsError::NotFound => libc::ENOENT,
@@ -118,7 +123,7 @@ impl Ioctls {
                 call.append(input, &self.budget).map_err(protocol_errno)?;
                 Ok(Prepared::Reply(Vec::new()))
             }
-            RUN | RUN_EXT if input.is_empty() && output == 0 => {
+            _ if is_run(cmd, input.len(), output) => {
                 let input = call.begin().map_err(protocol_errno)?;
                 drop(call);
                 Ok(Prepared::Run(Run {

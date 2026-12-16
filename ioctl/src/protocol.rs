@@ -47,6 +47,11 @@ pub const RUN_FAILED: i32 = 2;
 pub const RUN_TEXT: i32 = 3;
 // The JSON result is the `content` array of an MCP result. Only RUN_EXT reports it.
 pub const RUN_CONTENT: i32 = 4;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn is_final_status(status: i32) -> bool {
+    matches!(status, RUN_SUCCEEDED | RUN_FAILED | RUN_TEXT | RUN_CONTENT)
+}
 // A successful result larger than this is saved to a file instead of stdout.
 pub const SPILL_BYTES: usize = 16 * 1024;
 const SPILL_HEAD: usize = 1024;
