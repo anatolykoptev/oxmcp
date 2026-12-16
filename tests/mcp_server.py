@@ -344,8 +344,8 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         if "--require-token-file" not in sys.argv:
             return True
-        token = Path(sys.argv[sys.argv.index("--require-token-file") + 1]).read_text().strip()
-        if self.headers.get("Authorization") == f"Bearer {token}":
+        tokens = Path(sys.argv[sys.argv.index("--require-token-file") + 1]).read_text().split()
+        if self.headers.get("Authorization") in {f"Bearer {token}" for token in tokens}:
             return True
         if "--auth-log" in sys.argv:
             with open(sys.argv[sys.argv.index("--auth-log") + 1], "a") as log:
@@ -399,6 +399,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
+        if "--token-log" in sys.argv:
+            # The first 12 hex digits of the SHA-256 of the bearer token, never the token.
+            sent = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            with open(flag_value("--token-log"), "a") as log:
+                print(method, hashlib.sha256(sent.encode()).hexdigest()[:12], file=log)
+        if (
+            "--refuse" in sys.argv
+            and method == flag_value("--refuse")
+            and Path(sys.argv[sys.argv.index("--refuse") + 3]).exists()
+        ):
+            # --refuse METHOD STATUS MARKER: while MARKER exists, answer METHOD with STATUS and a
+            # JSON-RPC error body, and no WWW-Authenticate header.
+            status = int(sys.argv[sys.argv.index("--refuse") + 2])
+            body = json.dumps(
+                {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32001, "message": "refused"}}
+            ).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if method not in {"server/discover", "initialize"} and not Session.accepts(
             self.headers.get("Mcp-Session-Id")
         ):
@@ -439,6 +461,10 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
             return
+        if "--swap-after" in sys.argv and method == flag_value("--swap-after"):
+            # Replace OLD with NEW before the reply, so the client's next request sees it.
+            swap = sys.argv.index("--swap-after")
+            os.replace(sys.argv[swap + 2], sys.argv[swap + 3])
         encoded = json.dumps(reply).encode()
         self.send_response(200)
         if method == "initialize":

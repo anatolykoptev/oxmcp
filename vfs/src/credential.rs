@@ -3,10 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use crate::catalog_cache::{Digest, DigestKey};
 use crate::helper_process;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -19,6 +21,81 @@ pub(crate) enum Auth<'a> {
     #[cfg(unix)]
     File(crate::token::TokenFile),
     Command(TokenCommand),
+}
+
+impl Auth<'_> {
+    /// The digest of the token a request would carry now. Reads the token file or runs the
+    /// helper, so a rotated token shows. Errors name the source, never the value.
+    pub(crate) async fn digest(&self, key: &DigestKey) -> Result<Digest> {
+        Ok(match self {
+            Self::Static(token) => key.digest(token),
+            #[cfg(unix)]
+            Self::File(file) => key.digest(&file.read()?),
+            Self::Command(command) => key.digest(&command.token().await?),
+        })
+    }
+}
+
+/// What a catalog's requests carried and were answered with. The HTTP client fills it in as it
+/// sends, so it holds the credential each request actually used and each refusal by its status,
+/// whatever the body said.
+pub(crate) struct Ledger {
+    key: Arc<DigestKey>,
+    seen: std::sync::Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    credential: Carried,
+    refused: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Carried {
+    #[default]
+    Nothing,
+    One(Digest),
+    Several,
+}
+
+/// How a recorded catalog may be bound to a credential.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Every request carried the token with this digest, and none was refused.
+    Bound(Digest),
+    /// A request was answered with HTTP 401 or 403.
+    Refused,
+    /// The requests did not all carry one token, or none carried one.
+    Unbound,
+}
+
+impl Ledger {
+    pub(crate) fn new(key: Arc<DigestKey>) -> Self {
+        Self {
+            key,
+            seen: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Note one request: the token it carried, if any, and the status it was answered with.
+    pub(crate) fn record(&self, token: Option<&str>, status: StatusCode) {
+        let mut seen = self.seen.lock().unwrap();
+        seen.refused |= matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+        seen.credential = match (seen.credential, token.map(|token| self.key.digest(token))) {
+            (Carried::Nothing, Some(digest)) => Carried::One(digest),
+            (Carried::One(first), Some(digest)) if first == digest => Carried::One(first),
+            _ => Carried::Several,
+        };
+    }
+
+    pub(crate) fn outcome(&self) -> Outcome {
+        let seen = self.seen.lock().unwrap();
+        match seen.credential {
+            _ if seen.refused => Outcome::Refused,
+            Carried::One(digest) => Outcome::Bound(digest),
+            Carried::Nothing | Carried::Several => Outcome::Unbound,
+        }
+    }
 }
 
 /// A bearer token fetched for every request instead of fixed at connect time.
@@ -149,6 +226,40 @@ mod tests {
         }
         let error = parse(br#"{"token":"secret value","expires_in":5}"#).unwrap_err();
         assert!(!format!("{error:#}").contains("secret value"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ledger_binds_one_token_and_fails_closed_on_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Arc::new(DigestKey::open(dir.path()).unwrap());
+        let ledger = || Ledger::new(key.clone());
+
+        let fresh = ledger();
+        assert_eq!(fresh.outcome(), Outcome::Unbound);
+        fresh.record(Some("synthetic-a"), StatusCode::OK);
+        fresh.record(Some("synthetic-a"), StatusCode::NOT_FOUND);
+        assert_eq!(fresh.outcome(), Outcome::Bound(key.digest("synthetic-a")));
+        fresh.record(Some("synthetic-b"), StatusCode::OK);
+        assert_eq!(fresh.outcome(), Outcome::Unbound);
+
+        let rotated_back = ledger();
+        for token in ["synthetic-a", "synthetic-b", "synthetic-a"] {
+            rotated_back.record(Some(token), StatusCode::OK);
+        }
+        assert_eq!(rotated_back.outcome(), Outcome::Unbound);
+
+        let anonymous = ledger();
+        anonymous.record(Some("synthetic-a"), StatusCode::OK);
+        anonymous.record(None, StatusCode::OK);
+        assert_eq!(anonymous.outcome(), Outcome::Unbound);
+
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let refused = ledger();
+            refused.record(Some("synthetic-a"), status);
+            refused.record(Some("synthetic-a"), StatusCode::OK);
+            assert_eq!(refused.outcome(), Outcome::Refused, "{status}");
+        }
     }
 
     #[tokio::test]

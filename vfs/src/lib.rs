@@ -1618,15 +1618,18 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // An HTTP fixture. With `required` it answers 401 unless the request carries the token now
-    // in that file.
+    // An HTTP fixture. With `required` it answers 401 unless the request carries a token now
+    // in that file. `extra` are more fixture flags.
     #[cfg(unix)]
-    async fn http_fixture(required: Option<&std::path::Path>) -> (tokio::process::Child, String) {
+    async fn http_fixture(
+        required: Option<&std::path::Path>,
+        extra: &[&OsStr],
+    ) -> (tokio::process::Child, String) {
         use tokio::io::{AsyncBufReadExt as _, BufReader};
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let mut command = tokio::process::Command::new("python3");
-        command.arg(fixture).arg("--http");
+        command.arg(fixture).arg("--http").args(extra);
         if let Some(required) = required {
             command.arg("--require-token-file").arg(required);
         }
@@ -1673,53 +1676,284 @@ mod tests {
         mounted
     }
 
-    // A server that sends a credential is never cached: a catalog may differ per credential.
+    #[cfg(unix)]
+    fn plain_cached_args(cache: &std::path::Path, uri: &str) -> Vec<std::ffi::OsString> {
+        [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
+    // The first 12 hex digits of the token's SHA-256, as the fixture's `--token-log` writes them.
+    #[cfg(unix)]
+    fn digest12(token: &str) -> String {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(token.as_bytes()))[..12].to_owned()
+    }
+
+    // `method digest` per POST the fixture received.
+    #[cfg(unix)]
+    fn tokens_seen(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn cached_catalogs(cache: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(cache)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect()
+    }
+
+    // The same catalog, cold then warm: the second mount replays it with the server gone, and
+    // the stored entry holds a digest of the token and never the token.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_server_that_sends_a_credential_keeps_no_catalog_cache() {
+    async fn an_authenticated_catalog_is_replayed_while_its_token_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
+        write_token(&required, "synthetic-one");
+        write_token(&token, "synthetic-one");
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[OsStr::new("--token-log"), log.as_os_str()],
+        )
+        .await;
+        let args = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&args).await);
+        let seen = tokens_seen(&log);
+        let one = digest12("synthetic-one");
+        assert!(seen.contains(&format!("tools/list {one}")), "{seen:?}");
+        let stored = cached_catalogs(&cache);
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        let text = std::fs::read_to_string(&stored[0]).unwrap();
+        assert!(!text.contains("synthetic-one"), "{text}");
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&args).await, "the warm mount did not replay");
+    }
+
+    // A rotated token is another credential: the entry is not replayed, the server is asked,
+    // and the new catalog replaces the old entry. An unreadable token file replays nothing.
+    // Mutation: ignore the stored credential in `Connector::replayable` -> the mount with the
+    // rotated token replays the old entry with the server down.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_or_unreadable_token_is_not_replayed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
+        write_token(&required, "synthetic-one synthetic-two");
+        write_token(&token, "synthetic-one");
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[OsStr::new("--token-log"), log.as_os_str()],
+        )
+        .await;
+        let args = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&args).await);
+
+        write_token(&token, "synthetic-two");
+        std::fs::write(&log, b"").unwrap();
+        assert!(mounted_tools(&args).await);
+        let seen = tokens_seen(&log);
+        let two = digest12("synthetic-two");
+        assert!(seen.contains(&format!("tools/list {two}")), "{seen:?}");
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&args).await, "the entry for the new token");
+        write_token(&token, "synthetic-one");
+        assert!(!mounted_tools(&args).await, "the old token's entry is gone");
+        write_token(&token, "synthetic-two");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!mounted_tools(&args).await, "an insecure token file");
+        std::fs::remove_file(&token).unwrap();
+        assert!(!mounted_tools(&args).await, "a missing token file");
+    }
+
+    // A catalog discovered with one token must not be filed under another: the token file
+    // changes between the `initialize` request and `tools/list`, as the fixture's log shows.
+    // The second mount is the control: with no change during discovery, the catalog is stored
+    // under the token it carried. Mutation: record only the first request's token in
+    // `Ledger::record` -> the first mount stores an entry; stop recording in
+    // `BoundedHttpClient::send` -> the control stores nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_that_rotates_during_discovery_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, next) = (dir.path().join("token"), dir.path().join("next"));
+        let log = dir.path().join("tokens");
+        write_token(&required, "synthetic-one synthetic-two");
+        write_token(&token, "synthetic-one");
+        write_token(&next, "synthetic-two");
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[
+                OsStr::new("--token-log"),
+                log.as_os_str(),
+                OsStr::new("--swap-after"),
+                OsStr::new("initialize"),
+                next.as_os_str(),
+                token.as_os_str(),
+            ],
+        )
+        .await;
+        assert!(mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+        let seen = tokens_seen(&log);
+        let (one, two) = (digest12("synthetic-one"), digest12("synthetic-two"));
+        assert!(seen.contains(&format!("initialize {one}")), "{seen:?}");
+        assert!(seen.contains(&format!("tools/list {two}")), "{seen:?}");
+        assert!(cached_catalogs(&cache).is_empty(), "{seen:?}");
+
+        // The file now holds the second token, so staging it again changes nothing.
+        write_token(&next, "synthetic-two");
+        assert!(mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+        write_token(&token, "synthetic-one");
+        assert!(
+            !mounted_tools(&http_cached_args(&cache, &token, &uri)).await,
+            "the entry must be bound to the token it was fetched with"
+        );
+    }
+
+    // The refusal is a 401 or 403 with a JSON-RPC error body and no challenge header. The entry
+    // for the old token goes, and nothing new is stored.
+    // Mutation: stop recording the status in `BoundedHttpClient::send` -> the old entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_request_drops_the_entry_whatever_the_body_says() {
+        for status in ["401", "403"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+            let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
+            write_token(&required, "synthetic-one synthetic-two");
+            write_token(&token, "synthetic-one");
+            let (_server, uri) = http_fixture(
+                Some(&required),
+                &[
+                    OsStr::new("--refuse"),
+                    OsStr::new("notifications/initialized"),
+                    OsStr::new(status),
+                    marker.as_os_str(),
+                ],
+            )
+            .await;
+            let args = http_cached_args(&cache, &token, &uri);
+            assert!(mounted_tools(&args).await);
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+
+            std::fs::write(&marker, b"").unwrap();
+            write_token(&token, "synthetic-two");
+            mounted_tools(&args).await;
+            assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new(), "{status}");
+        }
+    }
+
+    // The cache key ignores credentials, so a catalog recorded for no credential is on disk
+    // under the key a credential mount of the same endpoint would load, and the reverse.
+    // Mutation: compare only `entry.credential.is_some()` in `Connector::replayable` -> the
+    // credential mount below lists tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plain_and_an_authenticated_mount_never_replay_each_others_catalogs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (token, required) = (dir.path().join("token"), dir.path().join("required"));
+        write_token(&token, "synthetic-one");
+        write_token(&required, "synthetic-one");
+
+        let cache = dir.path().join("plain-first");
+        let (mut server, uri) = http_fixture(None, &[]).await;
+        let plain = plain_cached_args(&cache, &uri);
+        assert!(mounted_tools(&plain).await);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&plain).await);
+        assert!(!mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+
+        let cache = dir.path().join("credential-first");
+        let (mut server, uri) = http_fixture(Some(&required), &[]).await;
+        let authenticated = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&authenticated).await);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&authenticated).await);
+        assert!(!mounted_tools(&plain_cached_args(&cache, &uri)).await);
+    }
+
+    // A key file that others could read cannot bind anything: the server mounts, uncached.
+    // Mutation: drop the mode check in `read_key` -> an entry is stored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_insecure_credential_key_leaves_an_authenticated_server_uncached() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
         let token = dir.path().join("token");
-        write_token(&required, "first-token");
-        write_token(&token, "first-token");
-        let (mut server, uri) = http_fixture(Some(&required)).await;
+        write_token(&required, "synthetic-one");
+        write_token(&token, "synthetic-one");
+        std::fs::create_dir(&cache).unwrap();
+        let key = cache.join("credential.key");
+        std::fs::write(&key, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (mut server, uri) = http_fixture(Some(&required), &[]).await;
         let args = http_cached_args(&cache, &token, &uri);
         assert!(mounted_tools(&args).await);
-        let stored = std::fs::read_dir(&cache).map_or(0, Iterator::count);
-        assert_eq!(
-            stored, 0,
-            "a catalog was recorded for an authenticated server"
-        );
+        assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new());
         server.kill().await.unwrap();
         assert!(!mounted_tools(&args).await);
     }
 
-    // The cache key ignores credentials, so a catalog recorded by a plain mount is on disk
-    // under the key a credential mount of the same endpoint would load.
-    // Mutation: drop the `sends_credential` check in `Server::cache` -> the second mount lists tools.
+    // A token command is run at mount to learn the current token, and again when the server
+    // starts.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_server_that_sends_a_credential_is_not_mounted_from_a_recorded_catalog() {
+    async fn a_token_command_catalog_is_replayed_until_its_token_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let (cache, token) = (dir.path().join("cache"), dir.path().join("token"));
-        write_token(&token, "first-token");
-        let (mut server, uri) = http_fixture(None).await;
-        let plain: Vec<std::ffi::OsString> = [
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        write_token(&required, "synthetic-one synthetic-two");
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "from pathlib import Path\nprint(Path(__file__).with_name('helper-token').read_text().strip())\n",
+        );
+        let source = dir.path().join("helper-token");
+        std::fs::write(&source, "synthetic-one").unwrap();
+        let (mut server, uri) = http_fixture(Some(&required), &[]).await;
+        let args: Vec<std::ffi::OsString> = [
             OsStr::new("--cache-dir"),
             cache.as_os_str(),
             OsStr::new("/mount"),
             OsStr::new("--server"),
             OsStr::new("api"),
             OsStr::new(uri.as_str()),
+            OsStr::new("--bearer-token-command"),
+            helper.as_os_str(),
         ]
         .into_iter()
         .map(Into::into)
         .collect();
-        assert!(mounted_tools(&plain).await);
-        assert_eq!(std::fs::read_dir(&cache).map_or(0, Iterator::count), 1);
+        assert!(mounted_tools(&args).await);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
         server.kill().await.unwrap();
-        assert!(mounted_tools(&plain).await);
-        assert!(!mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+        assert!(mounted_tools(&args).await, "the warm mount did not replay");
+        std::fs::write(&source, "synthetic-two").unwrap();
+        assert!(!mounted_tools(&args).await);
     }
 
     #[tokio::test]

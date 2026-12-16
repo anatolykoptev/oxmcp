@@ -4,15 +4,22 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 use crate::mcp::Recording;
 use crate::report;
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(unix)]
+const KEY_FILE: &str = "credential.key";
+const KEY_BYTES: usize = 32;
+const HMAC_BLOCK: usize = 64;
 
 /// A cache key: the hex SHA-256 of the server's identity. Never the identity itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,9 +94,143 @@ fn file_path(dir: &Path, key: &Key) -> PathBuf {
     dir.join(format!("{key}.json"))
 }
 
+/// A bearer token as the cache sees it: HMAC-SHA256 under a key that never leaves the cache
+/// directory, so a copied cache file does not let anyone test guesses of a token offline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Digest([u8; KEY_BYTES]);
+
+impl Serialize for Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD
+            .decode(text)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(Self)
+            .ok_or_else(|| D::Error::custom("invalid credential digest"))
+    }
+}
+
+/// The secret that keys [`Digest`]s, stored 0600 next to the cache entries.
+pub(crate) struct DigestKey(Zeroizing<[u8; KEY_BYTES]>);
+
+impl DigestKey {
+    pub(crate) fn digest(&self, token: &str) -> Digest {
+        Digest(hmac_sha256(&*self.0, token.as_bytes()))
+    }
+
+    /// Read the key in `dir`, creating it on first use. Refuses a key that is not a regular
+    /// file, is owned by someone else, is group- or world-accessible or has the wrong size.
+    #[cfg(unix)]
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let path = dir.join(KEY_FILE);
+        if let Some(key) = read_key(&path)? {
+            return Ok(key);
+        }
+        create_dir(dir)?;
+        let mut key = Zeroizing::new([0u8; KEY_BYTES]);
+        fs::File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut *key))
+            .context("could not read random bytes for the credential key")?;
+        let mut temp =
+            NamedTempFile::new_in(dir).context("could not create a temporary credential key")?;
+        temp.write_all(&*key)
+            .and_then(|()| temp.as_file().sync_all())
+            .context("could not write the credential key")?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => {}
+            // Another mount created the key first; read what it wrote.
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error.error).with_context(|| {
+                    format!("could not store the credential key {}", path.display())
+                });
+            }
+        }
+        read_key(&path)?.with_context(|| format!("the credential key {} vanished", path.display()))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn open(_: &Path) -> Result<Self> {
+        anyhow::bail!("this platform has no way to keep the credential key private")
+    }
+}
+
+#[cfg(unix)]
+fn read_key(path: &Path) -> Result<Option<DigestKey>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let shown = path.display();
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("could not open the credential key {shown}"));
+        }
+    };
+    // Check the opened descriptor, not the path.
+    let meta = file
+        .metadata()
+        .with_context(|| format!("could not read the credential key {shown}"))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "the credential key {shown} is not a regular file"
+    );
+    let owner = nix::unistd::geteuid().as_raw();
+    anyhow::ensure!(
+        meta.uid() == owner,
+        "the credential key {shown} is owned by uid {}, not the running uid {owner}",
+        meta.uid()
+    );
+    let mode = meta.mode() & 0o777;
+    anyhow::ensure!(
+        mode & 0o077 == 0,
+        "the credential key {shown} has mode {mode:04o}: group- or world-accessible (want 0600)"
+    );
+    anyhow::ensure!(
+        meta.len() == KEY_BYTES as u64,
+        "the credential key {shown} is not {KEY_BYTES} bytes"
+    );
+    let mut key = Zeroizing::new([0u8; KEY_BYTES]);
+    file.read_exact(&mut *key)
+        .with_context(|| format!("could not read the credential key {shown}"))?;
+    Ok(Some(DigestKey(key)))
+}
+
+// HMAC-SHA256 (RFC 2104) for a key of at most one block.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    assert!(key.len() <= HMAC_BLOCK, "the credential key fits one block");
+    let mut inner = Zeroizing::new([0x36u8; HMAC_BLOCK]);
+    let mut outer = Zeroizing::new([0x5cu8; HMAC_BLOCK]);
+    for (index, byte) in key.iter().enumerate() {
+        inner[index] ^= byte;
+        outer[index] ^= byte;
+    }
+    let mut hash = Sha256::new();
+    hash.update(&inner[..]);
+    hash.update(message);
+    let inner_digest = hash.finalize();
+    let mut hash = Sha256::new();
+    hash.update(&outer[..]);
+    hash.update(inner_digest);
+    hash.finalize().into()
+}
+
 #[derive(Serialize)]
 struct Stored<'a> {
     format: u32,
+    credential: Option<Digest>,
     recording: &'a Recording,
 }
 
@@ -98,10 +239,18 @@ struct FormatProbe {
     format: u32,
 }
 
-pub(crate) fn store(dir: &Path, key: &Key, recording: &Recording) -> Result<()> {
+/// `credential` is the digest of the bearer token the recording was fetched with, or `None`
+/// for a server that sends none.
+pub(crate) fn store(
+    dir: &Path,
+    key: &Key,
+    credential: Option<Digest>,
+    recording: &Recording,
+) -> Result<()> {
     create_dir(dir).with_context(|| format!("could not create {}", dir.display()))?;
     let data = serde_json::to_vec(&Stored {
         format: FORMAT,
+        credential,
         recording,
     })
     .context("could not serialize the recording")?;
@@ -133,7 +282,23 @@ fn create_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))
 }
 
-pub(crate) fn load(dir: &Path, key: &Key) -> Option<Recording> {
+/// Drop the entry for `key`, if there is one.
+pub(crate) fn remove(dir: &Path, key: &Key) -> Result<()> {
+    match fs::remove_file(file_path(dir, key)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("could not remove the cache entry {key}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A stored recording and the digest of the bearer token it was fetched with.
+pub(crate) struct Entry {
+    pub(crate) credential: Option<Digest>,
+    pub(crate) recording: Recording,
+}
+
+pub(crate) fn load(dir: &Path, key: &Key) -> Option<Entry> {
     let path = file_path(dir, key);
     // One handle, one bounded read: a file replaced between a size check and
     // the read cannot push the allocation past the cap.
@@ -171,12 +336,16 @@ pub(crate) fn load(dir: &Path, key: &Key) -> Option<Recording> {
 #[derive(Deserialize)]
 struct Loaded {
     format: u32,
+    credential: Option<Digest>,
     recording: Recording,
 }
 
-fn parse(text: &str) -> Option<Recording> {
+fn parse(text: &str) -> Option<Entry> {
     match serde_json::from_str::<Loaded>(text) {
-        Ok(stored) if stored.format == FORMAT => Some(stored.recording),
+        Ok(stored) if stored.format == FORMAT => Some(Entry {
+            credential: stored.credential,
+            recording: stored.recording,
+        }),
         _ => None,
     }
 }
@@ -204,18 +373,133 @@ mod tests {
     fn store_then_load_returns_an_equal_recording() {
         let dir = tempfile::tempdir().unwrap();
         let key = key("stdio://", &[OsString::from("server")], None);
-        store(dir.path(), &key, &recording()).unwrap();
+        store(dir.path(), &key, None, &recording()).unwrap();
+        let entry = load(dir.path(), &key).unwrap();
+        assert_eq!(stored(&entry.recording), stored(&recording()));
+        assert_eq!(entry.credential, None);
+    }
+
+    #[cfg(unix)]
+    fn key_in(dir: &Path) -> DigestKey {
+        DigestKey::open(dir).unwrap()
+    }
+
+    // Mutation: write `None` instead of `credential` in `store` -> this test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn the_credential_digest_survives_a_store_and_never_holds_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, digest_key) = (key("https://example.test", &[], None), key_in(dir.path()));
+        let digest = digest_key.digest("synthetic-token-one");
+        store(dir.path(), &key, Some(digest), &recording()).unwrap();
+        assert_eq!(load(dir.path(), &key).unwrap().credential, Some(digest));
+        let text = fs::read_to_string(file_path(dir.path(), &key)).unwrap();
+        assert!(!text.contains("synthetic-token-one"), "{text}");
+        assert_ne!(digest, digest_key.digest("synthetic-token-two"));
+    }
+
+    // The independent oracle is Python's `hmac` module over the same key bytes.
+    #[cfg(unix)]
+    #[test]
+    fn the_digest_is_hmac_sha256_of_the_token_under_the_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = key_in(dir.path()).digest("synthetic-token-one");
+        let key_bytes = fs::read(dir.path().join(KEY_FILE)).unwrap();
+        let python = "import base64, hashlib, hmac, sys\n\
+            key = open(sys.argv[1], 'rb').read()\n\
+            print(base64.b64encode(hmac.new(key, sys.argv[2].encode(), hashlib.sha256).digest()).decode())";
+        let output = std::process::Command::new("python3")
+            .args(["-I", "-c", python])
+            .arg(dir.path().join(KEY_FILE))
+            .arg("synthetic-token-one")
+            .output()
+            .unwrap();
+        assert_eq!(key_bytes.len(), KEY_BYTES);
         assert_eq!(
-            load(dir.path(), &key).map(|r| stored(&r)),
-            Some(stored(&recording()))
+            serde_json::to_string(&digest).unwrap(),
+            format!("\"{}\"", String::from_utf8(output.stdout).unwrap().trim())
         );
+    }
+
+    // RFC 4231 test case 1.
+    #[test]
+    fn hmac_sha256_matches_the_rfc_4231_vector() {
+        let digest = hmac_sha256(&[0x0b; 20], b"Hi There");
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_is_created_0600_once_and_read_back_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("catalog");
+        let first = key_in(&nested).digest("synthetic-token-one");
+        let mode = fs::metadata(nested.join(KEY_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(key_in(&nested).digest("synthetic-token-one"), first);
+        let entries = fs::read_dir(&nested).unwrap().count();
+        assert_eq!(entries, 1, "a temporary key file was left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_first_uses_agree_on_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let digests: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || key_in(&path).digest("synthetic-token-one"))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(digests.iter().all(|digest| *digest == digests[0]));
+    }
+
+    // Mutation: drop the mode, size or `O_NOFOLLOW` check in `read_key` -> that row goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn an_insecure_or_malformed_key_file_is_refused_naming_the_path() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let write = |name: &str, body: &[u8], mode: u32| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(KEY_FILE);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            (name.to_owned(), dir)
+        };
+        for (name, dir) in [
+            write("group-readable", &[7; KEY_BYTES], 0o640),
+            write("world-readable", &[7; KEY_BYTES], 0o644),
+            write("short", &[7; KEY_BYTES - 1], 0o600),
+            write("long", &[7; KEY_BYTES + 1], 0o600),
+        ] {
+            let error = format!("{:#}", DigestKey::open(dir.path()).err().unwrap());
+            assert!(error.contains(KEY_FILE), "{name}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, [7; KEY_BYTES]).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, dir.path().join(KEY_FILE)).unwrap();
+        assert!(DigestKey::open(dir.path()).is_err());
     }
 
     #[test]
     fn no_temp_file_is_left_in_the_directory_after_a_store() {
         let dir = tempfile::tempdir().unwrap();
         let key = key("stdio://", &[OsString::from("server")], None);
-        store(dir.path(), &key, &recording()).unwrap();
+        store(dir.path(), &key, None, &recording()).unwrap();
         let entries: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -305,7 +589,11 @@ mod tests {
         let path = file_path(dir.path(), &key);
         fs::write(&path, b"not json").unwrap();
         assert!(load(dir.path(), &key).is_none());
-        fs::write(&path, json!({"format": 2, "recording": null}).to_string()).unwrap();
+        fs::write(
+            &path,
+            json!({"format": FORMAT + 1, "recording": null}).to_string(),
+        )
+        .unwrap();
         assert!(load(dir.path(), &key).is_none());
     }
 
@@ -317,7 +605,7 @@ mod tests {
     fn an_oversize_file_is_refused_by_its_size_alone() {
         let dir = tempfile::tempdir().unwrap();
         let key = key("stdio://", &[], None);
-        store(dir.path(), &key, &recording()).unwrap();
+        store(dir.path(), &key, None, &recording()).unwrap();
         let path = file_path(dir.path(), &key);
         let content = fs::read(&path).unwrap();
         assert!(load(dir.path(), &key).is_some());
@@ -345,7 +633,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("catalog");
         let key = key("stdio://", &[], None);
-        store(&nested, &key, &recording()).unwrap();
+        store(&nested, &key, None, &recording()).unwrap();
         let dir_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
         let file_mode = fs::metadata(file_path(&nested, &key))
             .unwrap()

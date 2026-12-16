@@ -270,28 +270,39 @@ impl Server {
         Ok(server)
     }
 
-    /// Whether the server sends a credential: a bearer token (`token` is what
-    /// `bearer_token` resolved), HTTP Basic userinfo in the URL, which the HTTP client sends
-    /// on every request, or a query string, which may carry one.
-    fn sends_credential(&self, token: &Result<Option<Token>>) -> bool {
-        self.token_source_count() > 0
-            || !matches!(token, Ok(None))
-            || url::Url::parse(&self.uri).is_ok_and(|url| {
-                !url.username().is_empty() || url.password().is_some() || url.query().is_some()
-            })
-    }
-
-    // No cache directory (the library default), no readable working directory, or a
-    // server that sends a credential: the server mounts without a cache.
+    // No cache directory (the library default), no readable working directory, or a credential
+    // the cache cannot bind to: the server mounts without a cache. `token` is what
+    // `bearer_token` resolved. A bearer token on an http(s) server binds each entry to the
+    // token's keyed digest. A token on a stdio server, an unreadable token, HTTP Basic userinfo
+    // in the URL and a query string, which may carry a credential, keep no cache.
     fn cache(&self, token: &Result<Option<Token>>) -> Option<Cache> {
-        if self.sends_credential(token) {
+        let dir = self.cache_dir.clone()?;
+        let bearer = self.token_source_count() > 0 || matches!(token, Ok(Some(_)));
+        let url_credential = url::Url::parse(&self.uri).is_ok_and(|url| {
+            !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+        });
+        if token.is_err() || url_credential || (bearer && self.uri == "stdio://") {
             return None;
         }
-        let dir = self.cache_dir.clone()?;
         let cwd = std::env::current_dir().ok()?;
+        let credential = if bearer {
+            match catalog_cache::DigestKey::open(&dir) {
+                Ok(key) => Some(Arc::new(key)),
+                Err(error) => {
+                    report(format_args!(
+                        "catalog cache: no cache for {}: {error:#}",
+                        self.name.as_deref().unwrap_or("MCP server")
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         Some(Cache {
             dir,
             key: catalog_cache::key(&self.uri, &self.command, Some(&cwd)),
+            credential,
         })
     }
 
@@ -394,6 +405,8 @@ type Token = zeroize::Zeroizing<String>;
 struct Cache {
     dir: PathBuf,
     key: catalog_cache::Key,
+    // The key that binds entries to the server's bearer token, for a server that sends one.
+    credential: Option<Arc<catalog_cache::DigestKey>>,
 }
 
 /// The default-token variables as they were at process start, each kept with its own name.
@@ -724,7 +737,36 @@ impl Connector {
         token.map(credential::Auth::Static)
     }
 
-    async fn open(&self) -> Result<mcp::Session> {
+    // The stored recording, if it was fetched with the credential this server would send now.
+    // A credential that cannot be read means no replay.
+    async fn replayable(&self, cache: &Cache) -> Option<mcp::Recording> {
+        let entry = catalog_cache::load(&cache.dir, &cache.key)?;
+        let current = match (&cache.credential, entry.credential) {
+            (None, None) => true,
+            (Some(key), Some(stored)) => match self.digest(key).await {
+                Ok(current) => current == stored,
+                Err(error) => {
+                    report(format_args!(
+                        "catalog cache: not replaying {}: {error:#}",
+                        self.label()
+                    ));
+                    false
+                }
+            },
+            _ => false,
+        };
+        current.then_some(entry.recording)
+    }
+
+    async fn digest(&self, key: &catalog_cache::DigestKey) -> Result<catalog_cache::Digest> {
+        let token = self.server.bearer_token()?;
+        self.auth(token.as_ref().map(|token| token.as_str()))
+            .context("the server has no bearer token")?
+            .digest(key)
+            .await
+    }
+
+    async fn open(&self, ledger: Option<Arc<credential::Ledger>>) -> Result<mcp::Session> {
         let label = self.label();
         let connecting = || format!("connecting to {label}");
         #[cfg(unix)]
@@ -739,6 +781,7 @@ impl Connector {
             &self.server.command,
             auth,
             &self.token_envs,
+            ledger,
         )
         .await
         .with_context(connecting)
@@ -801,7 +844,7 @@ fn supervise(
         let connector = Arc::clone(&connector);
         Box::pin(async move {
             connector
-                .open()
+                .open(None)
                 .await
                 .map(|session| Live::new(connector.label(), session))
                 .map_err(|error| redact_endpoint(format!("{error:#}"), &connector.server.uri))
@@ -825,7 +868,7 @@ async fn start_server(
     let connector = Arc::new(Connector { server, token_envs });
     let label = connector.label();
     if let (Some(cache), Some(paths)) = (&cache, replay)
-        && let Some(recording) = catalog_cache::load(&cache.dir, &cache.key)
+        && let Some(recording) = connector.replayable(cache).await
     {
         let replayed = paths.reservation();
         match mcp::catalog(
@@ -853,18 +896,22 @@ async fn start_server(
         }
     }
     let live = paths.reservation();
-    let (tree, initial) = match connect_server(&connector, &mut cancelled, tools, paths).await {
+    let ledger = cache
+        .as_ref()
+        .and_then(|cache| cache.credential.clone())
+        .map(|key| Arc::new(credential::Ledger::new(key)));
+    let discovered = connect_server(&connector, &mut cancelled, tools, paths, ledger.clone()).await;
+    let (tree, initial) = match discovered {
         Ok((tree, session, recording)) => {
-            if let Some(cache) = &cache
-                && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
-            {
-                report(format_args!(
-                    "catalog cache: could not store the recording for {label}: {error:#}"
-                ));
+            if let Some(cache) = &cache {
+                settle(cache, &label, ledger.as_deref(), Some(&recording));
             }
             (tree, Ok(Some(Live::new(label, session))))
         }
         Err(error) => {
+            if let Some(cache) = &cache {
+                settle(cache, &label, ledger.as_deref(), None);
+            }
             let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
             if error.downcast_ref::<StartupCancelled>().is_none() {
                 report(format_args!("{text}"));
@@ -880,18 +927,59 @@ async fn start_server(
     })
 }
 
+// Bring the cache entry in line with a discovery. A request the server refused with 401 or
+// 403 drops the entry, whether or not discovery went on to succeed. Otherwise a finished
+// `recording` is stored bound to the credential its requests carried, and one fetched with
+// more than one token is not stored.
+fn settle(
+    cache: &Cache,
+    label: &str,
+    ledger: Option<&credential::Ledger>,
+    recording: Option<&mcp::Recording>,
+) {
+    let credential = match ledger.map(credential::Ledger::outcome) {
+        None => None,
+        Some(credential::Outcome::Bound(digest)) => Some(digest),
+        Some(credential::Outcome::Refused) => {
+            report(format_args!(
+                "catalog cache: {label} refused its credential, dropping its cached catalog"
+            ));
+            if let Err(error) = catalog_cache::remove(&cache.dir, &cache.key) {
+                report(format_args!("catalog cache: {error:#}"));
+            }
+            return;
+        }
+        Some(credential::Outcome::Unbound) => {
+            if recording.is_some() {
+                report(format_args!(
+                    "catalog cache: not storing the catalog of {label}: its requests did not all carry one bearer token"
+                ));
+            }
+            return;
+        }
+    };
+    if let Some(recording) = recording
+        && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, credential, recording)
+    {
+        report(format_args!(
+            "catalog cache: could not store the recording for {label}: {error:#}"
+        ));
+    }
+}
+
 async fn connect_server(
     connector: &Connector,
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
+    ledger: Option<Arc<credential::Ledger>>,
 ) -> Result<(tree::Tree, mcp::Session, mcp::Recording)> {
     let label = connector.label();
     let server = &connector.server;
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
-        result = connector.open() => result,
+        result = connector.open(ledger) => result,
     }?;
     let source = mcp::Source::live(service.peer().clone())
         .with_context(|| format!("connecting to {label}"))?;
@@ -1504,7 +1592,7 @@ mod tests {
 
     #[test]
     fn a_url_with_userinfo_keeps_no_catalog_cache() {
-        // Mutation: drop the userinfo or query check in `sends_credential` -> this test fails.
+        // Mutation: drop the userinfo or query check in `Server::cache` -> this test fails.
         for (uri, cached) in [
             ("https://user:secret@example.test/mcp", false),
             ("https://user@example.test/mcp", false),
@@ -1515,6 +1603,38 @@ mod tests {
             let (_, servers, _) = parse_mount(&args.map(OsString::from)).unwrap();
             assert_eq!(servers[0].cache(&Ok(None)).is_some(), cached, "{uri}");
         }
+    }
+
+    // Mutation: drop the `bearer && stdio` or the `token.is_err()` exclusion in `Server::cache`
+    // -> that row goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_bearer_token_binds_an_http_cache_and_other_credentials_keep_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let token = || Ok(Some(Token::new("synthetic-token".into())));
+        let server = |uri: &str, extra: &[&str]| {
+            let mut args = vec!["--cache-dir", cache.to_str().unwrap(), uri, "/mnt"];
+            args.extend_from_slice(extra);
+            let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+            parse_mount(&args).unwrap().1.remove(0)
+        };
+        let http = server("https://example.test/mcp", &[]);
+        assert!(http.cache(&Ok(None)).unwrap().credential.is_none());
+        assert!(http.cache(&token()).unwrap().credential.is_some());
+        assert!(http.cache(&Err(anyhow::anyhow!("unreadable"))).is_none());
+        let file = server(
+            "https://example.test/mcp",
+            &["--bearer-token-file", "/run/token"],
+        );
+        assert!(file.cache(&Ok(None)).unwrap().credential.is_some());
+        let userinfo = server("https://user:secret@example.test/mcp", &[]);
+        assert!(userinfo.cache(&token()).is_none());
+        let mut stdio = server("stdio://", &["--", "fixture"]);
+        assert!(stdio.cache(&Ok(None)).is_some());
+        stdio.token_env = Some("SYNTHETIC_TOKEN".into());
+        assert!(stdio.cache(&Ok(None)).is_none());
+        assert!(stdio.cache(&token()).is_none());
     }
 
     #[test]

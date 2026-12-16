@@ -23,7 +23,7 @@ use sse_stream::SseStream;
 use zeroize::Zeroizing;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
-use crate::credential::TokenSource;
+use crate::credential::{Ledger, TokenSource};
 
 // Match the SDK's stdio frame and SSE event limits.
 pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -85,6 +85,7 @@ pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
     token_source: Option<Arc<TokenSource>>,
+    ledger: Option<Arc<Ledger>>,
 }
 
 impl BoundedHttpClient {
@@ -97,10 +98,37 @@ impl BoundedHttpClient {
                 .build()?,
             catalog: Arc::default(),
             token_source: token_source.map(Arc::new),
+            ledger: None,
         })
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<(Response, Secret), HttpError> {
+    /// Record the token and the status of every request this client sends in `ledger`.
+    pub(crate) fn with_ledger(mut self, ledger: Option<Arc<Ledger>>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    // Send `request` and note in the ledger the token it carried and the status it got. `fixed`
+    // is a token the caller already put on the request, which `send_authorized` cannot see.
+    async fn send(
+        &self,
+        request: RequestBuilder,
+        fixed: Option<&str>,
+    ) -> Result<(Response, Secret), HttpError> {
+        let (response, sent) = self.send_authorized(request).await?;
+        if let Some(ledger) = &self.ledger {
+            ledger.record(
+                sent.as_ref().map(|token| token.as_str()).or(fixed),
+                response.status(),
+            );
+        }
+        Ok((response, sent))
+    }
+
+    async fn send_authorized(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<(Response, Secret), HttpError> {
         let command = match self.token_source.as_deref() {
             None => return Ok((request.send().await?, None)),
             #[cfg(unix)]
@@ -223,11 +251,10 @@ impl StreamableHttpClient for BoundedHttpClient {
             request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
         }
         let (response, secret) = self
-            .send(custom_headers(
-                request,
-                headers,
-                self.token_source.is_some(),
-            )?)
+            .send(
+                custom_headers(request, headers, self.token_source.is_some())?,
+                None,
+            )
             .await?;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             return Err(HttpError::ServerDoesNotSupportSse);
@@ -273,7 +300,9 @@ impl StreamableHttpClient for BoundedHttpClient {
             .client
             .delete(uri.as_ref())
             .header(HEADER_SESSION_ID, session_id.as_ref());
-        let (response, _) = self.send(custom_headers(request, headers, true)?).await?;
+        let (response, _) = self
+            .send(custom_headers(request, headers, true)?, None)
+            .await?;
         if response.status() != StatusCode::METHOD_NOT_ALLOWED {
             response.error_for_status()?;
         }
@@ -339,7 +368,12 @@ impl StreamableHttpClient for BoundedHttpClient {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
         self.catalog.sent(&message);
-        let (response, sent) = self.send(request.json(&message)).await?;
+        let (response, sent) = self
+            .send(
+                request.json(&message),
+                secret.as_ref().map(|token| token.as_str()),
+            )
+            .await?;
         let secret = sent.or(secret);
         let status = response.status();
         check_auth_challenge(&response, &secret)?;
@@ -617,6 +651,8 @@ fn bounded_sse(response: Response, limit: usize) -> BoxedSseResponse {
 mod tests {
     use std::time::Duration;
 
+    #[cfg(unix)]
+    use crate::credential::Outcome;
     use crate::credential::TokenCommand;
     #[cfg(unix)]
     use crate::token::TokenFile;
@@ -1225,6 +1261,107 @@ mod tests {
             matches!(error, HttpError::ReservedHeaderConflict(_)),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    fn ledger(dir: &std::path::Path) -> Arc<Ledger> {
+        let key = crate::catalog_cache::DigestKey::open(&dir.join("cache")).unwrap();
+        Arc::new(Ledger::new(Arc::new(key)))
+    }
+
+    #[cfg(unix)]
+    fn ping() -> ClientJsonRpcMessage {
+        ClientJsonRpcMessage::request(
+            ClientRequest::PingRequest(PingRequest::default()),
+            RequestId::Number(1),
+        )
+    }
+
+    // A 401 or 403 whose body is a JSON-RPC error reaches the SDK as a reply, with no
+    // WWW-Authenticate challenge to type it. Only the status says the credential was refused.
+    // Mutation: drop the `ledger.record` call in `send` -> this test goes RED.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_is_recorded_by_its_status_whatever_the_body() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"refused"}}"#;
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = ledger(dir.path());
+            let client = token_file_client(dir.path(), "synthetic-refused\n")
+                .with_ledger(Some(ledger.clone()));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let (_, posted) = tokio::join!(
+                serve_response(&listener, &reply),
+                client.post_message(url, ping(), None, None, HashMap::new())
+            );
+            assert!(
+                matches!(
+                    &posted,
+                    Ok(PostResponse::Json(ServerJsonRpcMessage::Error(_), _))
+                ),
+                "{status}"
+            );
+            assert_eq!(ledger.outcome(), Outcome::Refused, "{status}");
+        }
+    }
+
+    // A fixed token (the SDK's `auth_token`) and a token file are both recorded as sent.
+    // Mutation: drop the `fixed` argument in the POST path -> the first assertion goes RED.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_ledger_holds_the_token_each_request_sent_and_a_rotation_unbinds_it() {
+        let accepted = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(dir.path());
+        let key = crate::catalog_cache::DigestKey::open(&dir.path().join("cache")).unwrap();
+        let client = BoundedHttpClient::new(None)
+            .unwrap()
+            .with_ledger(Some(ledger.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        for _ in 0..2 {
+            let (_, posted) = tokio::join!(
+                serve_response(&listener, accepted),
+                client.post_message(
+                    url.clone(),
+                    ping(),
+                    None,
+                    Some("synthetic-fixed".into()),
+                    HashMap::new()
+                )
+            );
+            posted.unwrap();
+        }
+        assert_eq!(
+            ledger.outcome(),
+            Outcome::Bound(key.digest("synthetic-fixed"))
+        );
+
+        let ledger = self::ledger(dir.path());
+        let client =
+            token_file_client(dir.path(), "synthetic-first\n").with_ledger(Some(ledger.clone()));
+        let post = |client: &BoundedHttpClient| {
+            let (url, client) = (url.clone(), client.clone());
+            async move {
+                client
+                    .post_message(url, ping(), None, None, HashMap::new())
+                    .await
+                    .unwrap()
+            }
+        };
+        tokio::join!(serve_response(&listener, accepted), post(&client));
+        assert_eq!(
+            ledger.outcome(),
+            Outcome::Bound(key.digest("synthetic-first"))
+        );
+        std::fs::write(dir.path().join("token"), "synthetic-second\n").unwrap();
+        tokio::join!(serve_response(&listener, accepted), post(&client));
+        assert_eq!(ledger.outcome(), Outcome::Unbound);
     }
 
     #[cfg(unix)]
