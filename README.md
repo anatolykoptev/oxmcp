@@ -177,6 +177,29 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/run.oxmcp.mount.plist
 
 Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details: [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md), [macOS](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md), [Windows](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
 
+## Load stdio instructions on demand
+
+On macOS and Linux, a client that defers tool schemas can start a local server through
+`oxmcp defer SHA256 REMINDER -- PROGRAM [ARG ...]`. Review the server's instructions
+and use the lowercase SHA-256 of the exact decoded UTF-8 text, including trailing
+newlines. Put essential safety constraints in the quoted reminder. Both arguments
+are public process metadata. Keep secrets out of them.
+
+For a matching `initialize` or `server/discover` response with tool support, the client
+sees the reminder and a request to read `oxmcp_guide` first. That read-only tool returns
+the original text from memory without calling the server. Put this command outside
+a lazy launcher to keep its cached discovery path. A changed or missing guide passes
+through unchanged. The name `oxmcp_guide` is reserved while deferral is active.
+A collision stops the connection with a diagnostic. If the server stops reading
+and a write to its input pipe makes no progress for five seconds, the relay stops
+the server. This timeout does not limit how long a tool can take to respond.
+
+This mode starts the specified program directly. It does not mount a filesystem,
+apply mount policy or enforce that the client reads the guide. Use it only for
+trusted local launch commands and clients with access to the guide. Keep ordinary
+launch settings for clients that already trim instructions or require them up front.
+To revert, restore the original program and arguments and reconnect the client.
+
 ## Mount options
 
 `oxmcp mount --help` prints the full list. The main options:

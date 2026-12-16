@@ -773,6 +773,25 @@ impl<T> Drop for StartupTransport<T> {
     }
 }
 
+/// True for 64 lowercase hexadecimal characters.
+pub fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// Match a response ID using the same compatibility rule as the MCP transport.
+pub fn matches_response_id(expected: &Value, received: &Value) -> bool {
+    match (
+        serde_json::from_value(expected.clone()),
+        serde_json::from_value(received.clone()),
+    ) {
+        (Ok(a), Ok(b)) => matches_request_id(&a, &b),
+        _ => false,
+    }
+}
+
 fn matches_request_id(expected: &RequestId, received: &RequestId) -> bool {
     expected == received
         || matches!((expected, received),
@@ -1133,13 +1152,7 @@ impl<'a> SkillManifests<'a> {
                             .strip_prefix("sha256:")
                             .context("missing sha256 digest")?;
                         let size = file["size"].as_u64().context("missing skill file size")?;
-                        ensure!(
-                            hash.len() == 64
-                                && hash
-                                    .bytes()
-                                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-                            "invalid skill digest"
-                        );
+                        ensure!(is_sha256_hex(hash), "invalid skill digest");
                         result.register(
                             file_uri,
                             windows_root,
