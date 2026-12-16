@@ -1560,6 +1560,205 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
+    fn cache_key(uri: &str, args: &[std::ffi::OsString]) -> catalog_cache::Key {
+        let command = args
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(&[][..], |at| &args[at + 1..]);
+        catalog_cache::key(uri, command, std::env::current_dir().ok().as_deref())
+    }
+
+    fn cache_file(dir: &std::path::Path, key: &catalog_cache::Key) -> Vec<u8> {
+        std::fs::read(dir.join(format!("{key}.json"))).unwrap()
+    }
+
+    // Copies the recording stored under one key to another, so a server whose argv differs
+    // starts from a catalog it does not serve. Returns the bytes now cached.
+    fn seed(dir: &std::path::Path, from: &catalog_cache::Key, to: &catalog_cache::Key) -> Vec<u8> {
+        let recording = catalog_cache::load(dir, from).expect("the first mount stored a catalog");
+        catalog_cache::store(dir, to, &recording).unwrap();
+        cache_file(dir, to)
+    }
+
+    // Waits for the background revalidation that the first start began.
+    async fn revalidated(vfs: &Vfs) {
+        let lease = vfs.supervisors[0].lease().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), lease.revalidated())
+            .await
+            .expect("the cached catalog was never revalidated");
+    }
+
+    #[tokio::test]
+    async fn the_first_start_revalidates_the_cached_catalog_and_reports_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let serving = cached_fixture_args(dir.path(), &marker, &format!("{extra} --tools-only"));
+        let (from, to) = (
+            cache_key("stdio://", &recorded),
+            cache_key("stdio://", &serving),
+        );
+        let stale = seed(dir.path(), &from, &to);
+
+        let (vfs, sessions) = mount(&serving).await;
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        let status = status_fields(&vfs).await;
+        assert_eq!(
+            (status[1].as_str(), status[3].as_str()),
+            ("ready", "catalog changed: remount to apply")
+        );
+        assert_ne!(cache_file(dir.path(), &to), stale);
+        sessions.shutdown().await.unwrap();
+
+        // The next mount shows what the server serves now, so nothing is left to apply.
+        let (vfs, sessions) = mount(&serving).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[3], "");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_catalog_is_fetched_again_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+        let key = cache_key("stdio://", &args);
+        let cached = cache_file(dir.path(), &key);
+
+        let (vfs, sessions) = mount(&args).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[3], "");
+        assert!(logged(&log).contains(&"tools/list".to_owned()));
+        assert_eq!(cache_file(dir.path(), &key), cached);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_revalidation_keeps_the_cached_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let failing =
+            cached_fixture_args(dir.path(), &marker, &format!("{extra} --fail-tools-page-2"));
+        let to = cache_key("stdio://", &failing);
+        let cached = seed(dir.path(), &cache_key("stdio://", &recorded), &to);
+
+        let (vfs, sessions) = mount(&failing).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        let status = status_fields(&vfs).await;
+        assert_eq!(status[1], "ready");
+        assert!(
+            status[3].starts_with("catalog revalidation failed: ")
+                && status[3].contains("tools page 2"),
+            "{status:?}"
+        );
+        assert_eq!(cache_file(dir.path(), &to), cached);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_revalidation_that_is_still_waiting_for_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let (held, exited) = (dir.path().join("held"), dir.path().join("exited"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let holding = cached_fixture_args(
+            dir.path(),
+            &marker,
+            &format!(
+                "{extra} --hold-discovery {} --exit-marker {}",
+                held.display(),
+                exited.display()
+            ),
+        );
+        seed(
+            dir.path(),
+            &cache_key("stdio://", &recorded),
+            &cache_key("stdio://", &holding),
+        );
+
+        let (vfs, sessions) = mount(&holding).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        let status = status_fields(&vfs).await;
+        assert_eq!(
+            (status[1].as_str(), status[3].as_str()),
+            ("ready", "revalidating catalog")
+        );
+        tokio::time::timeout(Duration::from_secs(30), sessions.shutdown())
+            .await
+            .expect("shutdown waited for a revalidation the server never answers")
+            .unwrap();
+        assert!(exited.exists());
+        let status = status_fields(&vfs).await;
+        assert_eq!((status[1].as_str(), status[3].as_str()), ("cold", ""));
+    }
+
+    #[tokio::test]
+    async fn a_refused_http_server_reads_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let uri = format!("http://127.0.0.1:{port}/mcp");
+        seed(
+            dir.path(),
+            &cache_key("stdio://", &recorded),
+            &cache_key(&uri, &[]),
+        );
+        let args: Vec<std::ffi::OsString> = [
+            OsStr::new("--cache-dir"),
+            dir.path().as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("ox-say"),
+            OsStr::new(&uri),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+
+        let (vfs, sessions) = mount(&args).await;
+        let view = vfs.view();
+        let server = vfs.lookup(&view, ROOT, OsStr::new("ox-say")).unwrap().ino;
+        let tools = vfs.lookup(&view, server, OsStr::new("tools")).unwrap().ino;
+        assert!(listing(&view, tools).contains(&"do_stuff".to_owned()));
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert!(!read_all(&vfs, tool).await.is_empty());
+
+        let opened = vfs.open(&view, tool).await.unwrap();
+        let output = vfs
+            .invoke(&view, tool, opened.fh, Map::new())
+            .await
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Error);
+        let expected = format!(
+            "{{\"error\":{{\"message\":\"oxmcp: ox-say is not running: nothing listens at http://127.0.0.1:{port} (connection refused)\"}}}}"
+        );
+        assert_eq!(String::from_utf8(output.bytes).unwrap(), expected);
+        assert_eq!(status_fields(&vfs).await[1], "failed");
+        sessions.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn shutdown_stops_a_lazily_started_server() {
         let dir = tempfile::tempdir().unwrap();

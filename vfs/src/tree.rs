@@ -219,6 +219,13 @@ pub(crate) fn uri_path(uri: &str) -> Vec<String> {
 // into inodes. A conservative bound also limits temporary, unshared path keys.
 const MAX_PROJECTED_NODES: usize = 262_144;
 
+/// The budgets a server's collector began with, before any catalog build charged them.
+#[derive(Clone, Copy)]
+struct Start {
+    nodes: usize,
+    fixed_bytes: usize,
+}
+
 pub(crate) struct Paths {
     paths: BTreeMap<Vec<String>, usize>,
     entries: Vec<Entry>,
@@ -229,6 +236,7 @@ pub(crate) struct Paths {
     naming: NamingPolicy,
     windows_prefix: usize,
     windows_skill_roots: BTreeMap<usize, String>,
+    start: Start,
 }
 
 /// The bytes and projected nodes one catalog build attempt took from the budgets its
@@ -283,6 +291,7 @@ impl Paths {
             paths[0].bytes.charge_fixed(image.len())?;
             let published = windows_names::servers(names)?;
             for (index, path) in paths.iter_mut().enumerate() {
+                path.start.fixed_bytes = image.len();
                 path.naming = naming;
                 if let Some((_, directory)) = published.get(index) {
                     path.windows_prefix = windows_names::units(directory) + 1;
@@ -303,6 +312,7 @@ impl Paths {
             .checked_sub(servers)
             .and_then(|n| n.checked_sub(1 + usize::from(named)))
             .context("catalog exceeds projected node limit")?;
+        let remaining_nodes = remaining;
         let remaining = Arc::new(Mutex::new(remaining));
         let bytes = CatalogBudget::default();
         Ok((0..servers)
@@ -316,6 +326,10 @@ impl Paths {
                 naming: NamingPolicy::Posix,
                 windows_prefix: 0,
                 windows_skill_roots: BTreeMap::new(),
+                start: Start {
+                    nodes: remaining_nodes,
+                    fixed_bytes: 0,
+                },
             })
             .collect())
     }
@@ -341,7 +355,27 @@ impl Paths {
             naming: self.naming,
             windows_prefix: self.windows_prefix,
             windows_skill_roots: BTreeMap::new(),
+            start: self.start,
         }
+    }
+
+    /// A fresh collector with the budgets this one began with: the byte pool and node budget
+    /// the mount has charged since are not shared, so a later fetch is limited on its own.
+    pub(crate) fn restarted(&self) -> Result<Paths> {
+        let bytes = CatalogBudget::default();
+        bytes.charge_fixed(self.start.fixed_bytes)?;
+        Ok(Paths {
+            paths: BTreeMap::new(),
+            entries: Vec::new(),
+            bytes: bytes.child(),
+            remaining: Arc::new(Mutex::new(self.start.nodes)),
+            nodes: Arc::default(),
+            projections: self.projections,
+            naming: self.naming,
+            windows_prefix: self.windows_prefix,
+            windows_skill_roots: BTreeMap::new(),
+            start: self.start,
+        })
     }
 
     pub(crate) fn naming(&self) -> NamingPolicy {
@@ -1136,6 +1170,30 @@ mod tests {
         let after_charge = paths[1].bytes.remaining();
         paths[0].bytes.refund();
         assert_eq!(paths[1].bytes.remaining(), after_charge);
+    }
+
+    #[test]
+    fn a_restarted_collector_starts_with_the_mounts_budgets_not_what_the_mount_spent() {
+        let image = ToolForm::Executable(Arc::from(vec![0u8; 4096]));
+        let mount = || {
+            Paths::for_mount_options(1, ["a"].into_iter(), NamingPolicy::Windows, &image)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let untouched = mount();
+        let spent = mount();
+        spent.bytes.charge(1000).unwrap();
+        *spent.remaining.lock().unwrap() -= 5;
+
+        let restarted = spent.restarted().unwrap();
+        assert_eq!(restarted.bytes.remaining(), untouched.bytes.remaining());
+        assert_eq!(
+            *restarted.remaining.lock().unwrap(),
+            *untouched.remaining.lock().unwrap()
+        );
+        assert_eq!(restarted.windows_prefix, untouched.windows_prefix);
+        assert!(spent.bytes.remaining() < restarted.bytes.remaining());
     }
 
     #[test]

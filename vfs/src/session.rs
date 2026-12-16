@@ -10,10 +10,10 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail, ensure};
 use futures::future::BoxFuture;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::catalog_cache;
-use crate::supervisor::{Link, Phase, Snapshot, Supervisor};
+use crate::supervisor::{Lease, Link, Phase, Snapshot, StartFailure, Supervisor};
 use crate::tool_filter::ToolFilter;
 use crate::{
     DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
@@ -391,6 +391,7 @@ impl Server {
 /// A bearer token read from the environment, wiped when dropped.
 type Token = zeroize::Zeroizing<String>;
 
+#[derive(Clone)]
 struct Cache {
     dir: PathBuf,
     key: catalog_cache::Key,
@@ -743,6 +744,105 @@ impl Connector {
         .await
         .with_context(connecting)
     }
+
+    fn failure(&self, error: &anyhow::Error) -> StartFailure {
+        let failure = StartFailure::new(redact_endpoint(format!("{error:#}"), &self.server.uri));
+        match self.refused_endpoint(error) {
+            Some(endpoint) => failure.with_message(format!(
+                "oxmcp: {} is not running: nothing listens at {endpoint} (connection refused)",
+                self.label()
+            )),
+            None => failure,
+        }
+    }
+
+    // The scheme, host and port only: the URL's path, query and userinfo can carry a credential.
+    fn refused_endpoint(&self, error: &anyhow::Error) -> Option<String> {
+        let url = url::Url::parse(&self.server.uri).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        error.downcast_ref::<mcp::ConnectionRefused>()?;
+        Some(format!(
+            "{}://{}:{}",
+            url.scheme(),
+            url.host_str()?,
+            url.port_or_known_default()?
+        ))
+    }
+}
+
+/// How a catalog fetched from a started server compares with the catalog the mount shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CatalogState {
+    Unchecked,
+    Revalidating,
+    Current,
+    Changed,
+    Failed(String),
+}
+
+/// A cached server's first start re-fetches its catalog: the cache gets the new recording,
+/// and the mounted tree, which only a remount replaces, is reported as stale.
+struct Revalidation {
+    connector: Arc<Connector>,
+    cache: Cache,
+    mounted: Option<mcp::RecordingDigest>,
+    template: tree::Paths,
+    tools: ToolForm,
+}
+
+impl Revalidation {
+    async fn run(&self, client: &mcp::Client) -> Result<CatalogState> {
+        let server = &self.connector.server;
+        let source = mcp::Source::live(client.clone())?;
+        // The fetch charges budgets of its own: what the mount already charged is not its to use.
+        let paths = self.template.restarted()?;
+        tokio::time::timeout(
+            mcp::TIMEOUT,
+            mcp::catalog(
+                &source,
+                &server.resources,
+                &server.tool_filter,
+                &self.tools,
+                paths,
+            ),
+        )
+        .await
+        .context("timed out")??;
+        let recording = source.recording();
+        let fresh = recording.digest();
+        let (dir, key) = (self.cache.dir.clone(), self.cache.key.clone());
+        tokio::task::spawn_blocking(move || {
+            let stored = catalog_cache::load(&dir, &key).map(|stored| stored.digest());
+            if stored != Some(fresh) {
+                catalog_cache::store(&dir, &key, &recording)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(if self.mounted == Some(fresh) {
+            CatalogState::Current
+        } else {
+            CatalogState::Changed
+        })
+    }
+}
+
+/// Tasks that belong to one session: they end with it, whether it is stopped or replaced.
+#[derive(Default)]
+struct Background {
+    stopped: bool,
+    tasks: Vec<AbortHandle>,
+}
+
+impl Background {
+    fn abort(&mut self) {
+        self.stopped = true;
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
 }
 
 /// A running MCP session as the supervisor keeps it.
@@ -751,16 +851,28 @@ pub(crate) struct Live {
     client: mcp::Client,
     cache: crate::cache::Cache,
     session: std::sync::Mutex<Option<mcp::Session>>,
+    revalidation: Option<Arc<Revalidation>>,
+    catalog: watch::Sender<CatalogState>,
+    background: std::sync::Mutex<Background>,
 }
 
 impl Live {
-    fn new(label: String, session: mcp::Session) -> Arc<Self> {
-        mcp::watch_resources(&session);
+    fn new(
+        label: String,
+        session: mcp::Session,
+        revalidation: Option<Arc<Revalidation>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             label,
             client: session.peer().clone(),
             cache: session.service().clone(),
+            background: std::sync::Mutex::new(Background {
+                stopped: false,
+                tasks: mcp::watch_resources(&session),
+            }),
             session: std::sync::Mutex::new(Some(session)),
+            revalidation,
+            catalog: watch::Sender::new(CatalogState::Unchecked),
         })
     }
 
@@ -771,6 +883,26 @@ impl Live {
     pub(crate) fn cache(&self) -> &crate::cache::Cache {
         &self.cache
     }
+
+    #[cfg(test)]
+    pub(crate) async fn revalidated(&self) {
+        self.catalog
+            .subscribe()
+            .wait_for(|state| {
+                matches!(
+                    state,
+                    CatalogState::Current | CatalogState::Changed | CatalogState::Failed(_)
+                )
+            })
+            .await
+            .expect("the live session owns its sender");
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.background.lock().unwrap().abort();
+    }
 }
 
 impl Link for Live {
@@ -780,6 +912,7 @@ impl Link for Live {
 
     fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            self.background.lock().unwrap().abort();
             let session = self.session.lock().unwrap().take();
             let Some(session) = session else {
                 return Ok(());
@@ -791,22 +924,63 @@ impl Link for Live {
                 .map_err(|error| format!("closing {}: {error:#}", self.label))
         })
     }
+
+    fn ready(self: &Arc<Self>, lease: Lease<Self>) {
+        let Some(revalidation) = self.revalidation.clone() else {
+            return;
+        };
+        let mut background = self.background.lock().unwrap();
+        if background.stopped {
+            return;
+        }
+        self.catalog.send_replace(CatalogState::Revalidating);
+        let task = tokio::spawn(async move {
+            let state = match revalidation.run(lease.client()).await {
+                Ok(state) => state,
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    CatalogState::Failed(redact_endpoint(text, &revalidation.connector.server.uri))
+                }
+            };
+            if let CatalogState::Failed(error) = &state {
+                report(format_args!(
+                    "catalog cache: could not revalidate {}: {error}",
+                    lease.label
+                ));
+            }
+            lease.catalog.send_replace(state);
+        });
+        background.tasks.push(task.abort_handle());
+    }
+
+    fn note(&self) -> Option<String> {
+        match &*self.catalog.borrow() {
+            CatalogState::Unchecked | CatalogState::Current => None,
+            CatalogState::Revalidating => Some("revalidating catalog".to_owned()),
+            CatalogState::Changed => Some("catalog changed: remount to apply".to_owned()),
+            CatalogState::Failed(error) => Some(format!("catalog revalidation failed: {error}")),
+        }
+    }
 }
 
 fn supervise(
     connector: Arc<Connector>,
     initial: Result<Option<Arc<Live>>, String>,
+    revalidation: Option<Arc<Revalidation>>,
 ) -> Arc<Supervisor<Live>> {
-    let connect = Arc::new(move || -> BoxFuture<'static, Result<Arc<Live>, String>> {
-        let connector = Arc::clone(&connector);
-        Box::pin(async move {
-            connector
-                .open()
-                .await
-                .map(|session| Live::new(connector.label(), session))
-                .map_err(|error| redact_endpoint(format!("{error:#}"), &connector.server.uri))
-        })
-    });
+    let connect = Arc::new(
+        move || -> BoxFuture<'static, Result<Arc<Live>, StartFailure>> {
+            let connector = Arc::clone(&connector);
+            let revalidation = revalidation.clone();
+            Box::pin(async move {
+                connector
+                    .open()
+                    .await
+                    .map(|session| Live::new(connector.label(), session, revalidation))
+                    .map_err(|error| connector.failure(&error))
+            })
+        },
+    );
     Supervisor::new(connect, initial)
 }
 
@@ -822,12 +996,28 @@ async fn start_server(
     let name = server.name.clone();
     let cache = server.cache(&server.bearer_token());
     let replay = cache.as_ref().map(|_| paths.for_replay());
+    let template = cache.as_ref().map(|_| paths.restarted()).transpose()?;
     let connector = Arc::new(Connector { server, token_envs });
     let label = connector.label();
+    let revalidation = {
+        let (connector, cache, tools) = (Arc::clone(&connector), cache.clone(), tools.clone());
+        move |mounted| {
+            cache.zip(template).map(|(cache, template)| {
+                Arc::new(Revalidation {
+                    connector,
+                    cache,
+                    mounted,
+                    template,
+                    tools,
+                })
+            })
+        }
+    };
     if let (Some(cache), Some(paths)) = (&cache, replay)
         && let Some(recording) = catalog_cache::load(&cache.dir, &cache.key)
     {
         let replayed = paths.reservation();
+        let mounted = recording.digest();
         match mcp::catalog(
             &mcp::Source::replay(recording),
             &connector.server.resources,
@@ -841,7 +1031,11 @@ async fn start_server(
                 return Ok(Started {
                     tree,
                     name,
-                    supervisor: supervise(connector, Ok(None)),
+                    supervisor: supervise(
+                        Arc::clone(&connector),
+                        Ok(None),
+                        revalidation(Some(mounted)),
+                    ),
                 });
             }
             Err(replay_error) => {
@@ -853,30 +1047,36 @@ async fn start_server(
         }
     }
     let live = paths.reservation();
-    let (tree, initial) = match connect_server(&connector, &mut cancelled, tools, paths).await {
-        Ok((tree, session, recording)) => {
-            if let Some(cache) = &cache
-                && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
-            {
-                report(format_args!(
-                    "catalog cache: could not store the recording for {label}: {error:#}"
-                ));
+    let (tree, initial, mounted) =
+        match connect_server(&connector, &mut cancelled, tools, paths).await {
+            Ok((tree, session, recording)) => {
+                if let Some(cache) = &cache
+                    && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
+                {
+                    report(format_args!(
+                        "catalog cache: could not store the recording for {label}: {error:#}"
+                    ));
+                }
+                let mounted = recording.digest();
+                (
+                    tree,
+                    Ok(Some(Live::new(label, session, None))),
+                    Some(mounted),
+                )
             }
-            (tree, Ok(Some(Live::new(label, session))))
-        }
-        Err(error) => {
-            let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
-            if error.downcast_ref::<StartupCancelled>().is_none() {
-                report(format_args!("{text}"));
+            Err(error) => {
+                let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
+                if error.downcast_ref::<StartupCancelled>().is_none() {
+                    report(format_args!("{text}"));
+                }
+                live.release();
+                (tree::Tree::empty(bytes, naming)?, Err(text), None)
             }
-            live.release();
-            (tree::Tree::empty(bytes, naming)?, Err(text))
-        }
-    };
+        };
     Ok(Started {
         tree,
         name,
-        supervisor: supervise(connector, initial),
+        supervisor: supervise(Arc::clone(&connector), initial, revalidation(mounted)),
     })
 }
 
@@ -1082,7 +1282,7 @@ pub(crate) fn render_status<'a>(
     let mut out = String::new();
     for (name, snapshot) in servers {
         let (state, detail) = match (snapshot.phase, snapshot.failure.as_deref()) {
-            (Phase::Running, _) => ("ready", ""),
+            (Phase::Running, _) => ("ready", snapshot.note.as_deref().unwrap_or("")),
             (Phase::Starting, _) => ("starting", ""),
             (Phase::Stopping, _) => ("stopping", ""),
             (Phase::Stopped, Some(detail)) => ("failed", detail),
@@ -1157,6 +1357,7 @@ mod tests {
             phase: Phase::Stopped,
             since: SystemTime::UNIX_EPOCH,
             failure: Some("x\ty\nz".into()),
+            note: None,
         };
         assert_eq!(
             String::from_utf8(render_status([(Some("a\tb\nc"), snapshot)])).unwrap(),

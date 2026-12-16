@@ -212,6 +212,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_recording_keeps_its_digest_whatever_order_its_pages_were_fetched_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key("stdio://", &[OsString::from("server")], None);
+        let pages = |order: [&str; 2]| -> Recording {
+            let page = |method: &str| json!({"method": method, "directory": null, "answers": [{}]});
+            serde_json::from_value(json!({
+                "capabilities": {"resources": true, "tools": true, "skills": null},
+                "pages": [page(order[0]), page(order[1])]
+            }))
+            .unwrap()
+        };
+        let fetched = pages(["tools/list", "resources/list"]);
+        store(dir.path(), &key, &fetched).unwrap();
+        let loaded = load(dir.path(), &key).unwrap();
+        assert_eq!(loaded.digest(), fetched.digest());
+        assert_eq!(
+            pages(["resources/list", "tools/list"]).digest(),
+            fetched.digest()
+        );
+        assert_ne!(recording().digest(), fetched.digest());
+    }
+
+    #[test]
     fn no_temp_file_is_left_in_the_directory_after_a_store() {
         let dir = tempfile::tempdir().unwrap();
         let key = key("stdio://", &[OsString::from("server")], None);

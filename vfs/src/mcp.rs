@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -82,6 +82,21 @@ struct Page {
 pub(crate) struct Recording {
     capabilities: Capabilities,
     pages: Vec<Page>,
+}
+
+/// The identity of a recording's contents.
+pub(crate) type RecordingDigest = [u8; 32];
+
+impl Recording {
+    /// Equal for recordings of the same answers, whatever order concurrent listings
+    /// recorded their pages in.
+    pub(crate) fn digest(&self) -> RecordingDigest {
+        let mut pages: Vec<_> = self.pages.iter().collect();
+        pages.sort_by(|a, b| (&a.method, &a.directory).cmp(&(&b.method, &b.directory)));
+        let bytes = serde_json::to_vec(&(&self.capabilities, pages))
+            .expect("a recording of JSON values serializes");
+        Sha256::digest(bytes).into()
+    }
 }
 
 /// Where a catalog's answers come from: a live session recording each answer
@@ -222,35 +237,41 @@ impl ClientHandler for Cache {
     }
 }
 
-/// Follow resource changes without walking the catalog or delaying file reads.
-pub(crate) fn watch_resources(service: &Session) {
+/// Follow resource changes without walking the catalog or delaying file reads. The returned
+/// handles end the watchers, which otherwise run until the transport closes.
+pub(crate) fn watch_resources(service: &Session) -> Vec<AbortHandle> {
     let client = service.peer();
     let Some(info) = client.peer_info() else {
-        return;
+        return Vec::new();
     };
     let Some(resources) = &info.capabilities.resources else {
-        return;
+        return Vec::new();
     };
     let client = client.clone();
     let cache = service.service().clone();
+    let mut watchers = Vec::new();
     if info.protocol_version == ProtocolVersion::V_2026_07_28 {
         if resources.list_changed == Some(true) {
             let (keepalive, stop) = oneshot::channel();
             let client = client.clone();
             let cache = cache.clone();
-            tokio::spawn(async move {
-                let _keepalive = keepalive;
-                watch_stream(client, cache, None, stop).await;
-            });
+            watchers.push(
+                tokio::spawn(async move {
+                    let _keepalive = keepalive;
+                    watch_stream(client, cache, None, stop).await;
+                })
+                .abort_handle(),
+            );
         }
         if resources.subscribe == Some(true) {
             let reads = cache.track_reads();
-            tokio::spawn(watch_modern(client, cache, reads));
+            watchers.push(tokio::spawn(watch_modern(client, cache, reads)).abort_handle());
         }
     } else if resources.subscribe == Some(true) {
         let reads = cache.track_reads();
-        tokio::spawn(watch_legacy(client, cache, reads));
+        watchers.push(tokio::spawn(watch_legacy(client, cache, reads)).abort_handle());
     }
+    watchers
 }
 
 async fn recent_reads(client: &Client, reads: &mut ReadInterests) -> Option<VecDeque<Arc<str>>> {
@@ -506,13 +527,30 @@ pub(crate) async fn connect(
     // (stream broke after dispatch) is failed, never replayed: a side-effecting tool call must not
     // run twice. vfs/tests/session_recovery.rs proves both.
     config.reinit_on_expired_session = true;
-    let transport = StreamableHttpClientTransport::with_client(
-        crate::http::BoundedHttpClient::new(token_source)?,
-        config,
-    );
+    let client = crate::http::BoundedHttpClient::new(token_source)?;
+    let refused = client.refusal();
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     // The HTTP worker switches to legacy stream and session handling even when
     // initialize is rejected. Another discover cannot reset that worker state.
-    connect_with_lifecycle(transport, false).await
+    connect_with_lifecycle(transport, false)
+        .await
+        .map_err(|error| {
+            if refused.load(std::sync::atomic::Ordering::Relaxed) {
+                error.context(ConnectionRefused)
+            } else {
+                error
+            }
+        })
+}
+
+/// A connect that failed because nothing listens at the server's address.
+#[derive(Debug)]
+pub(crate) struct ConnectionRefused;
+
+impl std::fmt::Display for ConnectionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connection refused")
+    }
 }
 
 async fn connect_with_lifecycle<T: Transport<RoleClient> + 'static>(

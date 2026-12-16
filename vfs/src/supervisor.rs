@@ -14,6 +14,20 @@ use tokio_util::sync::CancellationToken;
 pub(crate) trait Link: Send + Sync + 'static {
     fn is_closed(&self) -> bool;
     fn stop(&self) -> BoxFuture<'_, Result<(), String>>;
+
+    /// Called once after a start installs this link. The lease keeps the link in use for as
+    /// long as the work it starts holds it.
+    fn ready(self: &Arc<Self>, lease: Lease<Self>)
+    where
+        Self: Sized,
+    {
+        drop(lease);
+    }
+
+    /// What a running link adds to its `status` row.
+    fn note(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,24 +42,54 @@ pub(crate) struct Snapshot {
     pub(crate) phase: Phase,
     pub(crate) since: SystemTime,
     pub(crate) failure: Option<String>,
+    pub(crate) note: Option<String>,
+}
+
+/// Why a start failed: `detail` is what the status shows, `message` replaces the generic
+/// "server not running" text for a cause the caller can act on.
+#[derive(Clone)]
+pub(crate) struct StartFailure {
+    detail: String,
+    message: Option<String>,
+}
+
+impl StartFailure {
+    pub(crate) fn new(detail: String) -> Self {
+        Self {
+            detail,
+            message: None,
+        }
+    }
+
+    pub(crate) fn with_message(mut self, message: String) -> Self {
+        self.message = Some(message);
+        self
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct NotRunning {
-    detail: String,
+    message: String,
 }
 
 impl NotRunning {
-    fn new(detail: impl Into<String>) -> Self {
+    fn new(detail: impl fmt::Display) -> Self {
         Self {
-            detail: detail.into(),
+            message: format!("server not running: {detail}"),
+        }
+    }
+
+    fn failed(failure: StartFailure) -> Self {
+        match failure.message {
+            Some(message) => Self { message },
+            None => Self::new(failure.detail),
         }
     }
 }
 
 impl fmt::Display for NotRunning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "server not running: {}", self.detail)
+        f.write_str(&self.message)
     }
 }
 
@@ -54,7 +98,7 @@ impl std::error::Error for NotRunning {}
 /// One start attempt: every caller that arrives while it runs waits on it, and it stores its
 /// outcome exactly once.
 struct Attempt<L: Link> {
-    outcome: Mutex<Option<Result<Arc<L>, String>>>,
+    outcome: Mutex<Option<Result<Arc<L>, StartFailure>>>,
     done: Notify,
     cancel: CancellationToken,
 }
@@ -68,18 +112,18 @@ impl<L: Link> Attempt<L> {
         })
     }
 
-    fn outcome(&self) -> Option<Result<Arc<L>, String>> {
+    fn outcome(&self) -> Option<Result<Arc<L>, StartFailure>> {
         self.outcome.lock().unwrap().clone()
     }
 
-    fn store(&self, outcome: Result<Arc<L>, String>) {
+    fn store(&self, outcome: Result<Arc<L>, StartFailure>) {
         *self.outcome.lock().unwrap() = Some(outcome);
         self.done.notify_waiters();
     }
 
     // The outcome is stored before the notify and a waiter enables its registration before it
     // checks, so a finished attempt can never be missed.
-    async fn result(&self) -> Result<Arc<L>, String> {
+    async fn result(&self) -> Result<Arc<L>, StartFailure> {
         let notified = self.done.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -103,14 +147,14 @@ struct State<L: Link> {
 }
 
 pub(crate) struct Supervisor<L: Link> {
-    connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
+    connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, StartFailure>> + Send + Sync>,
     state: Arc<Mutex<State<L>>>,
 }
 
 impl<L: Link> Supervisor<L> {
     /// The connect future must release partially initialized resources when dropped.
     pub(crate) fn new(
-        connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
+        connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, StartFailure>> + Send + Sync>,
         initial: Result<Option<Arc<L>>, String>,
     ) -> Arc<Self> {
         let (link, failure) = match initial {
@@ -168,7 +212,7 @@ impl<L: Link> Supervisor<L> {
         };
         let link = match attempt.result().await {
             Ok(link) => link,
-            Err(detail) => return Err(NotRunning::new(detail)),
+            Err(failure) => return Err(NotRunning::failed(failure)),
         };
         // The attempt's link is held only while this same lock section still finds it running.
         let mut state = self.state.lock().unwrap();
@@ -202,6 +246,11 @@ impl<L: Link> Supervisor<L> {
             phase: state.phase,
             since: state.since,
             failure: state.failure.clone(),
+            note: state
+                .link
+                .as_ref()
+                .filter(|_| state.phase == Phase::Running)
+                .and_then(|link| link.note()),
         }
     }
 
@@ -267,25 +316,38 @@ impl<L: Link> Supervisor<L> {
                 if let Some(Ok(link)) = outcome {
                     state.link = Some(link);
                 }
-                attempt.store(Err("shutting down".to_string()));
+                attempt.store(Err(StartFailure::new("shutting down".to_string())));
                 state.attempt = None;
                 return;
             }
             let outcome = outcome.expect("only shutdown cancels a start");
             state.since = SystemTime::now();
-            match &outcome {
+            let ready = match &outcome {
                 Ok(link) => {
                     state.link = Some(link.clone());
                     state.phase = Phase::Running;
                     state.failure = None;
+                    state.leases += 1;
+                    Some((
+                        Arc::clone(link),
+                        Lease {
+                            supervisor: Arc::clone(&this),
+                            link: Arc::clone(link),
+                        },
+                    ))
                 }
-                Err(detail) => {
+                Err(failure) => {
                     state.phase = Phase::Stopped;
-                    state.failure = Some(detail.clone());
+                    state.failure = Some(failure.detail.clone());
+                    None
                 }
-            }
+            };
             attempt.store(outcome);
             state.attempt = None;
+            drop(state);
+            if let Some((link, lease)) = ready {
+                link.ready(lease);
+            }
         });
     }
 }
@@ -363,22 +425,21 @@ mod tests {
         Fail(Duration, String),
     }
 
-    type Connect = Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<FakeLink>, String>> + Send + Sync>;
+    type Connect =
+        Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<FakeLink>, StartFailure>> + Send + Sync>;
 
     fn scripted_connect(steps: Vec<Step>) -> (Arc<AtomicUsize>, Connect) {
         let calls = Arc::new(AtomicUsize::new(0));
         let steps = Arc::new(steps);
         let counter = Arc::clone(&calls);
-        let connect: Arc<
-            dyn Fn() -> BoxFuture<'static, Result<Arc<FakeLink>, String>> + Send + Sync,
-        > = Arc::new(move || {
+        let connect: Connect = Arc::new(move || {
             let index = counter.fetch_add(1, Ordering::Relaxed);
             let step = steps.get(index).cloned().unwrap_or_else(|| {
                 Step::Fail(Duration::ZERO, format!("no scripted connect step {index}"))
             });
             let (delay, outcome) = match step {
                 Step::Serve(delay, link) => (delay, Ok(link)),
-                Step::Fail(delay, detail) => (delay, Err(detail)),
+                Step::Fail(delay, detail) => (delay, Err(StartFailure::new(detail))),
             };
             Box::pin(async move {
                 if !delay.is_zero() {
@@ -712,5 +773,69 @@ mod tests {
         assert_eq!(error.to_string(), "server not running: shutting down");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+
+    // Keeps the lease it is handed at start, the way a link with background work does.
+    struct Busy {
+        lease: Mutex<Option<Lease<Busy>>>,
+    }
+
+    impl Link for Busy {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                self.lease.lock().unwrap().take();
+                Ok(())
+            })
+        }
+
+        fn ready(self: &Arc<Self>, lease: Lease<Self>) {
+            *self.lease.lock().unwrap() = Some(lease);
+        }
+
+        fn note(&self) -> Option<String> {
+            Some("revalidating".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_started_link_holds_a_lease_and_its_note_shows_only_while_running() {
+        let supervisor = Supervisor::new(
+            Arc::new(|| {
+                Box::pin(async {
+                    Ok(Arc::new(Busy {
+                        lease: Mutex::new(None),
+                    }))
+                })
+            }),
+            Ok(None),
+        );
+        assert_eq!(supervisor.snapshot().note, None);
+
+        drop(supervisor.lease().await.unwrap());
+        assert_eq!(supervisor.state.lock().unwrap().leases, 1);
+        assert_eq!(supervisor.snapshot().note.as_deref(), Some("revalidating"));
+
+        supervisor.shutdown().await.unwrap();
+        assert_eq!(supervisor.state.lock().unwrap().leases, 0);
+        assert_eq!(supervisor.snapshot().note, None);
+    }
+
+    #[tokio::test]
+    async fn a_failure_message_replaces_the_generic_text_and_keeps_the_detail_for_status() {
+        let supervisor = Supervisor::<FakeLink>::new(
+            Arc::new(|| {
+                Box::pin(async {
+                    Err(StartFailure::new("refused".to_string()).with_message("custom".to_string()))
+                })
+            }),
+            Ok(None),
+        );
+        let error = supervisor.lease().await.err().expect("the start fails");
+        assert_eq!(error.to_string(), "custom");
+        assert_eq!(supervisor.snapshot().failure.as_deref(), Some("refused"));
     }
 }
