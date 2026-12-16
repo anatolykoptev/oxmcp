@@ -21,7 +21,7 @@ docs  file 1 (.mcp.json)  http  https://docs.example.test/<path>
 tracker  file 1 (.mcp.json)  http  https://tracker.example.test/<path>
   status: importable
   would mount: --server tracker https://tracker.example.test/<path> --bearer-token-env TRACKER_TOKEN
-  note: Authorization uses ${TRACKER_TOKEN}; the variable must be set in the mounting process, and a token file avoids the environment
+  note: Authorization uses ${TRACKER_TOKEN}; the variable must be set in the mounting process, and a 0600 token file with --bearer-token-file keeps the token out of the environment
 
 docs  file 2 (user.json)  http  https://docs.example.test/<path>
   status: shadowed
@@ -35,20 +35,21 @@ docs  file 2 (user.json)  http  https://docs.example.test/<path>
 |---|---|
 | `importable` | Maps to a `--server` line with nothing lost. |
 | `needs-review` | Maps, but something needs a decision: a `stdio` program that runs as you, a literal token, a variable OxMCP does not expand, credentials in the URL, a field that is not carried over, or a second name for the same endpoint. |
-| `unsupported` | Part of the server has no OxMCP equivalent: a type other than `http` and `stdio`, `headersHelper`, `oauth`, a header other than a bearer `Authorization`, or `env` for a `stdio` server. No `would mount` line is printed. |
-| `invalid` | Claude Code would not use it, or OxMCP would refuse it before connecting: a `url` without `type`, a bearer token over plain `http://` to a host that is not loopback, or a bearer token next to credentials in the URL. |
+| `unsupported` | Part of the server has no OxMCP equivalent: a type other than `http` and `stdio`, `headersHelper`, `oauth`, a header other than a bearer `Authorization`, `env` for a `stdio` server, or the value `--server` as a server name or an argument, which a named mount reads as the start of the next server. No `would mount` line is printed. |
+| `invalid` | Claude Code would not use it, or OxMCP would refuse it before connecting: a `url` without `type`, two `Authorization` headers whose names differ only in case, a bearer token over plain `http://` to a host that is not loopback, or a bearer token next to credentials in the URL. The bearer rules are the mount's own, shared with it. |
 | `shadowed` | An earlier file defines the same name. |
 
 ## What maps
 
-- `type: "http"` and `"streamable-http"` map to an `http` server. `Authorization: Bearer ${VAR}` maps to `--bearer-token-env VAR`. A literal bearer token is reported as `<redacted, literal>`; move it to a `0600` file and use `--bearer-token-file` ([Security](security.md)).
+- `type: "http"` and `"streamable-http"` map to an `http` server. `Authorization: Bearer ${VAR}` maps to `--bearer-token-env VAR`. A literal bearer token is reported as `<redacted, literal>`. The advice depends on the system that runs the preview: on Linux and macOS move the token to a `0600` file for `--bearer-token-file`, on Windows, which has no token file, use `--bearer-token-command` ([Security](security.md)).
 - `type: "stdio"`, or a `command` without `type`, maps to `stdio://` with `--command`. The preview always asks you to review the program: a configuration file in a repository is someone else's choice of command.
 - `${VAR}` and `${VAR:-default}` stay as written and are reported by name. OxMCP does not expand them. A URL that holds a variable shows no host.
-- A name that OxMCP reserves at the mount root (`tools`, `resources`, `skills`, `search`, `status` on Unix, with `search.exe` replacing `search` and case ignored on Windows) is reported with the `~server-` name it would get.
-- Two names with the same endpoint, where the URLs differ only in scheme or host case, the default port or a trailing slash, are both listed; the second is `needs-review`.
+- A name that OxMCP reserves at the mount root (`tools`, `resources`, `skills`, `search`, `status` on Unix, with `search.exe` replacing `search` and case ignored on Windows) is reported as published under a `~server-` prefix. The exact directory name, which can change when two names collide on Windows, is not predicted.
+- Two mountable names with the same endpoint, where the URLs differ only in scheme or host case, the default port or a trailing slash, are both listed; the second is `needs-review`. An entry that has no `would mount` line is not compared.
 
 ## Limits
 
+- A configuration can hold literal tokens, and they sit in memory while the preview runs. The file buffer and every string value of the parsed document are overwritten when each file is done. The copies that the JSON and URL parsers make while they work, and the object keys, are only freed. Endpoints are compared by digest, so no query or argument is kept for the comparison.
 - A `would mount` line is a summary, not a command to paste. It hides the URL path, the query and the arguments, so a server whose URL needs them needs the real values added by hand.
 - Nothing here checks whether a name already exists in a mount.
 - Claude Code project approvals, disabled-server lists, plugin servers and claude.ai connectors are not read.

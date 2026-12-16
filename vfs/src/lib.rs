@@ -43,7 +43,10 @@ use crate::tree::{Kind, MIME, Node};
 
 pub use live::View;
 pub use search::{run as search_script, run_index as search_index};
-pub use session::{Server, Sessions, apply_default_cache_dir, parse_mount, take_token_env};
+pub use session::{
+    BearerRefusal, Server, Sessions, apply_default_cache_dir, bearer_refusal, parse_mount,
+    take_token_env,
+};
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Map, Value};
-use url::{Host, Url};
+use sha2::{Digest, Sha256};
+use url::Url;
+use zeroize::{Zeroize, Zeroizing};
 
 const USAGE: &str = "\
 oxmcp import claude-code --file PATH [--file PATH]...
@@ -22,6 +24,14 @@ name in a later one. List the local scope first, then the project scope, then th
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SHOWN_CHARS: usize = 64;
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+const TOKEN_SOURCE: &str = if cfg!(windows) {
+    "--bearer-token-command"
+} else {
+    "a 0600 token file with --bearer-token-file"
+};
+const SERVER_FLAG: &str = "--server";
+const SERVER_FLAG_NOTE: &str =
+    "the value --server cannot be passed: a named mount reads it as the start of the next server";
 
 /// Runs `oxmcp import ARGS`.
 pub fn run(args: &[OsString]) -> ExitCode {
@@ -89,7 +99,27 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
     Ok(Parsed::Files(files))
 }
 
-fn read_config(path: &Path) -> Result<Value, String> {
+// A configuration can hold literal tokens. The file buffer and every string value of the parsed
+// document are overwritten when the file is done. Copies that the JSON and URL parsers make while
+// they work, and the object keys, are only freed.
+struct Document(Value);
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        scrub(&mut self.0);
+    }
+}
+
+fn scrub(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(scrub),
+        Value::Object(fields) => fields.values_mut().for_each(scrub),
+        _ => {}
+    }
+}
+
+fn read_config(path: &Path) -> Result<Document, String> {
     let shown = path.display();
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("cannot read {shown}: {}", error.kind()))?;
@@ -98,15 +128,17 @@ fn read_config(path: &Path) -> Result<Value, String> {
     }
     let file =
         File::open(path).map_err(|error| format!("cannot read {shown}: {}", error.kind()))?;
-    let mut bytes = Vec::new();
+    // Sized up front so that reading never reallocates and leaves an unscrubbed copy behind.
+    let capacity = metadata.len().min(MAX_FILE_BYTES) as usize + 1;
+    let mut bytes = Zeroizing::new(Vec::<u8>::with_capacity(capacity));
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read {shown}: {}", error.kind()))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(format!("{shown} is larger than {MAX_FILE_BYTES} bytes"));
     }
-    let json = bytes.strip_prefix(&UTF8_BOM).unwrap_or(&bytes);
-    serde_json::from_slice(json).map_err(|error| {
+    let json = bytes.strip_prefix(&UTF8_BOM).unwrap_or(bytes.as_slice());
+    serde_json::from_slice(json).map(Document).map_err(|error| {
         format!(
             "{shown} is not valid JSON ({:?} error at line {} column {})",
             error.classify(),
@@ -179,7 +211,7 @@ struct Row {
     mount: Option<String>,
     status: Status,
     notes: Vec<String>,
-    endpoint: Option<String>,
+    endpoint: Option<Vec<u8>>,
 }
 
 impl Row {
@@ -291,10 +323,13 @@ fn analyse(name: &str, entry: &Value, file: usize) -> Row {
         oxmcp_vfs::NamingPolicy::Posix
     };
     if naming.reserves_server_name(name) {
-        row.notes.push(format!(
-            "the name is reserved at the mount root; it would appear as ~server-{}",
-            row.name
-        ));
+        row.notes.push(
+            "the name is reserved at the mount root; the mount publishes it under a ~server- prefix"
+                .into(),
+        );
+    }
+    if name == SERVER_FLAG {
+        row.raise(Status::Unsupported, SERVER_FLAG_NOTE);
     }
     let Some(fields) = entry.as_object() else {
         row.raise(Status::Invalid, "the entry is not a JSON object");
@@ -327,13 +362,17 @@ fn analyse(name: &str, entry: &Value, file: usize) -> Row {
 
 fn unsupported_type(row: &mut Row, fields: &Map<String, Value>, kind: &str) {
     row.transport = identifier(kind);
-    if let Some(url) = fields
-        .get("url")
-        .and_then(Value::as_str)
-        .and_then(|raw| Url::parse(raw).ok())
-        .filter(|url| url.host_str().is_some())
-    {
-        row.target = describe(&url);
+    match fields.get("url").and_then(Value::as_str) {
+        Some(raw) if !placeholders(raw).is_empty() => {
+            row.target = "<url with variables>".into();
+            note_variables(row, "url", [raw]);
+        }
+        Some(raw) => {
+            if let Some(url) = Url::parse(raw).ok().filter(|url| url.host_str().is_some()) {
+                row.target = describe(&url);
+            }
+        }
+        None => {}
     }
     let reason = match kind {
         "sse" => {
@@ -388,9 +427,8 @@ fn http(row: &mut Row, fields: &Map<String, Value>) {
         return;
     }
     row.target = describe(&url);
-    row.endpoint = Some(endpoint(&url));
-    let credentials = !url.username().is_empty() || url.password().is_some();
-    if credentials {
+    row.endpoint = Some(http_endpoint(&url));
+    if !url.username().is_empty() || url.password().is_some() {
         row.raise(
             Status::NeedsReview,
             "url contains credentials (not shown); OxMCP sends them as HTTP Basic",
@@ -400,20 +438,19 @@ fn http(row: &mut Row, fields: &Map<String, Value>) {
         row.notes.push("url has a query (not shown)".into());
     }
     if bearer.is_some() {
-        if credentials {
-            row.raise(
+        match oxmcp_vfs::bearer_refusal(&url) {
+            Some(oxmcp_vfs::BearerRefusal::UrlCredentials) => row.raise(
                 Status::Invalid,
                 "a bearer token cannot be combined with credentials in the server URL",
-            );
-        }
-        if url.scheme() == "http" && !loopback(&url) {
-            row.raise(
+            ),
+            Some(oxmcp_vfs::BearerRefusal::PlainHttp) => row.raise(
                 Status::Invalid,
                 format!(
                     "OxMCP refuses to send a bearer token over plain http to {}; use https (http is only allowed for loopback hosts)",
                     url.host_str().unwrap_or("?")
                 ),
-            );
+            ),
+            None => {}
         }
     }
     let flag = match bearer {
@@ -448,6 +485,16 @@ fn headers(row: &mut Row, fields: &Map<String, Value>) -> Option<Bearer> {
             return None;
         }
     };
+    let authorizations = headers
+        .keys()
+        .filter(|name| name.eq_ignore_ascii_case("authorization"))
+        .count();
+    if authorizations > 1 {
+        row.raise(
+            Status::Invalid,
+            "more than one Authorization header (the names differ only in case); no credential was chosen",
+        );
+    }
     let mut bearer = None;
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("authorization") {
@@ -458,6 +505,9 @@ fn headers(row: &mut Row, fields: &Map<String, Value>) -> Option<Bearer> {
                     identifier(name)
                 ),
             );
+            continue;
+        }
+        if authorizations > 1 {
             continue;
         }
         let token = value.as_str().and_then(|value| {
@@ -492,7 +542,7 @@ fn headers(row: &mut Row, fields: &Map<String, Value>) -> Option<Bearer> {
                     Bearer::Literal
                 } else {
                     row.notes.push(format!(
-                        "Authorization uses ${{{var}}}; the variable must be set in the mounting process, and a token file avoids the environment"
+                        "Authorization uses ${{{var}}}; the variable must be set in the mounting process, and {TOKEN_SOURCE} keeps the token out of the environment"
                     ));
                     Bearer::Env(var)
                 }
@@ -500,7 +550,7 @@ fn headers(row: &mut Row, fields: &Map<String, Value>) -> Option<Bearer> {
             _ => {
                 row.raise(
                     Status::NeedsReview,
-                    "Authorization: <redacted, literal>; move the token to a 0600 file for --bearer-token-file",
+                    format!("Authorization: <redacted, literal>; replace it with {TOKEN_SOURCE}"),
                 );
                 Bearer::Literal
             }
@@ -561,6 +611,9 @@ fn stdio(row: &mut Row, fields: &Map<String, Value>) {
             return;
         }
     }
+    if args.contains(&SERVER_FLAG) {
+        row.raise(Status::Unsupported, SERVER_FLAG_NOTE);
+    }
     note_variables(
         row,
         "command and args",
@@ -572,7 +625,13 @@ fn stdio(row: &mut Row, fields: &Map<String, Value>) {
     );
     let program = identifier(command.rsplit(['/', '\\']).next().unwrap_or(command));
     row.target = format!("{program} [{} args not shown]", args.len());
-    row.endpoint = Some(format!("stdio\0{command}\0{}", args.join("\0")));
+    row.endpoint = Some(digest(
+        std::iter::once(b"stdio".as_slice()).chain(
+            std::iter::once(command)
+                .chain(args.iter().copied())
+                .map(str::as_bytes),
+        ),
+    ));
     row.mount = Some(format!(
         "--server {} stdio:// --command {}",
         row.name, row.target
@@ -592,30 +651,28 @@ fn describe(url: &Url) -> String {
     shown
 }
 
-// Claude Code treats two URLs as one endpoint when they differ only in scheme or host case,
-// the default port or a trailing slash. The key is compared, never printed.
-fn endpoint(url: &Url) -> String {
-    let mut key = format!(
-        "{}://{}:{}{}",
-        url.scheme(),
-        url.host_str().unwrap_or(""),
-        url.port_or_known_default().unwrap_or(0),
-        url.path().trim_end_matches('/')
-    );
-    if let Some(query) = url.query() {
-        key.push('?');
-        key.push_str(query);
+// Endpoints are compared by digest, so no query or argument is kept in a key.
+fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
     }
-    key
+    hash.finalize().to_vec()
 }
 
-fn loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    }
+// Claude Code treats two URLs as one endpoint when they differ only in scheme or host case,
+// the default port or a trailing slash.
+fn http_endpoint(url: &Url) -> Vec<u8> {
+    let port = url.port_or_known_default().unwrap_or(0).to_be_bytes();
+    digest([
+        b"http".as_slice(),
+        url.scheme().as_bytes(),
+        url.host_str().unwrap_or("").as_bytes(),
+        &port[..],
+        url.path().trim_end_matches('/').as_bytes(),
+        url.query().unwrap_or("").as_bytes(),
+    ])
 }
 
 fn preview(files: &[PathBuf]) -> Result<String, String> {
@@ -627,7 +684,7 @@ fn preview(files: &[PathBuf]) -> Result<String, String> {
     for (index, path) in files.iter().enumerate() {
         let document = read_config(path)?;
         let name = label(path);
-        let Some(root) = document.as_object() else {
+        let Some(root) = document.0.as_object() else {
             return Err(format!(
                 "{} has no JSON object at the top level",
                 path.display()
@@ -661,8 +718,8 @@ fn preview(files: &[PathBuf]) -> Result<String, String> {
 }
 
 fn mark_duplicate_endpoints(rows: &mut [Row]) {
-    let mut first: HashMap<String, String> = HashMap::new();
-    for row in rows.iter_mut() {
+    let mut first: HashMap<Vec<u8>, String> = HashMap::new();
+    for row in rows.iter_mut().filter(|row| row.mount.is_some()) {
         let Some(key) = row.endpoint.clone() else {
             continue;
         };

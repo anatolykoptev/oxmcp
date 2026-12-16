@@ -69,6 +69,28 @@ impl Deprecated {
     }
 }
 
+/// Why a bearer token must not be sent to a server URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BearerRefusal {
+    UrlCredentials,
+    PlainHttp,
+}
+
+/// The mount's rule for sending a bearer token to `url`: not next to credentials embedded in the
+/// URL, and over plain `http://` only to a loopback host.
+pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some(BearerRefusal::UrlCredentials);
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    (url.scheme() == "http" && !loopback).then_some(BearerRefusal::PlainHttp)
+}
+
 pub struct Server {
     name: Option<String>,
     uri: String,
@@ -293,24 +315,16 @@ impl Server {
         let Ok(url) = url::Url::parse(&self.uri) else {
             return Ok(());
         };
-        ensure!(
-            url.username().is_empty() && url.password().is_none(),
-            "{label}: a bearer token cannot be combined with credentials in the server URL"
-        );
-        if url.scheme() == "http" {
-            let loopback = match url.host() {
-                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                None => false,
-            };
-            ensure!(
-                loopback,
+        match bearer_refusal(&url) {
+            Some(BearerRefusal::UrlCredentials) => bail!(
+                "{label}: a bearer token cannot be combined with credentials in the server URL"
+            ),
+            Some(BearerRefusal::PlainHttp) => bail!(
                 "{label}: refusing to send a bearer token over plain http to {}; use https (http is only allowed for loopback hosts)",
                 url.host_str().unwrap_or("?")
-            );
+            ),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Fail at startup, before any network I/O, when the token file is unusable.

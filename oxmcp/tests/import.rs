@@ -201,6 +201,12 @@ fn credentials_are_checked_and_never_printed() {
     assert_line(literal, "  status: unsupported");
     assert_note(literal, "Authorization: <redacted, literal>");
     assert_note(literal, "header X-API-Key cannot be sent");
+    let advice = if cfg!(windows) {
+        "replace it with --bearer-token-command"
+    } else {
+        "replace it with a 0600 token file with --bearer-token-file"
+    };
+    assert_note(literal, advice);
 
     let plain = block(&report, "plain  file 1 (mcp.json)");
     assert_line(plain, "  status: invalid");
@@ -242,13 +248,60 @@ fn credentials_are_checked_and_never_printed() {
 
     let search = block(&report, "search  file 1 (mcp.json)");
     let mixed = block(&report, "Tools  file 1 (mcp.json)");
+    let reserved = "reserved at the mount root; the mount publishes it under a ~server- prefix";
     if cfg!(windows) {
-        assert_note(mixed, "would appear as ~server-Tools");
-        assert!(!search.contains("~server-search"));
+        assert_note(mixed, reserved);
+        assert!(!search.contains(reserved));
     } else {
-        assert!(!mixed.contains("~server-Tools"));
-        assert_note(search, "would appear as ~server-search");
+        assert!(!mixed.contains(reserved));
+        assert_note(search, reserved);
     }
+}
+
+#[test]
+fn what_a_named_mount_cannot_carry_or_would_not_mount_is_not_offered() {
+    let dir = TempDir::new().unwrap();
+    let file = write(
+        &dir,
+        "mcp.json",
+        r#"{ "mcpServers": {
+          "twice": { "type": "http", "url": "https://api.example.test/twice",
+                     "headers": { "Authorization": "Bearer ${FIRST_TOKEN}", "authorization": "Bearer ${SECOND_TOKEN}" } },
+          "--server": { "type": "http", "url": "https://api.example.test/flag" },
+          "argument": { "type": "stdio", "command": "tool", "args": ["--server"] },
+          "events": { "type": "sse", "url": "https://${HOST_NAME}/sse" },
+          "gated": { "type": "http", "url": "https://shared.example.test/mcp", "headersHelper": "helper" },
+          "open": { "type": "http", "url": "https://shared.example.test/mcp" }
+        } }"#,
+    );
+    let report = report(&import(&[&file]));
+
+    let twice = block(&report, "twice  file 1 (mcp.json)");
+    assert_line(twice, "  status: invalid");
+    assert_note(twice, "more than one Authorization header");
+    assert!(!twice.contains("would mount"), "{twice}");
+    assert!(!twice.contains("_TOKEN"), "{twice}");
+
+    let flag = block(&report, "--server  file 1 (mcp.json)");
+    assert_line(flag, "  status: unsupported");
+    assert_note(flag, "the value --server cannot be passed");
+
+    let argument = block(&report, "argument  file 1 (mcp.json)");
+    assert_line(argument, "  status: unsupported");
+    assert_note(argument, "the value --server cannot be passed");
+
+    assert_line(
+        block(&report, "events  file 1 (mcp.json)"),
+        "events  file 1 (mcp.json)  sse  <url with variables>",
+    );
+
+    assert_line(
+        block(&report, "gated  file 1 (mcp.json)"),
+        "  status: unsupported",
+    );
+    let open = block(&report, "open  file 1 (mcp.json)");
+    assert_line(open, "  status: importable");
+    assert!(!open.contains("same endpoint"), "{open}");
 }
 
 #[cfg(unix)]
@@ -277,11 +330,16 @@ fn the_preview_runs_nothing_and_connects_nowhere() {
         &format!(
             r#"{{ "mcpServers": {{
               "local": {{ "type": "stdio", "command": "{script}" }},
+              "open": {{ "type": "http", "url": "http://127.0.0.1:{port}/open" }},
               "remote": {{ "type": "http", "url": "http://127.0.0.1:{port}/mcp", "headersHelper": "{script}" }}
             }} }}"#
         ),
     );
-    report(&import(&[&file]));
+    let report = report(&import(&[&file]));
+    assert_line(
+        block(&report, "open  file 1 (mcp.json)"),
+        "  status: importable",
+    );
     assert!(!marker.exists(), "a command from the config ran");
     assert_eq!(
         listener.accept().unwrap_err().kind(),
