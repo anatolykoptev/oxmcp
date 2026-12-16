@@ -262,9 +262,12 @@ impl AsRef<[u8]> for ReadBytes {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolStatus {
+    /// Structured content, which can hold any JSON value.
     Json,
     Error,
     Text,
+    /// The `content` array of an MCP result.
+    Content,
 }
 
 pub struct ToolOutput {

@@ -201,6 +201,19 @@ def check_tool_results(tool):
     ]
     assert compact == (json.dumps(content, separators=(",", ":")) + "\n").encode()
     assert pretty.count(b"\n") > 1
+    error = subprocess.run(
+        [tool, "--value", "error_text"], capture_output=True, timeout=10
+    )
+    assert error.returncode == 1
+    assert error.stdout == b""
+    assert error.stderr == b"boom\nsecond\n"
+    image = json.loads(output("image_large"))
+    assert len(image) == 1
+    assert image[0]["bytes"] == 4096
+    assert "data" not in image[0]
+    with open(image[0]["path"], "rb") as spilled:
+        assert spilled.read() == bytes(range(256)) * 16
+    os.remove(image[0]["path"])
     notice = output("large")
     assert notice.startswith(b"result saved to ")
     first_line = notice.split(b"\n", 1)[0]
