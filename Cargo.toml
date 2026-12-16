@@ -10,7 +10,6 @@ version = "0.4.2"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/anatolykoptev/oxmcp"
-homepage = "https://github.com/anatolykoptev/oxmcp"
 keywords = ["mcp", "filesystem", "fuse", "nfs", "agents"]
 categories = ["command-line-utilities", "filesystem"]
 
@@ -40,7 +39,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
