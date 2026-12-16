@@ -26,6 +26,8 @@ fn protocol_errno(error: ProtocolError) -> i32 {
 pub const APPEND: u32 = nix::request_code_write!(b'M', 0x70, FRAME) as u32;
 pub const RUN: u32 = nix::request_code_none!(b'M', 0x71) as u32;
 pub const NEXT: u32 = nix::request_code_read!(b'M', 0x72, FRAME) as u32;
+/// RUN for a caller that understands RUN_CONTENT. A daemon without it answers ENOTTY.
+pub const RUN_EXT: u32 = nix::request_code_none!(b'M', 0x73) as u32;
 pub fn errno(error: FsError) -> i32 {
     match error {
         FsError::NotFound => libc::ENOENT,
@@ -61,6 +63,7 @@ pub enum Prepared {
 }
 
 pub struct Run {
+    extended: bool,
     ino: u64,
     fh: u64,
     input: BufferedInput,
@@ -115,10 +118,11 @@ impl Ioctls {
                 call.append(input, &self.budget).map_err(protocol_errno)?;
                 Ok(Prepared::Reply(Vec::new()))
             }
-            RUN if input.is_empty() && output == 0 => {
+            RUN | RUN_EXT if input.is_empty() && output == 0 => {
                 let input = call.begin().map_err(protocol_errno)?;
                 drop(call);
                 Ok(Prepared::Run(Run {
+                    extended: cmd == RUN_EXT,
                     ino,
                     fh,
                     input,
@@ -137,6 +141,7 @@ impl Ioctls {
 impl Run {
     pub async fn execute(self, vfs: &Vfs, view: &View) -> Result<i32, i32> {
         let Self {
+            extended,
             ino,
             fh,
             input,
@@ -164,7 +169,7 @@ impl Run {
             .unwrap()
             .finish(result.bytes, &budget)
             .map_err(protocol_errno)?;
-        Ok(status_code(result.status))
+        Ok(status_code(result.status, extended))
     }
 }
 
@@ -185,7 +190,12 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
     for chunk in input.chunks(PAYLOAD) {
         ioctl(&file, APPEND, Some(&mut frame(chunk))).context("appending ioctl arguments")?;
     }
-    let status = ioctl(&file, RUN, None).context("invoking mounted tool")?;
+    // A daemon without the extended statuses rejects RUN_EXT before it runs anything.
+    let status = match ioctl(&file, RUN_EXT, None) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => ioctl(&file, RUN, None),
+        result => result,
+    }
+    .context("invoking mounted tool")?;
     let mut bytes = Vec::new();
     loop {
         let mut buf = [0; FRAME];

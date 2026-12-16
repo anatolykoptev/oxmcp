@@ -127,9 +127,10 @@ The shim opens the published path with `GENERIC_READ` and `FILE_FLAG_OPEN_REPARS
 | RUN | `0x872` | none | `u32` LE: `0` = started |
 | WAIT | `0x873` | `u32` LE: maximum wait in ms (capped at 250) | `u32` LE: `0` = still running, or a final status |
 | NEXT | `0x874` | none | frame: next result chunk, empty at EOF |
+| RUN_EXT | `0x875` | none | `u32` LE: `0` = started. Like RUN, for a caller that understands status `4` |
 
 - A frame is 4096 bytes: a 4-byte little-endian payload length, then up to 4092 payload bytes. WinFsp's per-buffer limit is 4096 bytes.
-- Final statuses match Linux RUN: `1` JSON success, `2` tool or RPC error (JSON diagnostics), `3` verbatim text (a JSON string).
+- Final statuses match Linux RUN: `1` JSON success, `2` tool or RPC error (JSON diagnostics), `3` verbatim text (a JSON string). RUN_EXT adds `4`, a JSON success that is the `content` array of an MCP result. A daemon without RUN_EXT rejects the code with `ERROR_INVALID_FUNCTION`, and the shim then uses RUN.
 - RUN seals up to 8 MiB of arguments and returns after scheduling the work. Four background slots per mount parse and validate the JSON before the MCP call. Invalid input yields status `2` and a diagnostic that remains available when the shared byte budget is full.
 - WAIT before RUN returns `NotReady`. While the call is running, WAIT blocks for at most 250 ms if a wait slot is free. If all slots are busy, WAIT returns `0` at once and the shim sleeps briefly before asking again.
 - Shutdown wakes pending WAITs immediately. Cleanup requests best-effort MCP cancellation when Windows closes the last user handle. Close releases the file context after outstanding I/O completes. An argument buffer already being parsed is released when parsing finishes. On Windows stdio a request cancelled before it was written is dropped from the write queue; otherwise the cancellation follows the request on the wire. One RUN is allowed per open. On Linux, invalid JSON leaves the open ready for another RUN; on Windows it is a final status `2`.

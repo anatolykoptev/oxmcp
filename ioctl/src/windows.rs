@@ -21,6 +21,8 @@ pub const APPEND: u32 = control_code(0x871);
 pub const RUN: u32 = control_code(0x872);
 pub const WAIT: u32 = control_code(0x873);
 pub const NEXT: u32 = control_code(0x874);
+/// RUN for a caller that understands RUN_CONTENT. A daemon without it rejects the code.
+pub const RUN_EXT: u32 = control_code(0x875);
 
 /// Maximum time a control callback may wait for a running MCP request.
 pub const MAX_WAIT_MS: u32 = 250;
@@ -67,12 +69,18 @@ impl Exchange {
         }
     }
 
-    fn finish(&self, state: &mut State, result: Option<ToolOutput>, budget: &ByteBudget) {
+    fn finish(
+        &self,
+        state: &mut State,
+        result: Option<ToolOutput>,
+        budget: &ByteBudget,
+        extended: bool,
+    ) {
         state.result = Some(if let Some(result) = result {
             state
                 .call
                 .finish(result.bytes, budget)
-                .map(|()| status_code(result.status))
+                .map(|()| status_code(result.status, extended))
         } else {
             state.call = Call::Done;
             state.invalid_input = true;
@@ -87,6 +95,7 @@ impl Exchange {
         runtime: &Handle,
         budget: &ByteBudget,
         parse_slots: Arc<Semaphore>,
+        extended: bool,
         invoke: impl FnOnce(Map<String, Value>, oneshot::Receiver<()>) -> F + Send + 'static,
     ) -> Result<i32, ControlError> {
         let mut state = self.state.lock().unwrap();
@@ -128,7 +137,7 @@ impl Exchange {
             if let Some(exchange) = exchange.upgrade() {
                 let mut state = exchange.state.lock().unwrap();
                 if !state.closed {
-                    exchange.finish(&mut state, result, &budget);
+                    exchange.finish(&mut state, result, &budget, extended);
                 }
             }
         });
@@ -265,7 +274,7 @@ impl OpenControl {
                 output.copy_from_slice(&frame(&self.descriptor[start..end]));
                 Ok(FRAME)
             }
-            APPEND | RUN | WAIT | NEXT if !self.tool => Err(ControlError::Unsupported),
+            APPEND | RUN | RUN_EXT | WAIT | NEXT if !self.tool => Err(ControlError::Unsupported),
             APPEND if input.len() == FRAME && output.is_empty() => {
                 let mut state = self.exchange.state.lock().unwrap();
                 if state.closed {
@@ -274,13 +283,14 @@ impl OpenControl {
                 state.call.append(input, &self.budget)?;
                 Ok(0)
             }
-            RUN if input.is_empty() && output.len() == 4 => {
+            RUN | RUN_EXT if input.is_empty() && output.len() == 4 => {
                 let (vfs, ino, fh) = (self.vfs.clone(), self.ino, self.fh);
                 let view = vfs.view();
                 let result = self.exchange.start(
                     &self.runtime,
                     &self.budget,
                     self.parse_slots.clone(),
+                    code == RUN_EXT,
                     move |arguments, cancelled| async move {
                         vfs.invoke_cancellable(&view, ino, fh, arguments, cancelled)
                             .await
@@ -296,7 +306,7 @@ impl OpenControl {
                 Ok(4)
             }
             NEXT if input.is_empty() && output.len() == FRAME => self.exchange.next(output),
-            DESCRIBE | APPEND | RUN | WAIT | NEXT => Err(ControlError::InvalidBuffer),
+            DESCRIBE | APPEND | RUN | RUN_EXT | WAIT | NEXT => Err(ControlError::InvalidBuffer),
             _ => Err(ControlError::Unsupported),
         }
     }

@@ -211,6 +211,7 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
 | APPEND | `_IOW('M', 0x70, char[4096])` | Append up to 4,092 JSON bytes. The first four bytes are a little-endian length. |
 | RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
 | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
+| RUN_EXT | `_IO('M', 0x73)` | RUN for a caller that understands status 4, which reports that the JSON result is the `content` array of an MCP result. RUN reports the same result as 1, as before, and a structured result is 1 for both. A daemon without RUN_EXT fails it with `ENOTTY` before it runs anything, and the helper then uses RUN, which prints such a result without saving its image and audio data. |
 
 The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. oxmcp-tool starts cancelling an MCP resource read or tool call after the request timeout, 5 seconds by default, without a response. Cancellation is best effort: a timed-out tool may already have changed remote state, and a server that resumes reading may still run it. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
 

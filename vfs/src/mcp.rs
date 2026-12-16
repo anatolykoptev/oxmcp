@@ -1523,7 +1523,7 @@ pub(crate) async fn call<W: Write + Send + 'static>(
         {
             serde_json::to_writer(&mut writer, &text.text).map(|()| ToolStatus::Text)
         } else {
-            serde_json::to_writer(&mut writer, &result.content).map(|()| ToolStatus::Json)
+            serde_json::to_writer(&mut writer, &result.content).map(|()| ToolStatus::Content)
         };
         (writer, status)
     })
@@ -1681,7 +1681,7 @@ mod tests {
                 call(client, "tool", Map::new(), deadline, None, None, Vec::new())
                     .await
                     .unwrap();
-            assert_eq!(status.unwrap(), ToolStatus::Json);
+            assert_eq!(status.unwrap(), ToolStatus::Content);
             assert_eq!(bytes, b"[]");
         }
         let meta = call_tool(client, "tool", Map::new(), deadline, None, None)
@@ -1694,6 +1694,47 @@ mod tests {
             call_tool(client, "tool", Map::new(), deadline, None, None).await,
             Err(ServiceError::UnexpectedResponse)
         ));
+        service.cancel().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_and_structured_arrays_with_equal_bytes_have_different_statuses() {
+        let (client, mut server) = startup_pair();
+        let block = json!({"type": "image", "mimeType": "image/png", "data": "AQI="});
+        let server = {
+            let block = block.clone();
+            tokio::spawn(async move {
+                let id = expect_request(&mut server, "server/discover").await;
+                reply(&mut server, id, discover_reply()).await;
+                for result in [
+                    json!({"content": [block]}),
+                    json!({"content": [], "structuredContent": [block]}),
+                    json!({"content": [{"type": "text", "text": "t"}], "isError": true}),
+                ] {
+                    let id = expect_request(&mut server, "tools/call").await;
+                    reply(&mut server, id, json!({"result": result})).await;
+                }
+                expect_disconnect(&mut server).await;
+            })
+        };
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        let client = service.peer();
+        let deadline = crate::DEFAULT_REQUEST_TIMEOUT;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (bytes, status) =
+                call(client, "tool", Map::new(), deadline, None, None, Vec::new())
+                    .await
+                    .unwrap();
+            seen.push((bytes, status.unwrap()));
+        }
+        for (index, status) in [(0, ToolStatus::Content), (1, ToolStatus::Json)] {
+            let printed: Value = serde_json::from_slice(&seen[index].0).unwrap();
+            assert_eq!(printed, json!([block]));
+            assert_eq!(seen[index].1, status);
+        }
+        assert_eq!(seen[2].1, ToolStatus::Error);
         service.cancel().await.unwrap();
         server.await.unwrap();
     }
