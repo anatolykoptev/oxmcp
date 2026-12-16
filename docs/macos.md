@@ -102,7 +102,7 @@ The helper opens the script, takes its file ID and the mount root from `fstat` a
 
 1. `<file-id>.<32 hex digits>` opens a session for that tool. Repeating the lookup is harmless.
 2. `<k>.<base64url>` appends the k-th chunk of the JSON arguments. A repeated chunk is ignored and a gap is an error. Arguments are limited to 8 MiB.
-3. `run.<count>` seals the arguments and starts the call. Invalid JSON ends the call with status `2`.
+3. `run.<count>` seals the arguments and starts the call. Invalid JSON ends the call with status `2`. `runx.<count>` does the same for a caller that understands status `4`, as RUN_EXT does on Linux; a daemon without it finds no such name, and the helper then uses `run`.
 4. `wait.<i>`, with a new `i` each time, waits up to 500 ms. "No such file" means the call is still running.
 5. Reading `result` returns a little-endian `i32` status followed by the result. The statuses are the Linux RUN statuses.
 6. `close` ends the session.

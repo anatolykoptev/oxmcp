@@ -5,7 +5,7 @@ use oxmcp_vfs::{Descriptor, InodeKind, MountOptions, ROOT, ToolStatus, parse_mou
 
 use super::*;
 use crate::protocol::payload;
-use crate::{RUN_FAILED, RUN_SUCCEEDED};
+use crate::{RUN_CONTENT, RUN_FAILED, RUN_SUCCEEDED};
 
 fn status(output: [u8; 4]) -> i32 {
     i32::from_le_bytes(output)
@@ -31,6 +31,7 @@ fn wait_times_out_and_only_waits_with_a_slot_then_close_signals_cancellation() {
             runtime.handle(),
             &budget,
             parse_slots.clone(),
+            false,
             |_, cancel| async move {
                 cancel.await.unwrap();
                 observed.send(()).unwrap();
@@ -40,9 +41,13 @@ fn wait_times_out_and_only_waits_with_a_slot_then_close_signals_cancellation() {
         Ok(0)
     );
     assert_eq!(
-        exchange.start(runtime.handle(), &budget, parse_slots, |_, _| async {
-            unreachable!()
-        }),
+        exchange.start(
+            runtime.handle(),
+            &budget,
+            parse_slots,
+            false,
+            |_, _| async { unreachable!() }
+        ),
         Err(ProtocolError::AlreadyRun.into())
     );
 
@@ -87,6 +92,7 @@ fn wait_wakes_for_completed_result() {
             runtime.handle(),
             &budget,
             parse_slots,
+            false,
             |args, _| async move {
                 assert!(args.is_empty());
                 Ok(ToolOutput {
@@ -128,6 +134,7 @@ fn run_defers_parsing_and_invalid_input_keeps_its_diagnostic_at_the_budget_limit
             runtime.handle(),
             &budget,
             parse_slots.clone(),
+            false,
             |_, _| async { unreachable!() }
         ),
         Ok(0)
@@ -146,13 +153,14 @@ fn run_defers_parsing_and_invalid_input_keeps_its_diagnostic_at_the_budget_limit
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mounted_descriptor_and_invocation_use_the_same_open_context() {
     assert_eq!(
-        [DESCRIBE, APPEND, RUN, WAIT, NEXT],
+        [DESCRIBE, APPEND, RUN, WAIT, NEXT, RUN_EXT],
         [
             0x8D4D_61C0,
             0x8D4D_61C4,
             0x8D4D_61C8,
             0x8D4D_61CC,
-            0x8D4D_61D0
+            0x8D4D_61D0,
+            0x8D4D_61D4
         ]
     );
     let exe = if cfg!(windows) { "python" } else { "python3" };
@@ -266,5 +274,41 @@ async fn mounted_descriptor_and_invocation_use_the_same_open_context() {
         Err(ControlError::Closed)
     );
     assert!(vfs.release(ino, fh));
+
+    // Only a caller that asks with RUN_EXT is told a result is a content array.
+    let image = br#"{"value":"image_large"}"#.as_slice();
+    let formats = vfs
+        .lookup(&view, tools.ino, OsStr::new("RESULT_FORMAT.EXE"))
+        .unwrap()
+        .ino;
+    for (ino, code, arguments, expected) in [
+        (formats, RUN, image, RUN_SUCCEEDED),
+        (formats, RUN_EXT, image, RUN_CONTENT),
+        (ino, RUN_EXT, b"{}".as_slice(), RUN_SUCCEEDED),
+    ] {
+        let fh = vfs.open(&view, ino).await.unwrap().fh;
+        let control = OpenControl::new(
+            vfs.clone(),
+            &view,
+            ino,
+            fh,
+            Handle::current(),
+            ByteBudget::with_byte_limit(1024 * 1024),
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(1)),
+        )
+        .unwrap();
+        assert_eq!(control.control(APPEND, &frame(arguments), &mut []), Ok(0));
+        assert_eq!(control.control(code, b"", &mut result), Ok(4));
+        while status(result) == 0 {
+            assert_eq!(
+                control.control(WAIT, &MAX_WAIT_MS.to_le_bytes(), &mut result),
+                Ok(4)
+            );
+        }
+        assert_eq!(status(result), expected);
+        control.close();
+        assert!(vfs.release(ino, fh));
+    }
     sessions.shutdown().await.unwrap();
 }

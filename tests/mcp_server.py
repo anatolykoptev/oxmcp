@@ -1,4 +1,5 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 """A deterministic MCP server for stdio, Streamable HTTP and mounted filesystem tests."""
 
 import base64
@@ -61,6 +62,19 @@ RESULTS = {
         ],
     },
     "large": {"content": [{"type": "text", "text": "x" * 65536}]},
+    "error_text": {
+        "isError": True,
+        "content": [{"type": "text", "text": "boom\nsecond"}],
+    },
+    "image_large": {
+        "content": [
+            {
+                "type": "image",
+                "data": base64.b64encode(bytes(range(256)) * 16).decode(),
+                "mimeType": "image/png",
+            }
+        ],
+    },
 }
 CAPS = {
     "resources": {},

@@ -176,11 +176,11 @@ For fields whose types depend on a schema pattern, reference, or conditional bra
 
 With no arguments, a tool reads a JSON object from stdin. On a terminal it prompts you to enter JSON and press Ctrl-D. For a plain object schema with no declared parameters, such as `list_api_endpoints`, running the tool on a terminal or with empty stdin sends `{}`. Such a schema may still describe `additionalProperties` or set `maxProperties`, as long as it accepts an empty object. When `additionalProperties` also allows named options, help shows both the bare call and the call with options. Piped JSON still passes through. An explicit `-` always requires JSON on stdin.
 
-A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. Tool and RPC errors print their JSON diagnostics.
+A successful call prints `structuredContent` when present, including an explicit `null`. Otherwise it prints the `content` array. When that array contains only one unannotated text block, the script prints the text body verbatim. A tool error whose content holds only text blocks prints those texts on stderr; other tool and RPC errors print their JSON diagnostics. Image and audio blocks whose base64 data exceeds 1 KiB are saved to files, and the printed JSON replaces the data with their path and size.
 
 JSON output defaults to one compact line. Add `--pretty` to indent it, or `--pretty=false` to select compact output. Both JSON modes preserve newlines inside strings as JSON escapes and end the document with a newline. Plain text keeps its original line endings.
 
-A successful result larger than 16 KiB is saved to a file in the temporary directory, and stdout shows its path, size and first 1 KiB. `--spill=false` prints the result whole.
+A successful result larger than 16 KiB is saved to a new file in the temporary directory that only its owner can read on Linux and macOS, and stdout shows its path, size and first 1 KiB. Image and audio files are written the same way. `--spill=false` prints the result whole, with image and audio data inline.
 
 Use `--` before a tool field named `help`, `pretty` or `spill`. For example, `--pretty -- --pretty=false` indents output while sending `{"pretty":false}`, and `-- --help=topic` sends `{"help":"topic"}`.
 
@@ -215,6 +215,7 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
 | APPEND | `_IOW('M', 0x70, char[4096])` | Append up to 4,092 JSON bytes. The first four bytes are a little-endian length. |
 | RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
 | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
+| RUN_EXT | `_IO('M', 0x73)` | RUN for a caller that understands status 4, which reports that the JSON result is the `content` array of an MCP result. RUN reports the same result as 1, as before, and a structured result is 1 for both. A daemon without RUN_EXT fails it with `ENOTTY` before it runs anything, and the helper then uses RUN, which prints such a result without saving its image and audio data. |
 
 The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. oxmcp-tool starts cancelling an MCP resource read or tool call after the request timeout, 5 seconds by default, without a response. Cancellation is best effort: a timed-out tool may already have changed remote state, and a server that resumes reading may still run it. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
 
