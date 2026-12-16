@@ -2,6 +2,7 @@
 // Modified in OxMCP.
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -44,6 +45,7 @@ pub const SPILL_BYTES: usize = 16 * 1024;
 const SPILL_HEAD: usize = 1024;
 // An image or audio block keeps its base64 data inline up to this many characters.
 const MEDIA_DATA_MAX: usize = 1024;
+const MEDIA_KEYS: [&str; 5] = ["type", "data", "mimeType", "annotations", "_meta"];
 // Available even when all buffered bytes are reserved.
 pub(crate) const INVALID_ARGUMENTS: &[u8] = br#"{"error":{"message":"expected a JSON object"}}"#;
 
@@ -229,12 +231,32 @@ pub fn write_result(
     pretty: bool,
     spill: bool,
     status: i32,
+    out: impl Write,
+    err: impl Write,
+) -> Result<bool> {
+    write_result_in(
+        &std::env::temp_dir(),
+        bytes,
+        pretty,
+        spill,
+        status,
+        out,
+        err,
+    )
+}
+
+fn write_result_in(
+    dir: &Path,
+    bytes: &[u8],
+    pretty: bool,
+    spill: bool,
+    status: i32,
     mut out: impl Write,
     mut err: impl Write,
 ) -> Result<bool> {
     if status == RUN_TEXT {
         let text: String = serde_json::from_slice(bytes).context("invalid text tool result")?;
-        return print_or_spill(text.as_bytes(), "txt", spill, &mut out);
+        return print_or_spill(dir, text.as_bytes(), "txt", spill, &mut out);
     }
     let success = match status {
         RUN_SUCCEEDED => Some(true),
@@ -250,14 +272,14 @@ pub fn write_result(
             if spill {
                 let mut result: Value =
                     serde_json::from_slice(bytes).context("invalid tool result")?;
-                if spill_media_blocks(&mut result)? {
+                if spill_media_blocks(dir, &mut result)? {
                     let mut shrunk = Vec::new();
                     serde_json::to_writer(&mut shrunk, &result)?;
                     shrunk.push(b'\n');
-                    return print_or_spill(&shrunk, "json", spill, &mut out);
+                    return print_or_spill(dir, &shrunk, "json", spill, &mut out);
                 }
             }
-            return print_or_spill(&rendered, "json", spill, &mut out);
+            return print_or_spill(dir, &rendered, "json", spill, &mut out);
         }
         // Parsing only classifies the failure; bytes that do not parse, or that
         // are not a text-only error, print exactly as the daemon serialized them.
@@ -280,7 +302,7 @@ pub fn write_result(
     let success =
         success.unwrap_or_else(|| result["isError"] != true && result.get("error").is_none());
     if success && spill {
-        spill_media_blocks(&mut result)?;
+        spill_media_blocks(dir, &mut result)?;
     }
     let mut rendered = Vec::new();
     if pretty {
@@ -290,7 +312,7 @@ pub fn write_result(
     }
     rendered.push(b'\n');
     if success {
-        print_or_spill(&rendered, "json", spill, &mut out)
+        print_or_spill(dir, &rendered, "json", spill, &mut out)
     } else if let Some(text) = text_only_error(&result) {
         err.write_all(text.as_bytes())?;
         err.write_all(b"\n")?;
@@ -316,19 +338,37 @@ fn media_extension(mime: &str) -> &'static str {
     }
 }
 
+// An MCP content block as the daemon serializes it. An image or audio block has
+// no keys beyond those the protocol defines, so a structured value with a `path`
+// or `bytes` field of its own is never taken for one.
+fn is_content_block(item: &Value) -> bool {
+    let Some(block) = item.as_object() else {
+        return false;
+    };
+    let string = |key: &str| block.get(key).is_some_and(Value::is_string);
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => string("text"),
+        Some("resource_link") => string("uri"),
+        Some("resource") => block.get("resource").is_some_and(Value::is_object),
+        Some("image" | "audio") => {
+            string("data")
+                && string("mimeType")
+                && block.keys().all(|key| MEDIA_KEYS.contains(&key.as_str()))
+        }
+        _ => false,
+    }
+}
+
 // Replace a content array's large image and audio blocks by their file path and
-// size. A content array is a JSON array whose every element is an object with a
-// string "type"; any other value is left alone. Every block is decoded before
-// the first file is written, so a bad block leaves no file behind. Returns
-// whether a block was replaced.
-fn spill_media_blocks(result: &mut Value) -> Result<bool> {
+// size. A content array is a JSON array whose every element is a content block;
+// any other value is left alone. Every block is decoded before the first file is
+// written, so a bad block leaves no file behind, and the files of a call that
+// fails while writing are removed. Returns whether a block was replaced.
+fn spill_media_blocks(dir: &Path, result: &mut Value) -> Result<bool> {
     let Some(items) = result.as_array_mut() else {
         return Ok(false);
     };
-    if !items
-        .iter()
-        .all(|item| item.get("type").and_then(Value::as_str).is_some())
-    {
+    if !items.iter().all(is_content_block) {
         return Ok(false);
     }
     let mut decoded = Vec::new();
@@ -337,10 +377,10 @@ fn spill_media_blocks(result: &mut Value) -> Result<bool> {
         if kind != Some("image") && kind != Some("audio") {
             continue;
         }
-        let Some(mime) = item.get("mimeType").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(data) = item.get("data").and_then(Value::as_str) else {
+        let (Some(data), Some(mime)) = (
+            item.get("data").and_then(Value::as_str),
+            item.get("mimeType").and_then(Value::as_str),
+        ) else {
             continue;
         };
         if data.len() <= MEDIA_DATA_MAX {
@@ -351,13 +391,28 @@ fn spill_media_blocks(result: &mut Value) -> Result<bool> {
             .with_context(|| format!("decoding the base64 data of content block {index}"))?;
         decoded.push((index, media_extension(mime), bytes));
     }
+    let mut created = Vec::new();
+    let mut next = 0;
     for (index, extension, bytes) in &decoded {
-        let (path, mut file) = create_spill_file(extension)?;
-        file.write_all(bytes)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let written = create_spill_file(dir, extension, &mut next).and_then(|(path, mut file)| {
+            created.push(path.clone());
+            file.write_all(bytes)
+                .with_context(|| format!("writing {}", path.display()))?;
+            Ok(path)
+        });
+        let path = match written {
+            Ok(path) => path,
+            Err(error) => {
+                for path in &created {
+                    // Best effort: the error returned is the one that stopped the call.
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        };
         let block = items[*index]
             .as_object_mut()
-            .expect("an element with a string type key is an object");
+            .expect("a content block is an object");
         block.remove("data");
         block.insert("path".into(), Value::String(path.display().to_string()));
         block.insert("bytes".into(), Value::from(bytes.len()));
@@ -395,16 +450,23 @@ fn text_only_error(result: &Value) -> Option<String> {
 }
 
 /// A finished helper leaves its file behind, so a reused process id finds the
-/// name taken; the next free suffix is used instead of failing the call.
-fn create_spill_file(extension: &str) -> Result<(std::path::PathBuf, std::fs::File)> {
-    const ATTEMPTS: u32 = 64;
+/// name taken; the next free suffix is used instead of failing the call. `next`
+/// is the first suffix to try and moves past the one used, so the files of one
+/// result never search from the start again; only a run of taken names fails.
+fn create_spill_file(
+    dir: &Path,
+    extension: &str,
+    next: &mut u32,
+) -> Result<(PathBuf, std::fs::File)> {
+    const TAKEN_LIMIT: u32 = 64;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
     let pid = std::process::id();
-    for attempt in 0..ATTEMPTS {
-        let path = std::env::temp_dir().join(format!("oxmcp-result-{pid}-{attempt}.{extension}"));
+    for _ in 0..TAKEN_LIMIT {
+        let path = dir.join(format!("oxmcp-result-{pid}-{next}.{extension}"));
+        *next += 1;
         match options.open(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             result => {
@@ -418,6 +480,7 @@ fn create_spill_file(extension: &str) -> Result<(std::path::PathBuf, std::fs::Fi
 }
 
 fn print_or_spill(
+    dir: &Path,
     rendered: &[u8],
     extension: &str,
     spill: bool,
@@ -428,9 +491,12 @@ fn print_or_spill(
         out.flush()?;
         return Ok(true);
     }
-    let (path, mut file) = create_spill_file(extension)?;
-    file.write_all(rendered)
-        .with_context(|| format!("writing {}", path.display()))?;
+    let (path, mut file) = create_spill_file(dir, extension, &mut 0)?;
+    if let Err(error) = file.write_all(rendered) {
+        // Best effort: the error returned is the write failure.
+        let _ = std::fs::remove_file(&path);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
     writeln!(
         out,
         "result saved to {} ({} bytes). Start of the file:",
@@ -543,181 +609,159 @@ mod tests {
         (path.into(), size.parse().unwrap(), &out[end..out.len() - 1])
     }
 
+    // Every file a test creates, or pre-creates, lives in its own directory.
+    fn run(dir: &Path, bytes: &[u8], pretty: bool, spill: bool, status: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        assert!(
+            write_result_in(dir, bytes, pretty, spill, status, &mut out, std::io::sink()).unwrap()
+        );
+        out
+    }
+
+    fn named(dir: &Path, suffix: &str) -> PathBuf {
+        dir.join(format!("oxmcp-result-{}-{suffix}", std::process::id()))
+    }
+
+    fn file_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[cfg(unix)]
+    fn assert_owner_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     #[test]
     fn large_success_results_spill_to_a_file() {
         let big = "x".repeat(64 * 1024);
         let text_bytes = serde_json::to_vec(&big).unwrap();
-        let pid = std::process::id();
-        let temp = std::env::temp_dir();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
 
         // A RUN_TEXT result spills to a .txt file and prints the notice and head.
-        let mut out = Vec::new();
-        assert!(
-            write_result(
-                &text_bytes,
-                false,
-                true,
-                RUN_TEXT,
-                &mut out,
-                std::io::sink()
-            )
-            .unwrap()
-        );
+        let out = run(dir, &text_bytes, false, true, RUN_TEXT);
         assert!(out.starts_with(b"result saved to "));
         let (path, size, head) = spill_parts(&out);
-        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}-0.txt")));
+        assert_eq!(path, named(dir, "0.txt"));
         assert_eq!(size, big.len());
         assert_eq!(head, &big.as_bytes()[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), big.as_bytes());
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        std::fs::remove_file(&path).unwrap();
+        assert_owner_only(&path);
 
         // A JSON result spills to a .json file holding exactly the printed bytes.
-        let mut out = Vec::new();
-        assert!(
-            write_result(
-                &text_bytes,
-                false,
-                true,
-                RUN_SUCCEEDED,
-                &mut out,
-                std::io::sink()
-            )
-            .unwrap()
-        );
+        let out = run(dir, &text_bytes, false, true, RUN_SUCCEEDED);
         let expected: Vec<u8> = [text_bytes.as_slice(), b"\n"].concat();
         let (path, size, head) = spill_parts(&out);
-        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}-0.json")));
+        assert_eq!(path, named(dir, "0.json"));
         assert_eq!(size, expected.len());
         assert_eq!(head, &expected[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), expected);
-        std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        assert_owner_only(&path);
 
-        // Without spilling the full text prints and no file exists.
-        let mut out = Vec::new();
+        // The indented format spills the same JSON value.
+        let out = run(dir, &text_bytes, true, true, RUN_SUCCEEDED);
+        let (path, size, _) = spill_parts(&out);
+        assert_eq!(path, named(dir, "1.json"));
+        assert_eq!(size, expected.len());
+
+        // Without spilling the full text prints and no file is added.
+        let before = file_count(dir);
+        assert_eq!(
+            run(dir, &text_bytes, false, false, RUN_TEXT),
+            big.as_bytes()
+        );
+        assert_eq!(file_count(dir), before);
+
+        // A name left by an earlier helper with the same process id is skipped.
+        let taken = named(dir, "1.txt");
+        std::fs::write(&taken, b"old").unwrap();
+        let out = run(dir, &text_bytes, false, true, RUN_TEXT);
+        let (path, _, _) = spill_parts(&out);
+        assert_eq!(path, named(dir, "2.txt"));
+        assert_eq!(std::fs::read(&taken).unwrap(), b"old");
+
+        // A failure larger than the threshold never spills.
+        let empty = tempfile::tempdir().unwrap();
+        let (mut out, mut errors) = (Vec::new(), Vec::new());
+        let failure = serde_json::to_vec(&serde_json::json!({"error": {"message": big}})).unwrap();
         assert!(
-            write_result(
-                &text_bytes,
+            !write_result_in(
+                empty.path(),
+                &failure,
                 false,
-                false,
-                RUN_TEXT,
+                true,
+                RUN_FAILED,
                 &mut out,
-                std::io::sink()
+                &mut errors
             )
             .unwrap()
         );
-        assert_eq!(out, big.as_bytes());
-        assert!(!temp.join(format!("oxmcp-result-{pid}-0.txt")).exists());
-
-        // A name left by an earlier helper with the same process id is skipped.
-        let taken = temp.join(format!("oxmcp-result-{pid}-0.txt"));
-        std::fs::write(&taken, b"old").unwrap();
-        let mut out = Vec::new();
-        write_result(
-            &text_bytes,
-            false,
-            true,
-            RUN_TEXT,
-            &mut out,
-            std::io::sink(),
-        )
-        .unwrap();
-        let (path, _, _) = spill_parts(&out);
-        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}-1.txt")));
-        assert_eq!(std::fs::read(&taken).unwrap(), b"old");
-        std::fs::remove_file(&taken).unwrap();
-        std::fs::remove_file(&path).unwrap();
-
-        // A failure larger than the threshold never spills.
-        let (mut out, mut errors) = (Vec::new(), Vec::new());
-        let failure = serde_json::to_vec(&serde_json::json!({"error": {"message": big}})).unwrap();
-        assert!(!write_result(&failure, false, true, RUN_FAILED, &mut out, &mut errors).unwrap());
         assert!(out.is_empty());
         assert_eq!(errors.strip_suffix(b"\n"), Some(failure.as_slice()));
         assert!(errors.len() > SPILL_BYTES);
-        assert!(!temp.join(format!("oxmcp-result-{pid}-0.txt")).exists());
-        assert!(!temp.join(format!("oxmcp-result-{pid}-0.json")).exists());
+        assert_eq!(file_count(empty.path()), 0);
 
         // Exactly 16384 rendered bytes print whole; one more byte spills.
         let whole = "x".repeat(16384);
-        let mut out = Vec::new();
-        write_result(
+        let out = run(
+            empty.path(),
             &serde_json::to_vec(&whole).unwrap(),
             false,
             true,
             RUN_TEXT,
-            &mut out,
-            std::io::sink(),
-        )
-        .unwrap();
+        );
         assert_eq!(out, whole.as_bytes());
         let spilled = "x".repeat(16385);
-        let mut out = Vec::new();
-        write_result(
+        let out = run(
+            empty.path(),
             &serde_json::to_vec(&spilled).unwrap(),
             false,
             true,
             RUN_TEXT,
-            &mut out,
-            std::io::sink(),
-        )
-        .unwrap();
+        );
         let (path, size, head) = spill_parts(&out);
         assert_eq!(size, spilled.len());
         assert_eq!(head, &spilled.as_bytes()[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), spilled.as_bytes());
-        std::fs::remove_file(&path).unwrap();
 
         // A head that would cut a multi-byte character is cut back to the boundary.
         let wide = format!("{}\u{e9}{}", "a".repeat(1023), "x".repeat(16385));
-        let mut out = Vec::new();
-        write_result(
+        let out = run(
+            empty.path(),
             &serde_json::to_vec(&wide).unwrap(),
             false,
             true,
             RUN_TEXT,
-            &mut out,
-            std::io::sink(),
-        )
-        .unwrap();
-        let (path, size, head) = spill_parts(&out);
+        );
+        let (_, size, head) = spill_parts(&out);
         assert_eq!(size, wide.len());
         assert_eq!(head, "a".repeat(1023).as_bytes());
-        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn png_block(encoded: &str) -> Value {
+        serde_json::json!({"type": "image", "mimeType": "image/png", "data": encoded})
     }
 
     #[test]
     fn large_image_blocks_go_to_files() {
-        let pid = std::process::id();
-        let temp = std::env::temp_dir();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let data: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
         let encoded = STANDARD.encode(&data);
         let input = serde_json::to_vec(&serde_json::json!([
             {"type": "text", "text": "a"},
-            {"type": "image", "mimeType": "image/png", "data": encoded},
+            png_block(&encoded),
         ]))
         .unwrap();
-        let path = temp.join(format!("oxmcp-result-{pid}-0.png"));
+        let path = named(dir, "0.png");
 
-        let mut out = Vec::new();
-        assert!(
-            write_result(
-                &input,
-                false,
-                true,
-                RUN_SUCCEEDED,
-                &mut out,
-                std::io::sink()
-            )
-            .unwrap()
-        );
+        let out = run(dir, &input, false, true, RUN_SUCCEEDED);
         let printed: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(printed[0], serde_json::json!({"type": "text", "text": "a"}));
         assert!(printed[1].get("data").is_none());
@@ -725,103 +769,101 @@ mod tests {
         assert_eq!(printed[1]["path"].as_str(), Some(path.to_str().unwrap()));
         assert_eq!(std::fs::read(&path).unwrap(), data);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        std::fs::remove_file(&path).unwrap();
+        assert_owner_only(&path);
+
+        // The indented format spills the same way, under the next free name.
+        let out = run(dir, &input, true, true, RUN_SUCCEEDED);
+        let printed: Value = serde_json::from_slice(&out).unwrap();
+        assert!(printed[1].get("data").is_none());
+        assert_eq!(
+            printed[1]["path"].as_str(),
+            Some(named(dir, "1.png").to_str().unwrap())
+        );
 
         // Exactly 1024 characters of data stay inline.
         let small = STANDARD.encode([7u8; 768]);
         assert_eq!(small.len(), 1024);
         let small_input = serde_json::to_vec(&serde_json::json!([
             {"type": "text", "text": "a"},
-            {"type": "image", "mimeType": "image/png", "data": small},
+            png_block(&small),
         ]))
         .unwrap();
-        let mut out = Vec::new();
-        assert!(
-            write_result(
-                &small_input,
-                false,
-                true,
-                RUN_SUCCEEDED,
-                &mut out,
-                std::io::sink()
-            )
-            .unwrap()
-        );
+        let before = file_count(dir);
+        let out = run(dir, &small_input, false, true, RUN_SUCCEEDED);
         assert_eq!(out, [small_input.as_slice(), b"\n"].concat());
-        assert!(!path.exists());
+        assert_eq!(file_count(dir), before);
 
         // Without spilling, the large block stays inline.
-        let mut out = Vec::new();
-        assert!(
-            write_result(
-                &input,
-                false,
-                false,
-                RUN_SUCCEEDED,
-                &mut out,
-                std::io::sink()
-            )
-            .unwrap()
-        );
+        let out = run(dir, &input, false, false, RUN_SUCCEEDED);
         assert_eq!(out, [input.as_slice(), b"\n"].concat());
-        assert!(!path.exists());
+        assert_eq!(file_count(dir), before);
+    }
 
-        // The indented format spills the same way.
-        let mut out = Vec::new();
-        assert!(
-            write_result(&input, true, true, RUN_SUCCEEDED, &mut out, std::io::sink()).unwrap()
-        );
-        let printed: Value = serde_json::from_slice(&out).unwrap();
-        assert!(printed[1].get("data").is_none());
-        assert_eq!(printed[1]["bytes"], 2000);
-        assert_eq!(printed[1]["path"].as_str(), Some(path.to_str().unwrap()));
-        assert_eq!(std::fs::read(&path).unwrap(), data);
-        std::fs::remove_file(&path).unwrap();
-
-        // A name left by an earlier helper is skipped, and each block gets its extension.
-        let taken = temp.join(format!("oxmcp-result-{pid}-0.wav"));
+    #[test]
+    fn media_files_take_the_next_free_name_and_their_extension() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let data = vec![9u8; 900];
+        let encoded = STANDARD.encode(&data);
+        let taken = named(dir, "0.wav");
         std::fs::write(&taken, b"old").unwrap();
-        let two = serde_json::to_vec(&serde_json::json!([
+        let input = serde_json::to_vec(&serde_json::json!([
             {"type": "audio", "mimeType": "audio/wav", "data": encoded},
             {"type": "audio", "mimeType": "audio/wav", "data": encoded},
             {"type": "image", "mimeType": "image/jpeg", "data": encoded},
         ]))
         .unwrap();
-        let mut out = Vec::new();
-        write_result(&two, false, true, RUN_SUCCEEDED, &mut out, std::io::sink()).unwrap();
+        let out = run(dir, &input, false, true, RUN_SUCCEEDED);
         let printed: Value = serde_json::from_slice(&out).unwrap();
         let paths: Vec<_> = (0..3)
-            .map(|i| std::path::PathBuf::from(printed[i]["path"].as_str().unwrap()))
+            .map(|i| PathBuf::from(printed[i]["path"].as_str().unwrap()))
             .collect();
         assert_eq!(
             paths,
             [
-                temp.join(format!("oxmcp-result-{pid}-1.wav")),
-                temp.join(format!("oxmcp-result-{pid}-2.wav")),
-                temp.join(format!("oxmcp-result-{pid}-0.jpg")),
+                named(dir, "1.wav"),
+                named(dir, "2.wav"),
+                named(dir, "3.jpg")
             ]
         );
         assert_eq!(std::fs::read(&taken).unwrap(), b"old");
-        for spilled in &paths {
-            assert_eq!(std::fs::read(spilled).unwrap(), data);
-            std::fs::remove_file(spilled).unwrap();
+        for path in &paths {
+            assert_eq!(std::fs::read(path).unwrap(), data);
         }
-        std::fs::remove_file(&taken).unwrap();
+    }
 
-        // Invalid base64 fails with the block index and leaves no file behind.
+    #[test]
+    fn more_media_blocks_than_the_taken_name_limit_all_get_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let data = vec![5u8; 900];
+        let encoded = STANDARD.encode(&data);
+        let blocks: Vec<Value> = (0..70).map(|_| png_block(&encoded)).collect();
+        let input = serde_json::to_vec(&blocks).unwrap();
+        let out = run(dir, &input, false, true, RUN_SUCCEEDED);
+        let printed: Value = serde_json::from_slice(&out).unwrap();
+        for (index, block) in printed.as_array().unwrap().iter().enumerate() {
+            let path = PathBuf::from(block["path"].as_str().unwrap());
+            assert_eq!(path, named(dir, &format!("{index}.png")));
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+        }
+        assert_eq!(file_count(dir), 70);
+    }
+
+    #[test]
+    fn a_failed_media_call_leaves_no_file_behind() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let encoded = STANDARD.encode(vec![5u8; 900]);
+
+        // Invalid base64 fails with the block index before any file is written.
         let bad = serde_json::to_vec(&serde_json::json!([
-            {"type": "image", "mimeType": "image/png", "data": encoded},
+            png_block(&encoded),
             {"type": "audio", "mimeType": "audio/wav", "data": "!".repeat(1025)},
         ]))
         .unwrap();
-        let error = write_result(
+        let error = write_result_in(
+            dir,
             &bad,
             false,
             true,
@@ -831,42 +873,64 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("content block 1"));
-        assert!(!path.exists());
-        assert!(!temp.join(format!("oxmcp-result-{pid}-0.wav")).exists());
+        assert_eq!(file_count(dir), 0);
+
+        // The second file cannot be created, so the first one is removed.
+        let blocked: Vec<_> = (1..=64).map(|n| named(dir, &format!("{n}.png"))).collect();
+        for path in &blocked {
+            std::fs::write(path, b"old").unwrap();
+        }
+        let two = serde_json::to_vec(&serde_json::json!([
+            png_block(&encoded),
+            png_block(&encoded)
+        ]))
+        .unwrap();
+        let error = write_result_in(
+            dir,
+            &two,
+            false,
+            true,
+            RUN_SUCCEEDED,
+            Vec::new(),
+            std::io::sink(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no free"));
+        assert!(!named(dir, "0.png").exists());
+        assert_eq!(file_count(dir), blocked.len());
+        for path in &blocked {
+            assert_eq!(std::fs::read(path).unwrap(), b"old");
+        }
     }
 
     #[test]
     fn results_that_are_not_content_arrays_stay_inline() {
-        let data = "e".repeat(2000);
-        let object = serde_json::to_vec(&serde_json::json!({"data": data})).unwrap();
-        let mut out = Vec::new();
-        assert!(
-            write_result(
-                &object,
-                false,
-                true,
-                RUN_SUCCEEDED,
-                &mut out,
-                std::io::sink()
-            )
-            .unwrap()
-        );
-        assert_eq!(out, [object.as_slice(), b"\n"].concat());
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let encoded = STANDARD.encode(vec![3u8; 1500]);
+        let image = png_block(&encoded);
+        let inline = |value: Value| {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            assert_eq!(
+                run(dir, &bytes, false, true, RUN_SUCCEEDED),
+                [bytes.as_slice(), b"\n"].concat()
+            );
+            assert_eq!(file_count(dir), 0);
+        };
 
-        let array = serde_json::to_vec(&serde_json::json!([{"data": data}, {"zz": 1}])).unwrap();
-        let mut out = Vec::new();
-        assert!(
-            write_result(
-                &array,
-                false,
-                true,
-                RUN_SUCCEEDED,
-                &mut out,
-                std::io::sink()
-            )
-            .unwrap()
-        );
-        assert_eq!(out, [array.as_slice(), b"\n"].concat());
+        inline(serde_json::json!({"data": encoded}));
+        // An element that is not a content block keeps the whole array inline.
+        inline(serde_json::json!([image, {"zz": 1}]));
+        inline(serde_json::json!([image, {"type": "row", "id": 1}]));
+        inline(serde_json::json!([image, "text"]));
+        inline(serde_json::json!([image, {"type": "text"}]));
+        // Structured data that happens to look like an image keeps its own fields.
+        inline(serde_json::json!([
+            {"type": "image", "mimeType": "image/png", "data": encoded, "path": "p", "bytes": 3}
+        ]));
+        inline(serde_json::json!([
+            {"type": "image", "mimeType": "image/png", "data": encoded, "id": 7}
+        ]));
     }
 
     #[test]
