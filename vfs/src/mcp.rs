@@ -485,13 +485,20 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
     }
 }
 
+/// A started session and what can forbid an idle stop of the process behind it.
+pub(crate) struct Connected {
+    pub(crate) session: Session,
+    pub(crate) guard: crate::stdio::IdleGuard,
+}
+
 /// Connect to a URI or an explicitly supplied local stdio command.
 pub(crate) async fn connect(
     uri: &str,
     command: &[OsString],
     auth: Option<crate::credential::Auth<'_>>,
     token_envs: &[String],
-) -> Result<Session> {
+    idle_stop: bool,
+) -> Result<Connected> {
     if uri == "stdio://" {
         let (exe, args) = command
             .split_first()
@@ -512,18 +519,20 @@ pub(crate) async fn connect(
         for name in token_envs {
             cmd.env_remove(name);
         }
-        let transport = StdioTransport::spawn(cmd)?;
+        let transport = StdioTransport::spawn(cmd, idle_stop)?;
+        let guard = transport.idle_guard();
         #[cfg(any(windows, target_os = "macos"))]
-        {
+        let session = {
             let shutdown = CancellationToken::new();
             let transport = AccountedStdio {
                 transport,
                 shutdown: shutdown.clone(),
             };
-            return connect_with_shutdown(transport, true, shutdown).await;
-        }
+            connect_with_shutdown(transport, true, shutdown).await?
+        };
         #[cfg(not(any(windows, target_os = "macos")))]
-        return connect_with_lifecycle(transport, true).await;
+        let session = connect_with_lifecycle(transport, true).await?;
+        return Ok(Connected { session, guard });
     }
     ensure!(command.is_empty(), "-- PROGRAM is only valid for stdio://");
     let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned())
@@ -554,7 +563,7 @@ pub(crate) async fn connect(
     let transport = StreamableHttpClientTransport::with_client(client, config);
     // The HTTP worker switches to legacy stream and session handling even when
     // initialize is rejected. Another discover cannot reset that worker state.
-    connect_with_lifecycle(transport, false)
+    let session = connect_with_lifecycle(transport, false)
         .await
         .map_err(|error| {
             if refused.load(std::sync::atomic::Ordering::Relaxed) {
@@ -562,7 +571,11 @@ pub(crate) async fn connect(
             } else {
                 error
             }
-        })
+        })?;
+    Ok(Connected {
+        session,
+        guard: crate::stdio::IdleGuard::default(),
+    })
 }
 
 /// A connect that failed because nothing listens at the server's address.
@@ -2127,7 +2140,10 @@ mod tests {
     #[tokio::test]
     async fn skills_discovery_rejects_a_non_string_continuation() {
         let command = server_command("--invalid-skills-cursor");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         let source = Source::live(service.peer().clone()).unwrap();
         let error = list(
             &source,
@@ -2150,7 +2166,10 @@ mod tests {
     #[tokio::test]
     async fn live_and_replayed_listings_refuse_the_same_pages_with_the_same_text() {
         let command = server_command("--invalid-skills-cursor");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         let source = Source::live(service.peer().clone()).unwrap();
         let live = list(
             &source,
@@ -2242,7 +2261,10 @@ mod tests {
     #[tokio::test]
     async fn paginated_discovery_admits_entries_and_cursor_together() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         let servers = Paths::for_mount(2, true).unwrap();
         let initial = servers[1].bytes.remaining();
         let source = Source::live(service.peer().clone()).unwrap();
@@ -2578,7 +2600,7 @@ if mode >= 3:
                 ceiling,
             ])
             .await;
-            let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let service = connect(&uri, &[], None, &[], false).await.unwrap().session;
             let info = service.peer().peer_info().unwrap();
             assert_eq!(info.protocol_version.as_str(), ceiling);
             service.cancel().await.unwrap();
@@ -2594,7 +2616,10 @@ if mode >= 3:
                 ]
                 .map(Into::into),
             );
-            let service = connect("stdio://", &command, None, &[]).await.unwrap();
+            let service = connect("stdio://", &command, None, &[], false)
+                .await
+                .unwrap()
+                .session;
             let info = service.peer().peer_info().unwrap();
             assert_eq!(info.protocol_version.as_str(), ceiling);
             service.cancel().await.unwrap();
@@ -2606,7 +2631,7 @@ if mode >= 3:
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
-            let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let service = connect(&uri, &[], None, &[], false).await.unwrap().session;
             let source = Source::live(service.peer().clone()).unwrap();
             let tree = catalog(
                 &source,
@@ -2638,7 +2663,10 @@ if mode >= 3:
     #[tokio::test]
     async fn catalog_accepts_skills_extension_without_settings() {
         let command = server_command("--empty-skills-extension");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         let source = Source::live(service.peer().clone()).unwrap();
         let tree = catalog(
             &source,
@@ -2656,7 +2684,10 @@ if mode >= 3:
     #[tokio::test]
     async fn catalog_filters_tools_by_advertised_name_and_read_only_hint() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         for (allow, deny, read_only, expected) in [
             (
                 &["bad/*", "look??"][..],
@@ -2704,7 +2735,10 @@ if mode >= 3:
     #[tokio::test]
     async fn catalog_extensions_preserve_metadata_over_stdio() {
         let command = server_command("--extension-meta");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         check_extension_discovery(service).await;
     }
 
@@ -2716,7 +2750,7 @@ if mode >= 3:
             &["--extension-meta", "--resume-extension"],
         ] {
             let (_server, _lines, uri) = http_fixture(args).await;
-            let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let service = connect(&uri, &[], None, &[], false).await.unwrap().session;
             check_extension_discovery(service).await;
         }
     }
@@ -2788,7 +2822,10 @@ if mode >= 3:
     #[tokio::test]
     async fn a_replayed_recording_builds_the_same_catalog() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         let source = Source::live(service.peer().clone()).unwrap();
         let form = crate::ToolForm::bash("oxmcp-tool");
         let live = catalog(
@@ -2847,7 +2884,10 @@ if mode >= 3:
     #[tokio::test]
     async fn a_replay_missing_a_directory_listing_names_the_directory() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         let source = Source::live(service.peer().clone()).unwrap();
         catalog(
             &source,
@@ -2928,7 +2968,7 @@ if mode >= 3:
     #[tokio::test]
     async fn resource_reads_use_the_supplied_deadline() {
         let (_server, mut lines, uri) = http_fixture(&["--stall-resource-post"]).await;
-        let service = connect(&uri, &[], None, &[]).await.unwrap();
+        let service = connect(&uri, &[], None, &[], false).await.unwrap().session;
         let resource = Resource {
             uri: "test://fixture/resource".into(),
             digest: None,
@@ -2958,7 +2998,10 @@ if mode >= 3:
             "--request-log".into(),
             log.clone().into(),
         ]);
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let invocation = call_tool(
             service.peer(),
@@ -3310,7 +3353,10 @@ if mode >= 3:
     async fn tool_deadline_survives_a_blocked_stdio_write() {
         let mut command = server_command("--modern");
         command.push("--stop-reading".into());
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, &[], false)
+            .await
+            .unwrap()
+            .session;
         service
             .peer()
             .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default()))
@@ -3405,9 +3451,10 @@ if mode >= 3:
                     vec!["resources", "tools"],
                 ),
             ] {
-                let service = connect("stdio://", &server_command(mode), None, &[])
+                let service = connect("stdio://", &server_command(mode), None, &[], false)
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .session;
                 let tree = catalog(
                     &Source::live(service.peer().clone()).unwrap(),
                     &extra,
@@ -3435,9 +3482,10 @@ if mode >= 3:
     fn dynamic_skill_directory_preserves_nested_manifest() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let service = connect("stdio://", &server_command("--modern"), None, &[])
+            let service = connect("stdio://", &server_command("--modern"), None, &[], false)
                 .await
-                .unwrap();
+                .unwrap()
+                .session;
             let client = service.peer();
             let source = Source::live(client.clone()).unwrap();
             let shared = "skill://live/refs/today";
@@ -3479,9 +3527,10 @@ if mode >= 3:
 
     #[tokio::test]
     async fn equivalent_manifest_rows_project_each_file_once() {
-        let service = connect("stdio://", &server_command("--modern"), None, &[])
+        let service = connect("stdio://", &server_command("--modern"), None, &[], false)
             .await
-            .unwrap();
+            .unwrap()
+            .session;
         let uri = "repo://manual/SKILL.md";
         let support = "repo://manual/guide.txt";
         let digest = format!("sha256:{:064}", 0);
@@ -3582,7 +3631,10 @@ if mode >= 3:
         rt.block_on(async {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
-                let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
+                let service = connect("stdio://", &cmd, None, &[], false)
+                    .await
+                    .unwrap()
+                    .session;
                 let tree = catalog(
                     &Source::live(service.peer().clone()).unwrap(),
                     &[],
