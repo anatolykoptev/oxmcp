@@ -1667,13 +1667,12 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
+        let group = stdio::process_group::ProcessGroup::new(pid);
         assert!(running(pid as libc::pid_t));
         child.kill().unwrap();
         // The group waits for the exit without reaping, which leaves a zombie.
-        stdio::process_group::ProcessGroup::new(pid)
-            .wait_for_exit()
-            .await
-            .unwrap();
+        group.wait_for_exit().await.unwrap();
+        drop(group);
         assert!(!running(pid as libc::pid_t));
         child.wait().unwrap();
         assert!(!running(pid as libc::pid_t));
