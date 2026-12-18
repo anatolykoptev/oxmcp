@@ -1,5 +1,7 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod defer;
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
@@ -33,9 +35,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         // The preview reads no environment variable and starts nothing: it runs before either.
-        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         if let [command, rest @ ..] = args.as_slice()
             && command == "import"
         {
@@ -47,6 +50,12 @@ fn main() -> ExitCode {
     // SAFETY: first statement of main after a pure argv check: no thread or runtime exists yet.
     unsafe {
         oxmcp_vfs::take_token_env();
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let [command, rest @ ..] = args.as_slice()
+        && command == "defer"
+    {
+        return defer::run(rest);
     }
     // Debug builds only: lets the startup test prove which variables a child would inherit.
     #[cfg(debug_assertions)]

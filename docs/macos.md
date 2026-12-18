@@ -56,7 +56,7 @@ oxmcp mount ~/mcp --server docs https://developers.openai.com/mcp --server local
 - Keep `oxmcp-tool` next to `oxmcp`. The tool scripts call `oxmcp-tool` by its absolute path, so leave both files in place while a mount is active.
 - The mountpoint is an empty directory owned by the current user, or a new directory inside an existing one. oxmcp creates a missing directory and removes it after unmounting if it is still the same directory. If opening the newly created directory fails, it is left in place. A symbolic link is rejected. oxmcp checks the directory's device and inode right before mounting, mounts with `nofollow` and verifies that the volume covers the checked directory.
 - The mount is read-only and runs in the foreground. Ctrl+C, SIGTERM, SIGHUP, `oxmcp unmount PID` or `umount MOUNTPOINT` stops it. When the volume is ready, oxmcp writes `Mounted PATH (PID N)` to stderr. If the volume is unmounted from outside, oxmcp notices and exits.
-- A server with a cached catalog mounts without starting and starts on its first tool call or resource read, so remounting is fast and `status` shows `cold` until then; the NFS client may show a new state a few seconds late. A server that fails to start leaves the mount up with an empty directory, and `status` at the root says why; see [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers). A command-line mistake still exits with a nonzero status. To start the mount at login and restart it after such an exit, use a LaunchAgent with `KeepAlive` set to `SuccessfulExit` false, a `ThrottleInterval` of 10 and a `StandardErrorPath`:
+- A server with a cached catalog mounts without starting and starts on its first tool call or resource read, so remounting is fast and `status` shows `cold` until then; the NFS client may show a new state a few seconds late. After the first connection, OxMCP checks the cached catalog in the background. Remount when `status` reports that the catalog changed. If startup fails, the recorded names remain available for a retry. A server without a cached catalog leaves an empty directory on failure. For details, see [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers). A command-line mistake still exits with a nonzero status. To start the mount at login and restart it after such an exit, use a LaunchAgent with `KeepAlive` set to `SuccessfulExit` false, a `ThrottleInterval` of 10 and a `StandardErrorPath`:
 
   ```xml
   <key>KeepAlive</key>
@@ -102,7 +102,7 @@ The helper opens the script, takes its file ID and the mount root from `fstat` a
 
 1. `<file-id>.<32 hex digits>` opens a session for that tool. Repeating the lookup is harmless.
 2. `<k>.<base64url>` appends the k-th chunk of the JSON arguments. A repeated chunk is ignored and a gap is an error. Arguments are limited to 8 MiB.
-3. `run.<count>` seals the arguments and starts the call. Invalid JSON ends the call with status `2`.
+3. `run.<count>` seals the arguments and starts the call. Invalid JSON ends the call with status `2`. `runx.<count>` does the same for a caller that understands status `4`, as RUN_EXT does on Linux; a daemon without it finds no such name, and the helper then uses `run`.
 4. `wait.<i>`, with a new `i` each time, waits up to 500 ms. "No such file" means the call is still running.
 5. Reading `result` returns a little-endian `i32` status followed by the result. The statuses are the Linux RUN statuses.
 6. `close` ends the session.

@@ -13,7 +13,7 @@ use oxmcp_vfs::MAX_TOOL_INPUT;
 
 use crate::lookup::{BUFFER_LIMIT, CHUNK_BYTES, Command, DIRECTORY, OpenName};
 use crate::protocol::split_output_flags;
-use crate::{RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT, write_result};
+use crate::write_result;
 
 fn filesystem(file: &File) -> io::Result<libc::statfs> {
     let mut info = MaybeUninit::uninit();
@@ -94,7 +94,14 @@ fn exchange(session: &File, input: &[u8]) -> Result<(Vec<u8>, i32)> {
         lookup(session, Command::Input(index as u32, chunk.to_vec()))
             .context("appending tool arguments")?;
     }
-    lookup(session, Command::Run(count)).context("starting the tool call")?;
+    // A daemon without the extended statuses finds no `runx` name and runs nothing.
+    match lookup(session, Command::RunExt(count)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            lookup(session, Command::Run(count))
+        }
+        result => result,
+    }
+    .context("starting the tool call")?;
     for index in 0.. {
         match lookup(session, Command::Wait(index)) {
             Ok(()) => break,
@@ -110,7 +117,7 @@ fn exchange(session: &File, input: &[u8]) -> Result<(Vec<u8>, i32)> {
         .context("reading tool status")?;
     let status = i32::from_le_bytes(status);
     ensure!(
-        matches!(status, RUN_SUCCEEDED | RUN_FAILED | RUN_TEXT),
+        crate::protocol::is_final_status(status),
         "invalid tool status"
     );
     let mut bytes = Vec::new();
