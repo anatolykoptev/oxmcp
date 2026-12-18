@@ -1529,6 +1529,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recovered_server_that_connects_again_is_checked_against_the_catalog_it_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let mut args: Vec<std::ffi::OsString> = [OsStr::new("--cache-dir"), dir.path().as_os_str()]
+            .map(Into::into)
+            .into();
+        args.extend(["stdio://", "/mount", "--"].map(std::ffi::OsString::from));
+        args.extend(refusing_once(&marker).into_iter().skip(2));
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let mut changes = vfs.watch_view();
+        vfs.attr(&vfs.view(), ROOT, None).unwrap();
+        next_view(&mut changes, 1).await;
+
+        live(&vfs).stop().await.unwrap();
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        let status = status_fields(&vfs).await;
+        assert_eq!((status[1].as_str(), status[3].as_str()), ("ready", ""));
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shutting_down_ends_the_retry_of_a_failed_server() {
         let args: Vec<std::ffi::OsString> =
             ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
