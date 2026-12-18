@@ -1,4 +1,6 @@
 // Modified in OxMCP.
+mod cleanup;
+
 use anyhow::{Context, Result, bail, ensure};
 use oxmcp_vfs::{SHUTDOWN_GRACE, matches_response_id};
 use serde_json::{Value, json};
@@ -246,15 +248,14 @@ async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<Exi
         _ = eof => false,
         result = &mut relay => {
             if let Err(error) = result {
-                let _ = child.kill().await;
-                return Err(error);
+                return Err(cleanup::relay_error(error, child.kill().await));
             }
             true
         }
     };
     let finish = async {
-        if !drained {
-            relay.await?;
+        if !drained && let Err(error) = relay.await {
+            return Err(cleanup::relay_error(error, child.kill().await));
         }
         Ok::<_, anyhow::Error>(child.wait().await?)
     };

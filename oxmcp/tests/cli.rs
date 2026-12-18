@@ -365,3 +365,21 @@ for _ in msgs:
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../src/defer/cleanup.rs"]
+mod cleanup;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn relay_failure_retains_the_cause_and_any_termination_error() {
+    let failure = || anyhow::anyhow!("relay failed");
+    assert_eq!(
+        cleanup::relay_error(failure(), Ok(())).to_string(),
+        "relay failed"
+    );
+    let combined =
+        cleanup::relay_error(failure(), Err(std::io::Error::other("termination failed")));
+    assert_eq!(combined.root_cause().to_string(), "relay failed");
+    assert!(format!("{combined:#}").contains("termination failed"));
+}
