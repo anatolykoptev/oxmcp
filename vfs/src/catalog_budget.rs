@@ -107,14 +107,14 @@ impl Drop for Scoped {
 /// Bytes that keep their own charge: whoever holds the bytes holds the charge, so it goes back
 /// to the pool with the last holder (`Bytes::from_owner` shares one `Charged` between clones).
 pub(crate) struct Charged {
-    bytes: Vec<u8>,
+    bytes: Box<[u8]>,
     _charge: Scoped,
 }
 
 impl Charged {
     pub(crate) fn new(bytes: Vec<u8>, charge: Scoped) -> Self {
         Self {
-            bytes,
+            bytes: bytes.into_boxed_slice(),
             _charge: charge,
         }
     }

@@ -16,6 +16,7 @@ categories = ["command-line-utilities", "filesystem"]
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"
+bytes = "1.9"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 libc = "0.2"
 nix = { version = "0.29", features = ["user"] }

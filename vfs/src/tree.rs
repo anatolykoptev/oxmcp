@@ -64,7 +64,7 @@ pub(crate) struct Executable {
 impl Executable {
     fn script(bytes: Vec<u8>) -> Self {
         Self {
-            image: bytes.into(),
+            image: bytes.into_boxed_slice().into(),
             descriptor: None,
         }
     }
