@@ -97,6 +97,11 @@ mod tests {
 
     #[test]
     fn shared_users_admit_only_those_listed() {
+        let empty = parse_share_users(&[], &[]).unwrap();
+        let owner = nix::unistd::geteuid().as_raw();
+        assert!(!empty.authorize(0, u32::MAX, &[]));
+        assert!(!empty.authorize(owner, u32::MAX, &[]));
+
         let other = nix::unistd::User::from_name("daemon")
             .unwrap()
             .unwrap()
