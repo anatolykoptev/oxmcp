@@ -1174,18 +1174,12 @@ mod tests {
     #[tokio::test]
     async fn a_recovered_server_appears_under_the_file_ids_a_client_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let (marker, release, log) = (
-            dir.path().join("started"),
-            dir.path().join("release"),
-            dir.path().join("log"),
-        );
+        let release = dir.path().join("release");
+        let log = dir.path().join("log");
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        // The second start waits for the release file, so the retry cannot succeed before the
-        // client has seen the mount without the server's catalog.
-        let script = "if [ ! -e \"$1\" ]; then : > \"$1\"; exit 1; fi; \
-             waited=0; while [ ! -e \"$3\" ] && [ $waited -lt 3000 ]; do sleep 0.01; waited=$((waited + 1)); done; \
-             exec python3 \"$2\" --modern --request-log \"$4\"";
+        // Every start fails until the client has checked the initial catalog.
+        let script = r#"[ -e "$2" ] || exit 1; exec python3 "$1" --modern --request-log "$3""#;
         let args: Vec<std::ffi::OsString> = [
             "/mount".as_ref(),
             "--server".as_ref(),
@@ -1203,7 +1197,6 @@ mod tests {
             "-c".as_ref(),
             script.as_ref(),
             "sh".as_ref(),
-            marker.as_os_str(),
             fixture.as_os_str(),
             release.as_os_str(),
             log.as_os_str(),
