@@ -39,11 +39,15 @@ where
         self.0.authorize(auth)
     }
 
-    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    fn scope_request<F>(
+        &self,
+        auth: &nfs3_types::rpc::auth_unix,
+        request: F,
+    ) -> impl Future<Output = F::Output> + Send
     where
         F: Future + Send,
     {
-        self.0.scope_request(request)
+        self.0.scope_request(auth, request)
     }
 
     fn root_dir(&self) -> Self::Handle {

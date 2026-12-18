@@ -2353,7 +2353,7 @@ mod tests {
             "--bearer-token-command".into(),
             helper.into(),
         ];
-        let (_, servers, _) = crate::parse_mount(&args).unwrap();
+        let (_, servers, _, _) = crate::parse_mount(&args).unwrap();
         let (vfs, sessions) =
             crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
@@ -2512,7 +2512,7 @@ if mode >= 3:
         ];
         args.extend(server_command("--call-log"));
         args.push(call_log.clone().into());
-        let (_, servers, _) = crate::parse_mount(&args).unwrap();
+        let (_, servers, _, _) = crate::parse_mount(&args).unwrap();
         let (vfs, sessions) =
             crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
@@ -3193,7 +3193,7 @@ if mode >= 3:
         runtime.block_on(async {
             let (_server, _lines, endpoint) = http_fixture(&["--stall-post"]).await;
             let args = [OsString::from(endpoint), OsString::from("unused-mount")];
-            let (_, servers, _) = crate::parse_mount(&args).unwrap();
+            let (_, servers, _, _) = crate::parse_mount(&args).unwrap();
             let mut options = crate::MountOptions::posix("oxmcp-tool");
             options.request_timeout = Duration::from_millis(250);
             let (vfs, sessions) = crate::Vfs::connect(servers, options, None).await.unwrap();
@@ -3253,7 +3253,7 @@ if mode >= 3:
             args.push("--command".into());
             args.extend(server_command("--slow-requests"));
         }
-        let (_, servers, default) = parse_mount(&args).unwrap();
+        let (_, servers, default, _) = parse_mount(&args).unwrap();
         let mut options = MountOptions::posix("oxmcp-tool");
         options.request_timeout = default;
         let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
@@ -3306,7 +3306,7 @@ if mode >= 3:
     async fn cancelled_tool_invocation_invalidates_cached_resource() {
         let (_server, mut lines, endpoint) = http_fixture(&["--stall-post"]).await;
         let args = [OsString::from(endpoint), OsString::from("unused-mount")];
-        let (_, servers, _) = crate::parse_mount(&args).unwrap();
+        let (_, servers, _, _) = crate::parse_mount(&args).unwrap();
         let (vfs, sessions) =
             crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await

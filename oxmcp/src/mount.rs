@@ -185,7 +185,11 @@ fn init_winfsp() -> Result<()> {
 }
 
 fn mount(args: &[OsString]) -> Result<()> {
-    let (path, mut servers, request_timeout) = parse_mount(args)?;
+    let (path, mut servers, request_timeout, share_users) = parse_mount(args)?;
+    anyhow::ensure!(
+        share_users.is_none(),
+        "mount sharing is supported only on macOS"
+    );
     apply_default_cache_dir(&mut servers);
     let path = mountpoint(path)?;
     let shim = std::env::current_exe()?.with_file_name("oxmcp-tool.exe");
