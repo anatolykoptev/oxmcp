@@ -211,6 +211,7 @@ To revert, restore the original program and arguments and reconnect the client.
 | `--resource URI` | Mounts a concrete resource from a template or an unlisted URI. |
 | `--request-timeout SECONDS` | Deadline for each resource read and tool call, including the wait for a server to start on its first use. Default 5, at most 3600. Also settable per named server. |
 | `--cache-dir DIR` | Stores each server's catalog under DIR. A server with a cached catalog mounts from it without starting and starts on its first tool call or resource read. Without it the mount uses the operating system's cache directory. |
+| `--idle-timeout SECONDS` | Stops a stdio server that the mount started after it has had no tool call or resource read for that long; the next call starts it again. Default 0 (never), at most 86400. Also settable per named stdio server. |
 | `--bearer-token-file PATH` | Reads an HTTP server's token from a private file on every request (Linux, macOS). |
 | `--bearer-token-command PROGRAM` | Gets the token from a program, refreshed on expiry and after HTTP 401. |
 | `--bearer-token-env VAR` | Reads the token from an environment variable (named form). Without any token option, a single server uses `OXMCP_BEARER_TOKEN`. |
@@ -218,13 +219,15 @@ To revert, restore the original program and arguments and reconnect the client.
 | `--read-only-tools` | Mount only tools that the server marks `readOnlyHint`. |
 | `--policy-command PROGRAM`, `--policy-timeout SECONDS` | Asks a program to allow or block each tool call. |
 
+On macOS, repeat `--share-user USER` or `--share-group GROUP` immediately after `mount` to let multiple local users read the mount and run its tools. Each option accepts a local name or numeric ID. Tool calls use the mount’s policy, and bearer tokens stay in the mounting process. Shared users need to be able to traverse the mountpoint’s parent directories and run the installed `oxmcp-tool` helper.
+
 **Deprecated spellings.** `--tool-timeout` and `--exclude-tool` are aliases of `--request-timeout` and `--deny-tool`, and `MCPFS_BEARER_TOKEN` is an alias of `OXMCP_BEARER_TOKEN`. All three are removed in v0.5.0. The other pages use the current spellings. Details: [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md), [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md).
 
 ## Security model
 
 - **Read-only volume, filtered tools.** Nothing can be written through the mount. A tool can still change data on its server, so narrow the calls with `--allow-tool`, `--deny-tool` or `--policy-command`. `--read-only-tools` trusts the `readOnlyHint` that the server sets.
 - **Tokens need not touch the environment.** OxMCP sends a bearer token only over `https://` or to a loopback host. With `--bearer-token-file` or `--bearer-token-command` no environment variable holds it.
-- **Local mounts are yours alone.** FUSE does not set `allow_other`. The macOS NFS server listens on a private Unix socket in a `0700` directory and accepts only your UID or root. With virtio-fs, any process in the guest that can run the tools acts with the backend's credentials.
+- **Local mounts are yours alone by default.** FUSE does not set `allow_other`. The macOS NFS server listens on a private Unix socket in a `0700` directory and accepts only your UID or root, unless you add `--share-user` or `--share-group` ([macOS sharing](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#mounting)). With virtio-fs, any process in the guest that can run the tools acts with the backend's credentials.
 - **A mounted server is trusted.** A `stdio://` server runs with your user's privileges, and its descriptions and results reach your shell and agent unchanged.
 
 [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md) lists what is and is not confined.

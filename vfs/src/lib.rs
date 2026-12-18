@@ -12,6 +12,7 @@ mod mcp;
 mod policy;
 mod search;
 mod session;
+mod share;
 mod stdio;
 mod supervisor;
 #[cfg(unix)]
@@ -44,6 +45,7 @@ pub use session::{
     BearerRefusal, SERVER_FLAG, Server, Sessions, apply_default_cache_dir, bearer_refusal,
     has_url_credentials, parse_mount, take_token_env,
 };
+pub use share::{Caller, ShareUsers, user_name};
 pub use stdio::SHUTDOWN_GRACE;
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
@@ -52,6 +54,8 @@ pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for `--request-timeout`: a typo must not mean "never".
 pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Upper bound for `--idle-timeout`: one day.
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// The option text every mount adapter prints under its own synopsis: one copy, so the
 /// adapters cannot drift apart.
 pub const MOUNT_OPTIONS_HELP: &str = "\
@@ -61,8 +65,15 @@ the option, the mount uses the operating system's cache directory.
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds, at most
 3600). Within a named server's options it overrides the mount default for that server.
 --tool-timeout is a deprecated alias of --request-timeout.
+--idle-timeout SECONDS stops a stdio server that the mount started when it has had no tool call or
+resource read for that long (at most 86400); the next call starts it again. 0 or no option keeps it
+running. Within a named server's options it overrides the mount default for that server. HTTP servers
+are never stopped. On macOS a server whose process group runs an application is not stopped, and
+its status row says idle-blocked.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
+On macOS, repeat --share-user USER (local name or uid) or --share-group GROUP
+(local name or gid) before the mount arguments to grant read, execute and tool-call access.
 --bearer-token-file PATH (Linux and macOS) reads the token from a file (mode 0600, owned by the
 running user) on every request, so a rotated token needs no remount. Prefer it to
 --bearer-token-env: an environment variable is inherited by every child process and readable
@@ -784,7 +795,8 @@ impl Vfs {
     }
 
     /// Serialize the result into the supplied writer. The argument reservation
-    /// follows the transport's request until the transport drops it.
+    /// follows the transport's request until the transport drops it. `caller` is
+    /// the local user the call came from, reported to the policy command.
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_cancellable_into<W: Write + Send + 'static>(
         &self,
@@ -795,6 +807,7 @@ impl Vfs {
         cancelled: tokio::sync::oneshot::Receiver<()>,
         reservation: Option<OwnedSemaphorePermit>,
         writer: W,
+        caller: Option<Caller>,
     ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
         self.invoke_inner(
             view,
@@ -804,6 +817,7 @@ impl Vfs {
             Some(cancelled),
             reservation,
             writer,
+            caller,
         )
         .await?
         .map_err(|_| FsError::Io)
@@ -828,6 +842,7 @@ impl Vfs {
                 cancelled,
                 None,
                 Vec::with_capacity(INITIAL_OUTPUT_CAPACITY),
+                None,
             )
             .await?
         {
@@ -853,6 +868,7 @@ impl Vfs {
         mut cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
         reservation: Option<OwnedSemaphorePermit>,
         mut writer: W,
+        caller: Option<Caller>,
     ) -> Result<Result<mcp::WrittenToolOutput<W>, tokio::task::JoinError>, FsError> {
         self.validate_tool(view, ino, fh)?;
         let node = view.node(ino)?;
@@ -870,7 +886,9 @@ impl Vfs {
         // a start without cancelling it: the start is shared with every other caller.
         let acquired = async {
             if let Some(policy) = &self.policy
-                && let Err(reason) = policy.check(node.server, &tool.name, &arguments).await
+                && let Err(reason) = policy
+                    .check(node.server, &tool.name, &arguments, caller.as_ref())
+                    .await
             {
                 return Err(format!("denied by policy: {reason}"));
             }
@@ -917,13 +935,19 @@ mod tests {
     fn mount_options_help_names_the_timeout_constants() {
         let default = DEFAULT_REQUEST_TIMEOUT.as_secs();
         let max = MAX_REQUEST_TIMEOUT.as_secs();
+        let idle = MAX_IDLE_TIMEOUT.as_secs();
         assert!(MOUNT_OPTIONS_HELP.contains(&format!("default {default} seconds")));
         assert!(MOUNT_OPTIONS_HELP.contains(&format!("at most\n{max}).")));
+        assert!(MOUNT_OPTIONS_HELP.contains(&format!("(at most {idle});")));
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let readme = std::fs::read_to_string(format!("{root}/README.md")).unwrap();
         assert!(readme.contains(&format!("Default {default}, at most {max}.")));
+        assert!(readme.contains(&format!("Default 0 (never), at most {idle}.")));
         let linux = std::fs::read_to_string(format!("{root}/docs/linux.md")).unwrap();
         assert!(linux.contains(&format!("The default is {default} seconds, fractional values are accepted and the most is {max};")));
+        assert!(linux.contains(&format!(
+            "the most is {idle}, and 0 or no option never stops it"
+        )));
     }
 
     #[test]
@@ -1012,7 +1036,7 @@ mod tests {
     #[tokio::test]
     async fn excluded_tool_cannot_be_looked_up_opened_listed_or_invoked() {
         let args = fixture_args(&["--exclude-tool", "rpc_error", "--exclude-tool", "lookup"]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
@@ -1096,7 +1120,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_server_leaves_the_others_mounted() {
         for down_first in [false, true] {
-            let (_, servers, _) = parse_mount(&two_servers_args(down_first)).unwrap();
+            let (_, servers, _, _) = parse_mount(&two_servers_args(down_first)).unwrap();
             let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .expect("a failed server must not fail the mount");
@@ -1135,7 +1159,7 @@ mod tests {
             ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
                 .map(Into::into)
                 .into();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1187,7 +1211,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let marker = cache.path().join("fail");
         let args = cached_fixture_args(cache.path(), &marker, "");
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a fresh cache must not fail the mount");
@@ -1196,7 +1220,7 @@ mod tests {
         assert!(vfs.lookup(&view, tools, OsStr::new("do_stuff")).is_ok());
         sessions.shutdown().await.unwrap();
         std::fs::write(&marker, b"").unwrap();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1277,7 +1301,7 @@ mod tests {
     }
 
     async fn mount(args: &[std::ffi::OsString]) -> (Arc<Vfs>, Sessions) {
-        let (_, servers, request_timeout) = parse_mount(args).unwrap();
+        let (_, servers, request_timeout, _) = parse_mount(args).unwrap();
         let mut options = MountOptions::posix("oxmcp-tool");
         options.request_timeout = request_timeout;
         Vfs::connect(servers, options, None)
@@ -1565,6 +1589,314 @@ mod tests {
         assert_eq!(handshakes(&log), handshake);
         assert_eq!(status_fields(&vfs).await[1], "ready");
         sessions.shutdown().await.unwrap();
+    }
+
+    // The idle stop acts on a real process group and a real clock, so the live tests below use
+    // one second of idle time instead of the paused clock.
+    #[cfg(unix)]
+    fn idle_args(dir: &std::path::Path, extra: &str) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = ["--idle-timeout", "1"].map(Into::into).into();
+        args.extend(cached_fixture_args(dir, &dir.join("fail"), extra));
+        args
+    }
+
+    // The fixture writes the PID of the child it spawned next to its exit marker.
+    #[cfg(unix)]
+    fn child_pid(exit_marker: &std::path::Path) -> libc::pid_t {
+        std::fs::read_to_string(format!("{}.child", exit_marker.display()))
+            .expect("the fixture spawned a child")
+            .parse()
+            .unwrap()
+    }
+
+    // A killed child whose parent is gone stays a zombie until init reaps it, and a zombie
+    // still answers signal 0.
+    #[cfg(unix)]
+    fn running(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ESRCH),
+                "probing {pid}: {error}"
+            );
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        let state = proc_state(std::fs::read_to_string(format!("/proc/{pid}/stat")), pid);
+        #[cfg(not(target_os = "linux"))]
+        let state = ps_state(
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output(),
+            pid,
+        );
+        state.is_some_and(|state| !state.starts_with('Z'))
+    }
+
+    // The state letter of `/proc/PID/stat`, or None when the process left between the signal and
+    // the read. Any other failure is not an answer.
+    #[cfg(target_os = "linux")]
+    fn proc_state(stat: std::io::Result<String>, pid: libc::pid_t) -> Option<String> {
+        let stat = match stat {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("reading /proc/{pid}/stat: {error}"),
+        };
+        let (_, fields) = stat
+            .rsplit_once(") ")
+            .unwrap_or_else(|| panic!("unparsable /proc/{pid}/stat: {stat:?}"));
+        Some(fields.to_owned())
+    }
+
+    // The state column of `ps -p PID`, or None when ps found no such process (empty output, exit
+    // status 1). Any other failure is not an answer.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn ps_state(output: std::io::Result<std::process::Output>, pid: libc::pid_t) -> Option<String> {
+        let output = output.unwrap_or_else(|error| panic!("running ps for {pid}: {error}"));
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if state.is_empty() {
+            assert!(
+                output.status.code() == Some(1) && output.stderr.is_empty(),
+                "ps for {pid}: {output:?}"
+            );
+            return None;
+        }
+        assert!(output.status.success(), "ps for {pid}: {output:?}");
+        Some(state)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_tells_a_live_process_from_a_zombie_and_a_reaped_one() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let group = stdio::process_group::ProcessGroup::new(pid);
+        assert!(running(pid as libc::pid_t));
+        child.kill().unwrap();
+        // The group waits for the exit without reaping, which leaves a zombie.
+        group.wait_for_exit().await.unwrap();
+        drop(group);
+        assert!(!running(pid as libc::pid_t));
+        child.wait().unwrap();
+        assert!(!running(pid as libc::pid_t));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_stat_gives_the_state_after_the_last_command_name_parenthesis() {
+        let state = |stat: &str| proc_state(Ok(stat.to_owned()), 7);
+        assert_eq!(state("7 (a) b) Z 1 2").as_deref(), Some("Z 1 2"));
+        assert_eq!(
+            proc_state(Err(std::io::ErrorKind::NotFound.into()), 7),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "reading /proc/7/stat: permission denied")]
+    fn a_proc_read_that_fails_is_not_a_missing_process() {
+        proc_state(Err(std::io::ErrorKind::PermissionDenied.into()), 7);
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    #[should_panic(expected = "ps for 7")]
+    fn a_ps_that_fails_is_not_a_missing_process() {
+        use std::os::unix::process::ExitStatusExt as _;
+        ps_state(
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(2 << 8),
+                stdout: Vec::new(),
+                stderr: b"ps: illegal option".to_vec(),
+            }),
+            7,
+        );
+    }
+
+    #[cfg(unix)]
+    async fn gone(pid: libc::pid_t) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while running(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the child is still running");
+    }
+
+    #[cfg(unix)]
+    async fn idle_decision(vfs: &Vfs) {
+        tokio::time::timeout(Duration::from_secs(10), vfs.supervisors[0].decided())
+            .await
+            .expect("the reaper made no decision");
+    }
+
+    // The reaper wall needs a real process group, so this test cannot use the paused clock.
+    // The fixture's own interpreter can be `Python.app`, so the row names whichever bundle the
+    // listing finds first. Mutation: skip the `idle_hold` check in `State::reap_step` -> the
+    // status row reads `cold` and the child is killed.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_app_bundle_in_the_group_blocks_the_idle_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::stdio::process_group::fake_app(dir.path());
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child {} 600",
+            exited.display(),
+            fake.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let pid = child_pid(&exited);
+        idle_decision(&vfs).await;
+
+        let status = status_fields(&vfs).await;
+        assert_eq!(status[1], "ready");
+        assert!(
+            status[3].starts_with("idle-blocked: ") && status[3].ends_with(".app"),
+            "{status:?}"
+        );
+        assert!(running(pid));
+        sessions.shutdown().await.unwrap();
+        gone(pid).await;
+    }
+
+    // Linux only: on macOS the fixture's own interpreter is usually `Python.app`, which the
+    // reaper wall keeps running.
+    // Mutation: spawn the stdio server without its own process group on Linux, or drop
+    // `group.terminate()` from `StdioTransport::close` -> the child survives the idle stop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_idle_stop_kills_grandchildren_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let pid = child_pid(&exited);
+        assert!(running(pid));
+        idle_decision(&vfs).await;
+
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        gone(pid).await;
+        sessions.shutdown().await.unwrap();
+    }
+
+    // A shell that starts a grandchild and records its PID, then exits when its input closes.
+    // Returns the grandchild's PID once the transport is closed.
+    #[cfg(unix)]
+    async fn close_a_server_with_a_grandchild(idle_stop: bool) -> libc::pid_t {
+        use rmcp::transport::Transport as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorded = dir.path().join("grandchild");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", r#"sleep 600 & echo $! > "$0"; read line"#])
+            .arg(&recorded);
+        let mut transport = crate::stdio::StdioTransport::spawn(command, idle_stop).unwrap();
+        let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&recorded)
+                    && let Ok(pid) = text.trim().parse()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the server never recorded its grandchild");
+        assert!(running(pid));
+        transport.close().await.unwrap();
+        pid
+    }
+
+    // Mutation: do not give the server a process group when `idle_stop` is set, or drop
+    // `group.terminate()` from `StdioTransport::close` -> the grandchild survives.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_server_with_an_idle_stop_kills_its_grandchildren() {
+        gone(close_a_server_with_a_grandchild(true).await).await;
+    }
+
+    // Mutation: spawn the server in its own group without an idle stop on Linux -> the
+    // grandchild is killed with the server.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn closing_a_server_without_an_idle_stop_leaves_its_grandchildren_on_linux() {
+        let pid = close_a_server_with_a_grandchild(false).await;
+        assert!(running(pid));
+        // SAFETY: the PID is the sleep this test started and still holds.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        gone(pid).await;
+    }
+
+    // Mutation: pass `true` to `StdioTransport::spawn` from `Connector::open`, or read the raw
+    // `idle_timeout` field there -> unmounting kills the grandchild although the timeout is 0.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unmounting_with_a_zero_idle_timeout_leaves_the_servers_children_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+        let mut args: Vec<std::ffi::OsString> = ["--idle-timeout", "0"].map(Into::into).into();
+        args.extend(cached_fixture_args(
+            dir.path(),
+            &dir.path().join("fail"),
+            &extra,
+        ));
+
+        let (_vfs, sessions) = mount(&args).await;
+        let pid = child_pid(&exited);
+        sessions.shutdown().await.unwrap();
+
+        assert!(running(pid));
+        // SAFETY: the PID is the sleep this test started and still holds.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        gone(pid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_idle_server_restarts_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let first = child_pid(&exited);
+        idle_decision(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert!(exited.exists());
+
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        let second = child_pid(&exited);
+        assert_ne!(first, second);
+        assert!(running(second));
+        sessions.shutdown().await.unwrap();
+        gone(second).await;
     }
 
     fn cache_key(uri: &str, args: &[std::ffi::OsString]) -> catalog_cache::Key {
@@ -1874,14 +2206,14 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let marker = cache.path().join("fail");
         let recorded = cached_fixture_args(cache.path(), &marker, "");
-        let (_, servers, _) = parse_mount(&recorded).unwrap();
+        let (_, servers, _, _) = parse_mount(&recorded).unwrap();
         let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
         sessions.shutdown().await.unwrap();
         std::fs::write(&marker, b"").unwrap();
         let other = cached_fixture_args(cache.path(), &marker, " --fixture-name other");
-        let (_, servers, _) = parse_mount(&other).unwrap();
+        let (_, servers, _, _) = parse_mount(&other).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1945,7 +2277,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn mounted_tools(args: &[std::ffi::OsString]) -> bool {
-        let (_, servers, _) = parse_mount(args).unwrap();
+        let (_, servers, _, _) = parse_mount(args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -2475,7 +2807,7 @@ mod tests {
     async fn a_deny_pattern_that_matches_nothing_is_reported() {
         let captured = Captured::start();
         let args = fixture_args(&["--deny-tool", "no_such_tool", "--deny-tool", "lookup"]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();

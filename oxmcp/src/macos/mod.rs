@@ -74,7 +74,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 async fn mount(args: &[OsString]) -> Result<()> {
-    let (path, mut servers, request_timeout) = parse_mount(args)?;
+    let (path, mut servers, request_timeout, share_users) = parse_mount(args)?;
     apply_default_cache_dir(&mut servers);
     let mut signals = Signals::install().context("installing signal handlers")?;
     let helper = std::env::current_exe()?
@@ -125,7 +125,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
         else {
             return Ok(());
         };
-        let result = match Adapter::new(vfs) {
+        let result = match Adapter::new(vfs, share_users) {
             Ok(fs) => serve(&point, &source, nfs, Arc::new(fs), &mut stop, &force_stop).await,
             Err(error) => Err(anyhow::anyhow!("building the NFS catalog: {error:?}")),
         };

@@ -15,7 +15,7 @@ use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsReadFileSystem, ReadDirPlusIterator, ReadResult,
 };
 use oxmcp_ioctl::lookup::{Command, DIRECTORY, OpenName};
-use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, Vfs, View};
+use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, ShareUsers, Vfs, View};
 use tokio::sync::{Notify, Semaphore, TryAcquireError, watch};
 
 use super::calls::{ACK_ID, Calls, DIRECTORY_ID};
@@ -39,6 +39,20 @@ tokio::task_local! {
     /// one LOOKUP, or the directory `getattr` and the entries of one READDIRPLUS, answer from
     /// one view.
     static REQUEST_VIEW: Arc<View>;
+    /// The authorized caller of the NFS call being served, for tool-call policy input.
+    static CALLER: u32;
+}
+
+/// The caller of the request being served, established by `authorize`.
+pub(super) fn request_uid() -> Option<u32> {
+    CALLER.try_with(|uid| *uid).ok()
+}
+
+pub(super) fn request_caller() -> Option<oxmcp_vfs::Caller> {
+    request_uid().map(|uid| oxmcp_vfs::Caller {
+        uid,
+        user: oxmcp_vfs::user_name(uid),
+    })
 }
 
 struct Snapshot {
@@ -289,14 +303,12 @@ pub struct Adapter {
     fetches: FetchQueue,
     snapshot_waiters: Semaphore,
     stopping: watch::Sender<bool>,
-    /// How many times the adapter has taken a view from the `Vfs`: the guard behind the
-    /// one-view-per-request tests.
     #[cfg(test)]
     views: std::sync::atomic::AtomicUsize,
 }
 
 impl Adapter {
-    pub fn new(vfs: Arc<Vfs>) -> Result<Self, FsError> {
+    pub fn new(vfs: Arc<Vfs>, share_users: Option<ShareUsers>) -> Result<Self, FsError> {
         let view = vfs.view();
         let ids = Ids::build(|ino| {
             view.readdir(ino, 2).map(|entries| {
@@ -308,7 +320,7 @@ impl Adapter {
         Ok(Self {
             vfs,
             ids,
-            calls: Calls::new(),
+            calls: Calls::new(share_users, uid),
             uid,
             gid,
             mounted: nfs_time(SystemTime::now()),
@@ -638,15 +650,26 @@ impl NfsReadFileSystem for NfsAdapter {
         ROOT.into()
     }
 
-    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    fn scope_request<F>(
+        &self,
+        auth: &auth_unix,
+        request: F,
+    ) -> impl Future<Output = F::Output> + Send
     where
         F: Future + Send,
     {
-        REQUEST_VIEW.scope(self.0.take_view(), request)
+        let uid = auth.uid;
+        REQUEST_VIEW.scope(self.0.take_view(), async move {
+            if self.0.calls.sharing() {
+                CALLER.scope(uid, request).await
+            } else {
+                request.await
+            }
+        })
     }
 
     fn authorize(&self, auth: Option<&auth_unix>) -> bool {
-        auth.is_some_and(|auth| auth.uid == self.0.uid || auth.uid == 0)
+        auth.is_some_and(|auth| self.0.calls.authorize(auth))
     }
 
     async fn lookup(
@@ -850,11 +873,11 @@ mod tests {
         .map(std::ffi::OsString::from)
         .to_vec();
         args.push(fixture.into());
-        let (_, servers, timeout) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let (_, servers, timeout, _) = oxmcp_vfs::parse_mount(&args).unwrap();
         let mut options = oxmcp_vfs::MountOptions::posix("oxmcp-tool");
         options.request_timeout = timeout;
         let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
-        let adapter = Adapter::new(vfs).unwrap();
+        let adapter = Adapter::new(vfs, None).unwrap();
 
         let search = adapter.lookup_id(ROOT, b"search").await.unwrap();
         let server = adapter.lookup_id(ROOT, b"fixture").await.unwrap();
@@ -877,14 +900,23 @@ mod tests {
         program: (u32, u32, u32),
         args: &impl nfs3_server::nfs3_types::xdr_codec::Pack,
     ) -> Vec<u8> {
+        // SAFETY: geteuid takes no arguments.
+        rpc_as(client, xid, program, args, unsafe { libc::geteuid() }).await
+    }
+
+    async fn rpc_as(
+        client: &mut tokio::io::DuplexStream,
+        xid: u32,
+        program: (u32, u32, u32),
+        args: &impl nfs3_server::nfs3_types::xdr_codec::Pack,
+        uid: u32,
+    ) -> Vec<u8> {
         use nfs3_server::nfs3_types::rpc::fragment_header;
         use nfs3_server::nfs3_types::xdr_codec::Pack;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut body = Vec::new();
-        // AUTH_UNIX as the mounting user (the adapter refuses other credentials), then a null verifier.
-        // SAFETY: this getter takes no arguments.
-        let uid = unsafe { libc::geteuid() };
+        // AUTH_UNIX as the given uid, then a null verifier.
         let credential = [1, 20, 0, 0, uid, 0, 0, 0, 0];
         for word in [xid, 0, 2, program.0, program.1, program.2]
             .into_iter()
@@ -933,12 +965,12 @@ mod tests {
         .map(std::ffi::OsString::from)
         .to_vec();
         args.push(fixture.into());
-        let (_, servers, _) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let (_, servers, _, _) = oxmcp_vfs::parse_mount(&args).unwrap();
         let (vfs, sessions) =
             Vfs::connect(servers, oxmcp_vfs::MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .unwrap();
-        let adapter = Arc::new(Adapter::new(vfs).unwrap());
+        let adapter = Arc::new(Adapter::new(vfs, None).unwrap());
         let (mut client, stream) = tokio::io::duplex(1 << 20);
         let served = adapter.clone();
         let server = tokio::spawn(async move {
@@ -1000,6 +1032,246 @@ mod tests {
         assert_eq!(views() - before, 1, "READDIRPLUS");
 
         server.abort();
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+    }
+
+    fn auth(uid: u32) -> auth_unix {
+        auth_unix {
+            uid,
+            ..auth_unix::default()
+        }
+    }
+
+    async fn adapter_with_share(extra: &[&str]) -> (Arc<Adapter>, oxmcp_vfs::Sessions) {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut args = extra
+            .iter()
+            .map(std::ffi::OsString::from)
+            .chain([
+                "/mount".into(),
+                "--server".into(),
+                "fixture".into(),
+                "stdio://".into(),
+                "--command".into(),
+                "python3".into(),
+            ])
+            .collect::<Vec<_>>();
+        args.push(fixture.into());
+        let (_, servers, _, share_users) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let (vfs, sessions) =
+            Vfs::connect(servers, oxmcp_vfs::MountOptions::posix("oxmcp-tool"), None)
+                .await
+                .unwrap();
+        (Arc::new(Adapter::new(vfs, share_users).unwrap()), sessions)
+    }
+
+    async fn run_call(
+        adapter: &Adapter,
+        tool: u64,
+        nonce: u128,
+        arguments: &[u8],
+        run: &[u8],
+    ) -> (u64, u64, Vec<u8>) {
+        let name = OpenName { tool, nonce }.encode();
+        let call = adapter
+            .lookup_id(DIRECTORY_ID, name.as_bytes())
+            .await
+            .unwrap();
+        let input = Command::Input(0, arguments.to_vec()).encode();
+        assert_eq!(
+            adapter.lookup_id(call, input.as_bytes()).await.unwrap(),
+            ACK_ID
+        );
+        assert_eq!(adapter.lookup_id(call, run).await.unwrap(), ACK_ID);
+        assert_eq!(adapter.lookup_id(call, b"wait.0").await.unwrap(), ACK_ID);
+        let result = adapter.lookup_id(call, b"result").await.unwrap();
+        let (_, bytes, _) = adapter.read_id(result, 0, 8192).await.unwrap();
+        (call, result, bytes)
+    }
+
+    fn user_uid(name: &str) -> u32 {
+        let output = std::process::Command::new("/usr/bin/id")
+            .args(["-u", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// MOUNT and ACCESS go through the real dispatcher: a call session that MOUNT opens belongs
+    /// to the caller, and ACCESS refuses another user's session instead of granting rights.
+    #[tokio::test]
+    async fn mount_and_access_apply_the_callers_identity() {
+        use nfs3_server::nfs3_types::mount;
+        use nfs3_server::nfs3_types::nfs3::{
+            self, ACCESS3_READ, ACCESS3args, ACCESS3res, NFS_PROGRAM, nfs_fh3,
+        };
+        use nfs3_server::nfs3_types::xdr_codec::Unpack;
+        use nfs3_server::stream::NfsStreamServer;
+
+        let first = user_uid("daemon");
+        let second = user_uid("nobody");
+        let (adapter, sessions) = adapter_with_share(&[
+            "--share-user",
+            &first.to_string(),
+            "--share-user",
+            &second.to_string(),
+        ])
+        .await;
+        let server = adapter.lookup_id(ROOT, b"fixture").await.unwrap();
+        let tools = adapter.lookup_id(server, b"tools").await.unwrap();
+        let tool = adapter.lookup_id(tools, b"do_stuff").await.unwrap();
+        let name = OpenName { tool, nonce: 1 }.encode();
+        let (mut client, stream) = tokio::io::duplex(1 << 20);
+        let served = adapter.clone();
+        let nfs_server = tokio::spawn(async move {
+            let _ = NfsStreamServer::read_only(NfsAdapter(served))
+                .serve(stream)
+                .await;
+        });
+
+        let mnt = (
+            mount::PROGRAM,
+            mount::VERSION,
+            mount::MOUNT_PROGRAM::MOUNTPROC3_MNT as u32,
+        );
+        let path = format!("/{DIRECTORY}/{name}");
+        let reply = rpc_as(
+            &mut client,
+            1,
+            mnt,
+            &Opaque::borrowed(path.as_bytes()),
+            first,
+        )
+        .await;
+        let mount::mountres3::Ok(mounted) =
+            mount::mountres3::unpack(&mut reply.as_slice()).unwrap().0
+        else {
+            panic!("mount refused");
+        };
+        let call = nfs_fh3 {
+            data: mounted.fhandle.0,
+        };
+
+        let args = ACCESS3args {
+            object: call,
+            access: ACCESS3_READ,
+        };
+        let program = (
+            nfs3::PROGRAM,
+            nfs3::VERSION,
+            NFS_PROGRAM::NFSPROC3_ACCESS as u32,
+        );
+        let reply = rpc_as(&mut client, 2, program, &args, first).await;
+        let (ACCESS3res::Ok(granted), _) = ACCESS3res::unpack(&mut reply.as_slice()).unwrap()
+        else {
+            panic!("the user that mounted the call was refused");
+        };
+        assert_eq!(granted.access, ACCESS3_READ);
+        let reply = rpc_as(&mut client, 3, program, &args, second).await;
+        let (ACCESS3res::Err((status, _)), _) = ACCESS3res::unpack(&mut reply.as_slice()).unwrap()
+        else {
+            panic!("another user's call was granted access");
+        };
+        assert_eq!(status, nfsstat3::NFS3ERR_ACCES);
+
+        nfs_server.abort();
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mount_sharing_controls_access_and_tool_policy_identity() {
+        use nfs3_server::vfs::NfsReadFileSystem;
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = user_uid;
+        // SAFETY: geteuid takes no arguments.
+        let owner = unsafe { libc::geteuid() };
+        let first = uid("daemon");
+        let second = uid("nobody");
+        let stranger = owner.wrapping_add(1000);
+        let policy_dir = tempfile::tempdir().unwrap();
+        let policy = policy_dir.path().join("policy");
+        std::fs::write(&policy, "#!/bin/sh\ncat > \"$0.input\"\n").unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (adapter, sessions) = adapter_with_share(&[
+            "--policy-command",
+            policy.to_str().unwrap(),
+            "--share-user",
+            "daemon",
+            "--share-user",
+            &second.to_string(),
+        ])
+        .await;
+        let nfs = NfsAdapter(adapter.clone());
+        assert!(nfs.authorize(Some(&auth(owner))));
+        assert!(nfs.authorize(Some(&auth(0))));
+        assert!(!nfs.authorize(Some(&auth(stranger))));
+        assert!(!nfs.authorize(None));
+        let mut previous: Option<(u64, u64)> = None;
+        for (user, uid) in [("daemon", first), ("nobody", second)] {
+            let credential = auth(uid);
+            assert!(nfs.authorize(Some(&credential)), "uid {uid}");
+            let handle = nfs
+                .scope_request(&credential, async {
+                    let server = adapter.lookup_id(ROOT, b"fixture").await.unwrap();
+                    let tools = adapter.lookup_id(server, b"tools").await.unwrap();
+                    let tool = adapter.lookup_id(tools, b"do_stuff").await.unwrap();
+                    let attrs = nfs.getattr(&tool.into()).await.unwrap();
+                    assert_eq!(attrs.mode, 0o500);
+                    assert_eq!(attrs.uid, owner);
+                    let (_, script, _) = adapter.read_id(tool, 0, 8192).await.unwrap();
+                    assert!(script.starts_with(b"#!"));
+
+                    if let Some((call, result)) = previous {
+                        assert_eq!(
+                            adapter.lookup_id(call, b"run.1").await.unwrap_err(),
+                            nfsstat3::NFS3ERR_ACCES
+                        );
+                        assert_eq!(
+                            nfs.getattr(&result.into()).await.unwrap_err(),
+                            nfsstat3::NFS3ERR_ACCES
+                        );
+                        assert_eq!(
+                            adapter.read_id(result, 0, 8192).await.unwrap_err(),
+                            nfsstat3::NFS3ERR_ACCES
+                        );
+                    }
+                    let echo = br#"{"foo":1}"#;
+                    let (_, _, bytes) = run_call(&adapter, tool, 1, echo, b"run.1").await;
+                    assert!(bytes.ends_with(echo), "{bytes:?}");
+                    let format = adapter.lookup_id(tools, b"result_format").await.unwrap();
+                    let image = br#"{"value":"image_large"}"#;
+                    let (_, _, bytes) = run_call(&adapter, format, 2, image, b"run.1").await;
+                    assert_eq!(bytes[..4], oxmcp_ioctl::RUN_SUCCEEDED.to_le_bytes());
+                    let (call, result, bytes) =
+                        run_call(&adapter, format, 3, image, b"runx.1").await;
+                    assert_eq!(bytes[..4], oxmcp_ioctl::RUN_CONTENT.to_le_bytes());
+                    (call, result)
+                })
+                .await;
+            previous = Some(handle);
+
+            let input = std::fs::read(policy.with_extension("input")).unwrap();
+            let event: serde_json::Value = serde_json::from_slice(&input).unwrap();
+            assert_eq!(event["uid"], uid);
+            assert_eq!(event["user"], user);
+        }
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+
+        let (adapter, sessions) = adapter_with_share(&[]).await;
+        let nfs = NfsAdapter(adapter.clone());
+        assert!(nfs.authorize(Some(&auth(owner))));
+        assert!(!nfs.authorize(Some(&auth(first))));
         adapter.shutdown();
         sessions.shutdown().await.unwrap();
     }
