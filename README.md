@@ -67,7 +67,7 @@ That is about 60x fewer tokens than a client that loads every schema up front. A
 
 ## Features
 
-- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; `--spill=false` prints it whole; `--pretty` indents JSON output.
+- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; Image and audio data in a result is saved to files and the printed JSON carries their path and size. `--spill=false` prints a result whole; `--pretty` indents JSON output. A tool error that holds only text prints that text on stderr.
 - **Resources and skills are files.** `cat`, `grep` and your editor read them. `~/mcp/search 'streaming'` finds tools and resources by name or description.
 - **Many servers, one mount.** `--server NAME URI` gives each server its own directory. HTTP and `stdio://` servers mix freely.
 - **Three bearer-token sources.** A file that is re-read on every request, so a rotated token needs no remount; a program; or an environment variable.
@@ -177,6 +177,29 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/run.oxmcp.mount.plist
 
 Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details: [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md), [macOS](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md), [Windows](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
 
+## Load stdio instructions on demand
+
+On macOS and Linux, a client that defers tool schemas can start a local server through
+`oxmcp defer SHA256 REMINDER -- PROGRAM [ARG ...]`. Review the server's instructions
+and use the lowercase SHA-256 of the exact decoded UTF-8 text, including trailing
+newlines. Put essential safety constraints in the quoted reminder. Both arguments
+are public process metadata. Keep secrets out of them.
+
+For a matching `initialize` or `server/discover` response with tool support, the client
+sees the reminder and a request to read `oxmcp_guide` first. That read-only tool returns
+the original text from memory without calling the server. Put this command outside
+a lazy launcher to keep its cached discovery path. A changed or missing guide passes
+through unchanged. The name `oxmcp_guide` is reserved while deferral is active.
+A collision stops the connection with a diagnostic. If the server stops reading
+and a write to its input pipe makes no progress for five seconds, the relay stops
+the server. This timeout does not limit how long a tool can take to respond.
+
+This mode starts the specified program directly. It does not mount a filesystem,
+apply mount policy or enforce that the client reads the guide. Use it only for
+trusted local launch commands and clients with access to the guide. Keep ordinary
+launch settings for clients that already trim instructions or require them up front.
+To revert, restore the original program and arguments and reconnect the client.
+
 ## Mount options
 
 `oxmcp mount --help` prints the full list. The main options:
@@ -186,8 +209,8 @@ Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details:
 | `--server NAME URI` | Mounts several servers in one mount; each gets a directory `NAME/`. |
 | `--command PROGRAM [ARGS...]` | Starts a local server for a `stdio://` URI in the named form. The single-server form is `stdio:// MOUNTPOINT -- PROGRAM [ARGS...]`. |
 | `--resource URI` | Mounts a concrete resource from a template or an unlisted URI. |
-| `--request-timeout SECONDS` | Deadline for each resource read and tool call. Default 5, at most 3600. Also settable per named server. |
-| `--cache-dir DIR` | Stores each server's catalog under DIR; a server that fails to start is mounted from its cache. Without it the mount uses the operating system's cache directory. |
+| `--request-timeout SECONDS` | Deadline for each resource read and tool call, including the wait for a server to start on its first use. Default 5, at most 3600. Also settable per named server. |
+| `--cache-dir DIR` | Stores each server's catalog under DIR. A server with a cached catalog mounts from it without starting and starts on its first tool call or resource read. Without it the mount uses the operating system's cache directory. |
 | `--bearer-token-file PATH` | Reads an HTTP server's token from a private file on every request (Linux, macOS). |
 | `--bearer-token-command PROGRAM` | Gets the token from a program, refreshed on expiry and after HTTP 401. |
 | `--bearer-token-env VAR` | Reads the token from an environment variable (named form). Without any token option, a single server uses `OXMCP_BEARER_TOKEN`. |
@@ -215,7 +238,6 @@ Planned, not in the current release. Each item is an open issue.
 - [Mount the healthy servers when one fails to start](https://github.com/anatolykoptev/oxmcp/issues/26)
 - [Start servers on first call and cache the catalog](https://github.com/anatolykoptev/oxmcp/issues/27)
 - [Ranked multi-word search with descriptions and a shorter `--help`](https://github.com/anatolykoptev/oxmcp/issues/28)
-- [Spill large and binary tool results to files](https://github.com/anatolykoptev/oxmcp/issues/29)
 - [Follow `tools/list_changed` without a remount](https://github.com/anatolykoptev/oxmcp/issues/30)
 - [OAuth for remote servers and import of server definitions from client config](https://github.com/anatolykoptev/oxmcp/issues/32)
 
@@ -227,6 +249,7 @@ The [issue list](https://github.com/anatolykoptev/oxmcp/issues?q=is%3Aissue+is%3
 - [macOS](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md): the NFS design, limits and tool calls.
 - [Windows](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md): WinFsp mount, naming, limits.
 - [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md): token sources, filters, the call policy, what is not confined.
+- [Import preview](https://github.com/anatolykoptev/oxmcp/blob/main/docs/import.md): what `oxmcp import claude-code` prints for a Claude Code config file.
 - [Changes from upstream](https://github.com/anatolykoptev/oxmcp/blob/main/docs/changes-from-upstream.md) and [Licenses](https://github.com/anatolykoptev/oxmcp/blob/main/docs/licenses.md).
 - [Contributing](https://github.com/anatolykoptev/oxmcp/blob/main/CONTRIBUTING.md) and the [full index](https://github.com/anatolykoptev/oxmcp/blob/main/docs/INDEX.md).
 

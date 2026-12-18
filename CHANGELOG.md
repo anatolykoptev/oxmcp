@@ -2,6 +2,36 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.4.4](https://github.com/anatolykoptev/oxmcp/compare/v0.4.3...v0.4.4) (2026-12-16)
+
+
+### Added
+
+* **ioctl:** save image and audio blocks to files and print text-only tool errors as text ([#29](https://github.com/anatolykoptev/oxmcp/issues/29)) ([#91](https://github.com/anatolykoptev/oxmcp/issues/91)) ([22ffe7e](https://github.com/anatolykoptev/oxmcp/commit/22ffe7e976a5b7c7550a79f76d0e382080c1f945))
+* serve reviewed stdio instructions on demand ([#97](https://github.com/anatolykoptev/oxmcp/issues/97)) ([d0878e0](https://github.com/anatolykoptev/oxmcp/commit/d0878e07630f266d1baec8417aa4971380ffb175))
+* **vfs:** check cached catalogs after the first connection ([#94](https://github.com/anatolykoptev/oxmcp/issues/94)) ([bd39d42](https://github.com/anatolykoptev/oxmcp/commit/bd39d42247c6d4d7129f1c2b310ed12a5bc975fd))
+
+## [0.4.3](https://github.com/anatolykoptev/oxmcp/compare/v0.4.2...v0.4.3) (2026-12-16)
+
+
+### Added
+
+* **oxmcp:** preview Claude Code server definitions without starting them ([#93](https://github.com/anatolykoptev/oxmcp/issues/93)) ([a4d6e5a](https://github.com/anatolykoptev/oxmcp/commit/a4d6e5a935436c36ad37dd3a79325b01fc2a61db))
+* **vfs:** a supervisor that starts a server on demand ([#27](https://github.com/anatolykoptev/oxmcp/issues/27)) ([#84](https://github.com/anatolykoptev/oxmcp/issues/84)) ([c6539f8](https://github.com/anatolykoptev/oxmcp/commit/c6539f8d5adbf008771d8912c101d597e1bf8467))
+* **vfs:** mount a failed server from its catalog cache ([#27](https://github.com/anatolykoptev/oxmcp/issues/27)) ([#78](https://github.com/anatolykoptev/oxmcp/issues/78)) ([872f822](https://github.com/anatolykoptev/oxmcp/commit/872f822d15cc127fb083bd9be433ae26504635a6))
+* **vfs:** start cached servers on first use ([#92](https://github.com/anatolykoptev/oxmcp/issues/92)) ([73eb95d](https://github.com/anatolykoptev/oxmcp/commit/73eb95de8401f411799c9068825ab69f39e4f3e5))
+
+
+### Fixed
+
+* **vfs:** a cancelled startup is a distinct error and is not reported as a failure ([#80](https://github.com/anatolykoptev/oxmcp/issues/80)) ([#86](https://github.com/anatolykoptev/oxmcp/issues/86)) ([891013a](https://github.com/anatolykoptev/oxmcp/commit/891013afe952af0d35989546610de1c9aab26933))
+
+
+### Changed
+
+* **mcp:** one page-admission function for live and replayed listings; record a page without a second copy ([#63](https://github.com/anatolykoptev/oxmcp/issues/63)) ([#85](https://github.com/anatolykoptev/oxmcp/issues/85)) ([b5ff1ef](https://github.com/anatolykoptev/oxmcp/commit/b5ff1ef9c2c5c17ad6bcacb1c7190d3d640e9c17))
+* **tool:** define the reserved local options once ([#67](https://github.com/anatolykoptev/oxmcp/issues/67)) ([40f7c29](https://github.com/anatolykoptev/oxmcp/commit/40f7c29cf73c2d1e3851af24ec9234f885bfbff2))
+
 ## [0.4.2](https://github.com/anatolykoptev/oxmcp/compare/v0.4.1...v0.4.2) (2026-12-11)
 
 

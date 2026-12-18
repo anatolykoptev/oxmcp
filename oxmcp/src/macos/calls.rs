@@ -178,6 +178,7 @@ impl Calls {
             return self.wait(&session).await.map(|()| ACK_ID);
         }
 
+        let extended = matches!(command, Command::RunExt(_));
         let mut state = session.state.lock().unwrap();
         if state.closed {
             return Err(NFS3ERR_STALE);
@@ -190,7 +191,7 @@ impl Calls {
                     .map_err(protocol_error)?;
                 Ok(ACK_ID)
             }
-            Command::Run(chunks) => {
+            Command::Run(chunks) | Command::RunExt(chunks) => {
                 // Skip slot allocation for a retransmission of an already sealed call.
                 if state.cancel.is_some() || state.call.packet().is_some() {
                     state
@@ -217,11 +218,14 @@ impl Calls {
                 let vfs = vfs.clone();
                 let view = view.clone();
                 let budget = self.budget.clone();
-                let caller = super::nfs::request_caller();
+                let origin = Origin {
+                    caller: super::nfs::request_caller(),
+                    extended,
+                };
                 tokio::spawn(async move {
                     let _slot = slot;
                     let packet =
-                        invoke(vfs, view, session.ino, input, budget, cancelled, caller).await;
+                        invoke(vfs, view, session.ino, input, budget, cancelled, origin).await;
                     let mut state = session.state.lock().unwrap();
                     state.cancel.take();
                     if !state.closed {
@@ -303,6 +307,11 @@ impl Calls {
     }
 }
 
+struct Origin {
+    caller: Option<oxmcp_vfs::Caller>,
+    extended: bool,
+}
+
 async fn invoke(
     vfs: Arc<Vfs>,
     view: Arc<View>,
@@ -310,7 +319,7 @@ async fn invoke(
     input: Arguments,
     budget: ByteBudget,
     mut cancelled: oneshot::Receiver<()>,
-    caller: Option<oxmcp_vfs::Caller>,
+    origin: Origin,
 ) -> Packet {
     let parse_budget = budget.clone();
     let ParsedArguments {
@@ -338,13 +347,13 @@ async fn invoke(
             cancelled,
             reservation,
             OutputBuffer::new(budget),
-            caller,
+            origin.caller,
         )
         .await;
     vfs.release(ino, fh);
     result.map_or_else(
         |_| Packet::error(UNAVAILABLE),
-        |(writer, status)| writer.finish(status),
+        |(writer, status)| writer.finish(status, origin.extended),
     )
 }
 

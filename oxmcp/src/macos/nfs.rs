@@ -1067,6 +1067,30 @@ mod tests {
         (Arc::new(Adapter::new(vfs, share_users).unwrap()), sessions)
     }
 
+    async fn run_call(
+        adapter: &Adapter,
+        tool: u64,
+        nonce: u128,
+        arguments: &[u8],
+        run: &[u8],
+    ) -> (u64, u64, Vec<u8>) {
+        let name = OpenName { tool, nonce }.encode();
+        let call = adapter
+            .lookup_id(DIRECTORY_ID, name.as_bytes())
+            .await
+            .unwrap();
+        let input = Command::Input(0, arguments.to_vec()).encode();
+        assert_eq!(
+            adapter.lookup_id(call, input.as_bytes()).await.unwrap(),
+            ACK_ID
+        );
+        assert_eq!(adapter.lookup_id(call, run).await.unwrap(), ACK_ID);
+        assert_eq!(adapter.lookup_id(call, b"wait.0").await.unwrap(), ACK_ID);
+        let result = adapter.lookup_id(call, b"result").await.unwrap();
+        let (_, bytes, _) = adapter.read_id(result, 0, 8192).await.unwrap();
+        (call, result, bytes)
+    }
+
     #[tokio::test]
     async fn mount_sharing_controls_access_and_tool_policy_identity() {
         use nfs3_server::vfs::NfsReadFileSystem;
@@ -1108,7 +1132,7 @@ mod tests {
         assert!(nfs.authorize(Some(&auth(0))));
         assert!(!nfs.authorize(Some(&auth(stranger))));
         assert!(!nfs.authorize(None));
-        let mut previous = None;
+        let mut previous: Option<(u64, u64)> = None;
         for (user, uid) in [("daemon", first), ("nobody", second)] {
             let credential = auth(uid);
             assert!(nfs.authorize(Some(&credential)), "uid {uid}");
@@ -1123,28 +1147,31 @@ mod tests {
                     let (_, script, _) = adapter.read_id(tool, 0, 8192).await.unwrap();
                     assert!(script.starts_with(b"#!"));
 
-                    if let Some(previous) = previous {
+                    if let Some((call, result)) = previous {
                         assert_eq!(
-                            adapter.lookup_id(previous, b"run.1").await.unwrap_err(),
+                            adapter.lookup_id(call, b"run.1").await.unwrap_err(),
+                            nfsstat3::NFS3ERR_ACCES
+                        );
+                        assert_eq!(
+                            nfs.getattr(&result.into()).await.unwrap_err(),
+                            nfsstat3::NFS3ERR_ACCES
+                        );
+                        assert_eq!(
+                            adapter.read_id(result, 0, 8192).await.unwrap_err(),
                             nfsstat3::NFS3ERR_ACCES
                         );
                     }
-                    let name = OpenName { tool, nonce: 1 }.encode();
-                    let call = adapter
-                        .lookup_id(DIRECTORY_ID, name.as_bytes())
-                        .await
-                        .unwrap();
-                    let input = Command::Input(0, br#"{"foo":1}"#.to_vec()).encode();
-                    assert_eq!(
-                        adapter.lookup_id(call, input.as_bytes()).await.unwrap(),
-                        ACK_ID
-                    );
-                    assert_eq!(adapter.lookup_id(call, b"run.1").await.unwrap(), ACK_ID);
-                    assert_eq!(adapter.lookup_id(call, b"wait.0").await.unwrap(), ACK_ID);
-                    let result = adapter.lookup_id(call, b"result").await.unwrap();
-                    let (_, bytes, _) = adapter.read_id(result, 0, 8192).await.unwrap();
-                    assert!(bytes.ends_with(br#"{"foo":1}"#), "{bytes:?}");
-                    call
+                    let echo = br#"{"foo":1}"#;
+                    let (_, _, bytes) = run_call(&adapter, tool, 1, echo, b"run.1").await;
+                    assert!(bytes.ends_with(echo), "{bytes:?}");
+                    let format = adapter.lookup_id(tools, b"result_format").await.unwrap();
+                    let image = br#"{"value":"image_large"}"#;
+                    let (_, _, bytes) = run_call(&adapter, format, 2, image, b"run.1").await;
+                    assert_eq!(bytes[..4], oxmcp_ioctl::RUN_SUCCEEDED.to_le_bytes());
+                    let (call, result, bytes) =
+                        run_call(&adapter, format, 3, image, b"runx.1").await;
+                    assert_eq!(bytes[..4], oxmcp_ioctl::RUN_CONTENT.to_le_bytes());
+                    (call, result)
                 })
                 .await;
             previous = Some(handle);

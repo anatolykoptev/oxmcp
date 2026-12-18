@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -6,12 +7,13 @@ use std::path::Path;
 use std::ptr;
 
 use anyhow::{Context, Result, ensure};
+use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use super::{APPEND, DESCRIBE, MAX_WAIT_MS, NEXT, RUN, WAIT};
+use super::{APPEND, DESCRIBE, MAX_WAIT_MS, NEXT, RUN, RUN_EXT, WAIT};
+use crate::FRAME;
 use crate::protocol::{PAYLOAD, frame, payload};
-use crate::{FRAME, RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT};
 
 /// Windows client using one read-only handle for descriptor and invocation.
 pub struct Client(File);
@@ -85,8 +87,14 @@ impl Client {
                 .context("appending tool arguments")?;
         }
         let mut status = [0; 4];
-        self.control(RUN, &[], &mut status)
-            .context("invoking mounted tool")?;
+        // A daemon without the extended statuses rejects the code before it runs anything.
+        match self.control(RUN_EXT, &[], &mut status) {
+            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_FUNCTION as i32) => {
+                self.control(RUN, &[], &mut status)
+            }
+            result => result,
+        }
+        .context("invoking mounted tool")?;
         while i32::from_le_bytes(status) == 0 {
             self.control(WAIT, &MAX_WAIT_MS.to_le_bytes(), &mut status)
                 .context("waiting for mounted tool")?;
@@ -96,7 +104,7 @@ impl Client {
         }
         let status = i32::from_le_bytes(status);
         ensure!(
-            matches!(status, RUN_SUCCEEDED | RUN_FAILED | RUN_TEXT),
+            crate::protocol::is_final_status(status),
             "invalid tool status {status}"
         );
         let bytes = self

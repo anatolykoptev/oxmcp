@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::future::ready;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
 use reqwest::header::{
@@ -85,6 +86,22 @@ pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
     token_source: Option<Arc<TokenSource>>,
+    refused: Arc<AtomicBool>,
+}
+
+// The SDK wraps a failed request into text, so the cause is read here, where the whole chain is.
+fn connection_refused(error: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(source) = cause {
+        if source
+            .downcast_ref::<io::Error>()
+            .is_some_and(|source| source.kind() == io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        cause = source.source();
+    }
+    false
 }
 
 impl BoundedHttpClient {
@@ -97,12 +114,27 @@ impl BoundedHttpClient {
                 .build()?,
             catalog: Arc::default(),
             token_source: token_source.map(Arc::new),
+            refused: Arc::default(),
+        })
+    }
+
+    /// Set once a request of this client found nothing listening at the server's address.
+    pub(crate) fn refusal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.refused)
+    }
+
+    async fn dispatch(&self, request: RequestBuilder) -> Result<Response, HttpError> {
+        request.send().await.map_err(|error| {
+            if connection_refused(&error) {
+                self.refused.store(true, Ordering::Relaxed);
+            }
+            error.into()
         })
     }
 
     async fn send(&self, request: RequestBuilder) -> Result<(Response, Secret), HttpError> {
         let command = match self.token_source.as_deref() {
-            None => return Ok((request.send().await?, None)),
+            None => return Ok((self.dispatch(request).await?, None)),
             #[cfg(unix)]
             Some(TokenSource::File(file)) => {
                 // Read per request: a rotated token needs no remount, and a 401 needs no
@@ -110,7 +142,7 @@ impl BoundedHttpClient {
                 let token = file
                     .read()
                     .map_err(|error| HttpError::Io(io::Error::other(format!("{error:#}"))))?;
-                let response = request.bearer_auth(token.as_str()).send().await?;
+                let response = self.dispatch(request.bearer_auth(token.as_str())).await?;
                 return Ok((response, Some(token)));
             }
             Some(TokenSource::Command(command)) => command,
@@ -120,7 +152,7 @@ impl BoundedHttpClient {
         })?;
         let credential_error = |error| HttpError::Io(io::Error::other(format!("{error:#}")));
         let token = command.token().await.map_err(credential_error)?;
-        let response = request.bearer_auth(&*token).send().await?;
+        let response = self.dispatch(request.bearer_auth(&*token)).await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok((response, Some(Zeroizing::new(token.to_string()))));
         }
@@ -131,7 +163,7 @@ impl BoundedHttpClient {
             .after_rejection(&token)
             .await
             .map_err(credential_error)?;
-        let response = retry.bearer_auth(&*token).send().await?;
+        let response = self.dispatch(retry.bearer_auth(&*token)).await?;
         Ok((response, Some(Zeroizing::new(token.to_string()))))
     }
 
@@ -652,6 +684,26 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_connection_sets_the_refusal() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = BoundedHttpClient::new(None).unwrap();
+        let refused = client.refusal();
+        let url = format!("http://{address}/mcp");
+
+        // A failed connect must end the test even if the listener never accepts a socket.
+        tokio::join!(
+            async { client.send(client.client.get(&url)).await.unwrap() },
+            serve_response(&listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert!(!refused.load(Ordering::Relaxed));
+
+        drop(listener);
+        let error = client.send(client.client.get(url)).await.err().unwrap();
+        assert!(refused.load(Ordering::Relaxed), "{error:?}");
     }
 
     #[tokio::test]

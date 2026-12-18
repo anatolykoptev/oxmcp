@@ -61,6 +61,8 @@ impl OpenName {
 pub enum Command {
     Input(u32, Vec<u8>),
     Run(u32),
+    /// Run for a caller that understands RUN_CONTENT. A daemon without it finds no such name.
+    RunExt(u32),
     Wait(u64),
     Result,
     Close,
@@ -71,6 +73,7 @@ impl Command {
         match self {
             Self::Input(index, bytes) => format!("{index}.{}", URL_SAFE_NO_PAD.encode(bytes)),
             Self::Run(chunks) => format!("run.{chunks}"),
+            Self::RunExt(chunks) => format!("runx.{chunks}"),
             Self::Wait(index) => format!("wait.{index}"),
             Self::Result => "result".into(),
             Self::Close => "close".into(),
@@ -83,6 +86,7 @@ impl Command {
             "close" => Some(Self::Close),
             name => match name.split_once('.')? {
                 ("run", chunks) => Some(Self::Run(decimal(chunks)?)),
+                ("runx", chunks) => Some(Self::RunExt(decimal(chunks)?)),
                 ("wait", index) => Some(Self::Wait(decimal(index)?)),
                 (index, chunk) if !chunk.is_empty() && chunk.len() <= CHUNK_BYTES * 4 / 3 => {
                     let bytes = URL_SAFE_NO_PAD.decode(chunk).ok()?;
@@ -314,10 +318,10 @@ impl OutputBuffer {
         }
     }
 
-    pub fn finish(self, result: Result<ToolStatus, serde_json::Error>) -> Packet {
+    pub fn finish(self, result: Result<ToolStatus, serde_json::Error>, extended: bool) -> Packet {
         match result {
             Ok(status) => Packet {
-                status: status_code(status).to_le_bytes(),
+                status: status_code(status, extended).to_le_bytes(),
                 bytes: OutputBytes::Buffered(self),
             },
             Err(_) if self.exhausted => Packet::error(OUTPUT_LIMIT),
@@ -606,8 +610,11 @@ mod tests {
         let chunk = Command::Input(u32::MAX, (0..CHUNK_BYTES as u8).collect());
         assert!(chunk.encode().len() <= 255);
         assert_eq!(Command::parse(&chunk.encode()), Some(chunk));
+        assert_eq!(Command::RunExt(3).encode(), "runx.3");
+        assert_eq!(Command::parse("runx.3"), Some(Command::RunExt(3)));
+        assert_eq!(Command::parse("run.3"), Some(Command::Run(3)));
         for invalid in [
-            ".", "..", "00.YQ", "0.", "0.YQ=", "0.YR", "run.-1", "wait.+1", "close.0",
+            ".", "..", "00.YQ", "0.", "0.YQ=", "0.YR", "run.-1", "runx.+1", "wait.+1", "close.0",
         ] {
             assert_eq!(Command::parse(invalid), None);
         }
@@ -697,13 +704,28 @@ mod tests {
     }
 
     #[test]
+    fn only_an_extended_call_is_told_a_result_is_a_content_array() {
+        for (status, extended, expected) in [
+            (ToolStatus::Content, true, crate::RUN_CONTENT),
+            (ToolStatus::Content, false, crate::RUN_SUCCEEDED),
+            (ToolStatus::Json, true, crate::RUN_SUCCEEDED),
+        ] {
+            let mut writer = OutputBuffer::new(ByteBudget::default());
+            let result = serde_json::to_writer(&mut writer, &[0]).map(|()| status);
+            let packet = writer.finish(result, extended);
+            assert_eq!(packet.read(0, 4), expected.to_le_bytes());
+            assert_eq!(packet.read(4, u32::MAX), b"[0]");
+        }
+    }
+
+    #[test]
     fn serialization_reserves_each_block_and_the_packet_keeps_them() {
         let value = "x".repeat(OUTPUT_CHUNK);
         let budget = ByteBudget::with_byte_limit(2 * OUTPUT_CHUNK);
         let held = budget.reserve(1).unwrap();
         let mut writer = OutputBuffer::new(budget.clone());
         let result = serde_json::to_writer(&mut writer, &value).map(|()| ToolStatus::Text);
-        let packet = writer.finish(result);
+        let packet = writer.finish(result, false);
         assert_eq!(packet.read(0, 4), RUN_FAILED.to_le_bytes());
         assert_eq!(packet.read(4, u32::MAX), OUTPUT_LIMIT);
         drop(held);
@@ -711,7 +733,7 @@ mod tests {
 
         let mut writer = OutputBuffer::new(budget.clone());
         let result = serde_json::to_writer(&mut writer, &value).map(|()| ToolStatus::Text);
-        let packet = writer.finish(result);
+        let packet = writer.finish(result, false);
         assert_eq!(packet.read(0, 4), crate::RUN_TEXT.to_le_bytes());
         assert_eq!(packet.read(4 + OUTPUT_CHUNK as u64 - 2, 4), b"xxx\"");
         assert!(budget.reserve(1).is_err());

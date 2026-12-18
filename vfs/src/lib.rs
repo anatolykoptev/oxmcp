@@ -14,6 +14,7 @@ mod search;
 mod session;
 mod share;
 mod stdio;
+mod supervisor;
 #[cfg(unix)]
 mod token;
 mod tool;
@@ -38,9 +39,14 @@ use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node};
 
 pub use live::View;
+pub use mcp::{is_sha256_hex, matches_response_id};
 pub use search::{run as search_script, run_index as search_index};
-pub use session::{Server, Sessions, apply_default_cache_dir, parse_mount, take_token_env};
+pub use session::{
+    BearerRefusal, SERVER_FLAG, Server, Sessions, apply_default_cache_dir, bearer_refusal,
+    parse_mount, take_token_env,
+};
 pub use share::{Caller, ShareUsers, user_name};
+pub use stdio::SHUTDOWN_GRACE;
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;
@@ -51,9 +57,9 @@ pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
 /// The option text every mount adapter prints under its own synopsis: one copy, so the
 /// adapters cannot drift apart.
 pub const MOUNT_OPTIONS_HELP: &str = "\
---cache-dir DIR stores each server's catalog under DIR and mounts a server that fails to
-start from its cached catalog. Without it, the mount uses the operating system's cache
-directory.
+--cache-dir DIR stores each server's catalog under DIR. A server with a cached catalog
+mounts from it without starting and starts on its first tool call or resource read. Without
+the option, the mount uses the operating system's cache directory.
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds, at most
 3600). Within a named server's options it overrides the mount default for that server.
 --tool-timeout is a deprecated alias of --request-timeout.
@@ -262,9 +268,12 @@ impl AsRef<[u8]> for ReadBytes {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolStatus {
+    /// Structured content, which can hold any JSON value.
     Json,
     Error,
     Text,
+    /// The `content` array of an MCP result.
+    Content,
 }
 
 pub struct ToolOutput {
@@ -355,11 +364,6 @@ impl Handles {
     }
 }
 
-struct Backend {
-    client: mcp::Client,
-    cache: Cache,
-}
-
 struct InvalidateAfterTool<'a>(&'a Cache);
 
 impl Drop for InvalidateAfterTool<'_> {
@@ -371,9 +375,9 @@ impl Drop for InvalidateAfterTool<'_> {
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
 pub struct Vfs {
     view: Arc<View>,
-    backends: Vec<Option<Backend>>,
+    supervisors: Vec<Arc<supervisor::Supervisor<session::Live>>>,
     request_timeouts: Vec<Duration>,
-    status: Vec<session::ServerStatus>,
+    names: Vec<Option<String>>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
@@ -433,26 +437,16 @@ impl Vfs {
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
         let policy = session::command_policy(&servers);
-        let Some((tree, sessions, status)) =
+        let Some((tree, sessions, names)) =
             session::start_servers(servers, options.naming, options.tools, stop).await?
         else {
             return Ok(None);
         };
-        let backends = sessions
-            .0
-            .iter()
-            .map(|service| {
-                service.as_ref().map(|service| Backend {
-                    client: service.peer().clone(),
-                    cache: service.service().clone(),
-                })
-            })
-            .collect();
         let vfs = Self {
             view: Arc::new(View::new(tree)),
-            backends,
+            supervisors: sessions.0.clone(),
             request_timeouts: timeouts,
-            status,
+            names,
             handles: Mutex::default(),
             open_budget,
             policy,
@@ -462,19 +456,35 @@ impl Vfs {
         Ok(Some((Arc::new(vfs), sessions)))
     }
 
-    fn backend(&self, server: usize) -> Option<&Backend> {
-        self.backends[server].as_ref()
+    /// Leases the server's link within its request timeout and returns what is left of that
+    /// timeout for the request. A waiter that runs out of time drops its lease future; the
+    /// start it waited on goes on for the other callers.
+    async fn lease(
+        &self,
+        server: usize,
+    ) -> Result<(supervisor::Lease<session::Live>, Duration), String> {
+        let timeout = self.request_timeouts[server];
+        let expired =
+            || format!("request timed out after {timeout:?} while the server was starting");
+        let started = tokio::time::Instant::now();
+        let lease = tokio::time::timeout(timeout, self.supervisors[server].lease())
+            .await
+            .map_err(|_| expired())?
+            .map_err(|not_running| not_running.to_string())?;
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(expired());
+        }
+        Ok((lease, left))
     }
 
-    // The text a cached mount reports where a server that failed at startup
-    // would answer: the first line of its failed status detail.
-    fn server_not_running(&self, server: usize) -> String {
-        let detail = self.status[server]
-            .outcome
-            .as_ref()
-            .err()
-            .and_then(|detail| detail.lines().next());
-        format!("server not running: {}", detail.unwrap_or(""))
+    fn status_bytes(&self) -> Vec<u8> {
+        session::render_status(
+            self.names
+                .iter()
+                .zip(&self.supervisors)
+                .map(|(name, supervisor)| (name.as_deref(), supervisor.snapshot())),
+        )
     }
 
     /// The catalog as of now. An adapter takes it once per kernel request.
@@ -530,7 +540,7 @@ impl Vfs {
                     })
                     .unwrap_or_else(|| {
                         let size = match node.entry.kind {
-                            Kind::Status => session::render_status(&self.status).len() as u64,
+                            Kind::Status => self.status_bytes().len() as u64,
                             _ => node.entry.size,
                         };
                         (size, self.mounted)
@@ -570,7 +580,7 @@ impl Vfs {
             Kind::Tool(tool) => (tool.executable.image.clone(), None),
             Kind::Search(executable) => (executable.image.clone(), None),
             Kind::Status => {
-                let bytes = session::render_status(&self.status);
+                let bytes = self.status_bytes();
                 let digest = Sha256::digest(&bytes).into();
                 (
                     bytes.into(),
@@ -578,18 +588,16 @@ impl Vfs {
                 )
             }
             Kind::Resource(resource) => {
-                let Some(backend) = self.backend(node.server) else {
-                    let message = self.server_not_running(node.server);
-                    report(format_args!("{message}"));
-                    return Err(FsError::Io);
+                let (lease, budget) = match self.lease(node.server).await {
+                    Ok(leased) => leased,
+                    Err(error) => {
+                        report(format_args!("{error}"));
+                        return Err(FsError::Io);
+                    }
                 };
-                let data = backend
-                    .cache
-                    .read(
-                        &backend.client,
-                        resource,
-                        self.request_timeouts[node.server],
-                    )
+                let data = lease
+                    .cache()
+                    .read(lease.client(), resource, budget)
                     .await
                     .map_err(|e| {
                         report(format_args!("resources/read: {e:#}"));
@@ -860,38 +868,45 @@ impl Vfs {
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
-        let Some(backend) = self.backend(node.server) else {
-            let message = self.server_not_running(node.server);
-            let status = mcp::write_call_error(&mut writer, message).map(|()| ToolStatus::Error);
-            return Ok(Ok((writer, status)));
+        let closed = async {
+            if let Some(cancelled) = &mut cancelled {
+                let _ = cancelled.await;
+            } else {
+                std::future::pending().await
+            }
         };
-        if let Some(policy) = &self.policy {
-            let closed = async {
-                if let Some(cancelled) = &mut cancelled {
-                    let _ = cancelled.await;
-                } else {
-                    std::future::pending().await
-                }
-            };
-            let error = tokio::select! {
-                biased;
-                _ = closed => Some("tool handle closed".to_owned()),
-                result = policy.check(node.server, &tool.name, &arguments, caller.as_ref()) => {
-                    result.err().map(|reason| format!("denied by policy: {reason}"))
-                }
-            };
-            if let Some(error) = error {
+        // The policy decides before the server is started, and a closed handle ends the wait for
+        // a start without cancelling it: the start is shared with every other caller.
+        let acquired = async {
+            if let Some(policy) = &self.policy
+                && let Err(reason) = policy
+                    .check(node.server, &tool.name, &arguments, caller.as_ref())
+                    .await
+            {
+                return Err(format!("denied by policy: {reason}"));
+            }
+            self.lease(node.server).await
+        };
+        let acquired = tokio::select! {
+            biased;
+            _ = closed => Err("tool handle closed".to_owned()),
+            acquired = acquired => acquired,
+        };
+        let lease = match acquired {
+            Ok(leased) => leased,
+            Err(error) => {
                 let status = mcp::write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
                 return Ok(Ok((writer, status)));
             }
-        }
+        };
+        let (lease, budget) = lease;
         // A failed or cancelled invocation may still have changed remote state.
-        let _invalidate = InvalidateAfterTool(&backend.cache);
+        let _invalidate = InvalidateAfterTool(lease.cache());
         Ok(mcp::call(
-            &backend.client,
+            lease.client(),
             &tool.name,
             arguments,
-            self.request_timeouts[node.server],
+            budget,
             cancelled,
             reservation,
             writer,
@@ -903,6 +918,8 @@ impl Vfs {
 #[cfg(test)]
 mod tests {
     use std::time::{Instant, UNIX_EPOCH};
+
+    use crate::supervisor::Link as _;
 
     use super::*;
 
@@ -1200,24 +1217,667 @@ mod tests {
             .lookup(&view, tools, OsStr::new("do_stuff"))
             .unwrap()
             .ino;
-        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
-        let text = String::from_utf8(read_all(&vfs, status).await).unwrap();
-        let fields: Vec<_> = text.trim_end().splitn(4, '\t').collect();
-        assert_eq!(fields[..2], ["-", "failed"], "{text}");
-        assert!(
-            fields[3].starts_with("connecting to MCP server: "),
-            "{text}"
-        );
+        let cold = status_fields(&vfs).await;
+        assert_eq!((cold[0].as_str(), cold[1].as_str()), ("-", "cold"));
+        assert_eq!(cold[3], "");
         let opened = vfs.open(&view, tool).await.unwrap();
         let output = vfs
             .invoke(&view, tool, opened.fh, Map::new())
             .await
             .unwrap();
         assert_eq!(output.status, ToolStatus::Error);
-        let body: Value = serde_json::from_slice(&output.bytes).unwrap();
-        let message = body["error"]["message"].as_str().expect("an error message");
-        assert!(message.starts_with("server not running: "), "{message}");
+        let message = error_message(&output);
+        assert!(
+            message.starts_with("server not running: connecting to MCP server: "),
+            "{message}"
+        );
+        let failed = status_fields(&vfs).await;
+        assert_eq!((failed[0].as_str(), failed[1].as_str()), ("-", "failed"));
+        assert!(
+            failed[3].starts_with("connecting to MCP server: "),
+            "{failed:?}"
+        );
         sessions.shutdown().await.unwrap();
+    }
+
+    async fn status_fields(vfs: &Vfs) -> Vec<String> {
+        let view = vfs.view();
+        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+        let text = String::from_utf8(read_all(vfs, status).await).unwrap();
+        text.strip_suffix('\n')
+            .expect("a status line ends with a newline")
+            .splitn(4, '\t')
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn error_message(output: &ToolOutput) -> String {
+        let body: Value = serde_json::from_slice(&output.bytes).unwrap();
+        body["error"]["message"]
+            .as_str()
+            .expect("an error message")
+            .to_owned()
+    }
+
+    async fn call_do_stuff(vfs: &Vfs) -> ToolOutput {
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        let opened = vfs.open(&view, tool).await.unwrap();
+        vfs.invoke(&view, tool, opened.fh, Map::new())
+            .await
+            .unwrap()
+    }
+
+    fn logged(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .expect("the request log is readable")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn handshakes(log: &std::path::Path) -> usize {
+        logged(log)
+            .iter()
+            .filter(|method| matches!(method.as_str(), "initialize" | "server/discover"))
+            .count()
+    }
+
+    async fn mount(args: &[std::ffi::OsString]) -> (Arc<Vfs>, Sessions) {
+        let (_, servers, request_timeout, _) = parse_mount(args).unwrap();
+        let mut options = MountOptions::posix("oxmcp-tool");
+        options.request_timeout = request_timeout;
+        Vfs::connect(servers, options, None)
+            .await
+            .expect("a cached server must not fail the mount")
+    }
+
+    // Mounts once so the catalog cache holds the server, and returns the handshake lines that
+    // mount logged. The log is empty again when this returns.
+    async fn populate(args: &[std::ffi::OsString], log: &std::path::Path) -> usize {
+        let (_vfs, sessions) = mount(args).await;
+        sessions.shutdown().await.unwrap();
+        let handshake = handshakes(log);
+        assert!(handshake > 0, "{:?}", logged(log));
+        std::fs::write(log, b"").unwrap();
+        handshake
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_at_mount_when_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        let handshake = populate(&args, &log).await;
+
+        let (vfs, sessions) = mount(&args).await;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert!(listing(&view, tools).contains(&"do_stuff".to_owned()));
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert!(!read_all(&vfs, tool).await.is_empty());
+        let cold = status_fields(&vfs).await;
+        assert_eq!(
+            (cold[0].as_str(), cold[1].as_str(), cold[3].as_str()),
+            ("-", "cold", "")
+        );
+        assert_eq!(logged(&log), Vec::<String>::new());
+
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(handshakes(&log), handshake);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_calls_start_one_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        let handshake = populate(&args, &log).await;
+
+        let (vfs, sessions) = mount(&args).await;
+        let outputs = futures::future::join_all((0..8).map(|_| call_do_stuff(vfs.as_ref()))).await;
+        assert_eq!(outputs.len(), 8);
+        assert!(
+            outputs
+                .iter()
+                .all(|output| output.status != ToolStatus::Error)
+        );
+        assert_eq!(handshakes(&log), handshake);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_denied_call_does_not_start_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+
+        let mut denying: Vec<std::ffi::OsString> = ["--policy-command", "/usr/bin/false"]
+            .map(Into::into)
+            .into();
+        denying.extend(args);
+        let (vfs, sessions) = mount(&denying).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        let message = error_message(&output);
+        assert!(message.starts_with("denied by policy: "), "{message}");
+        assert_eq!(logged(&log), Vec::<String>::new());
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_is_retried_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+
+        std::fs::write(&marker, b"").unwrap();
+        let (vfs, sessions) = mount(&args).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        let message = error_message(&output);
+        assert!(
+            message.starts_with("server not running: connecting to MCP server: "),
+            "{message}"
+        );
+        assert_eq!(status_fields(&vfs).await[1], "failed");
+
+        std::fs::remove_file(&marker).unwrap();
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    // The server waits on a named pipe before it starts, so a start stays in flight until the
+    // test writes to the pipe.
+    #[cfg(unix)]
+    fn gated_fixture_args(
+        cache: &std::path::Path,
+        gate: &std::path::Path,
+        extra: &str,
+    ) -> Vec<std::ffi::OsString> {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let script = format!("cat \"$1\" > /dev/null; exec python3 \"$2\" --modern{extra}");
+        [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("stdio://"),
+            OsStr::new("/mount"),
+            OsStr::new("--"),
+            OsStr::new("sh"),
+            OsStr::new("-c"),
+            OsStr::new(script.as_str()),
+            OsStr::new("sh"),
+            gate.as_os_str(),
+            fixture.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
+    #[cfg(unix)]
+    fn open_gate(gate: &std::path::Path) -> tokio::process::Child {
+        // A failed start can leave the pipe without a reader. Drop the writer with the test
+        // so runtime shutdown never waits for a blocking open.
+        tokio::process::Command::new("sh")
+            .args(["-c", r#": > "$1""#, "sh"])
+            .arg(gate)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    // Mutation: await the lease outside the select over the closed handle -> the first
+    // `now_or_never` after the cancel returns None.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_handle_ends_the_wait_for_a_start_without_cancelling_it() {
+        use futures::FutureExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, log) = (dir.path().join("gate"), dir.path().join("log"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let extra = format!(" --request-log {}", log.display());
+        let args = gated_fixture_args(dir.path(), &gate, &extra);
+        let mut release = open_gate(&gate);
+        let handshake = populate(&args, &log).await;
+        assert!(release.wait().await.unwrap().success());
+
+        let (vfs, sessions) = mount(&args).await;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        let opened = vfs.open(&view, tool).await.unwrap();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let mut first =
+            Box::pin(vfs.invoke_cancellable(&view, tool, opened.fh, Map::new(), cancelled));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert_eq!(status_fields(&vfs).await[1], "starting");
+        cancel.send(()).unwrap();
+        let output = first
+            .as_mut()
+            .now_or_never()
+            .expect("a closed handle must not wait for the start")
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(error_message(&output), "tool handle closed");
+        assert_eq!(status_fields(&vfs).await[1], "starting");
+
+        let mut release = open_gate(&gate);
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert!(release.wait().await.unwrap().success());
+        assert_eq!(handshakes(&log), handshake);
+        let calls = logged(&log)
+            .iter()
+            .filter(|method| *method == "tools/call")
+            .count();
+        assert_eq!(calls, 1);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    fn resource_ino(vfs: &Vfs) -> u64 {
+        let view = vfs.view();
+        ["resources", "foo", "a", "b", "c"]
+            .into_iter()
+            .fold(ROOT, |dir, name| {
+                vfs.lookup(&view, dir, OsStr::new(name)).unwrap().ino
+            })
+    }
+
+    #[tokio::test]
+    async fn a_resource_read_can_be_the_first_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        let handshake = populate(&args, &log).await;
+
+        let (vfs, sessions) = mount(&args).await;
+        let ino = resource_ino(&vfs);
+        assert_eq!(logged(&log), Vec::<String>::new());
+        assert_eq!(read_all(&vfs, ino).await, b"foo://a/b/c\n");
+        assert_eq!(handshakes(&log), handshake);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    // The first call waits on the start inside its request timeout and the request gets what
+    // is left. Mutation: await the lease outside `tokio::time::timeout` in `Vfs::lease` -> the
+    // outer 30 second limit expires.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_request_timeout_covers_the_wait_for_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, log) = (dir.path().join("gate"), dir.path().join("log"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let extra = format!(" --request-log {}", log.display());
+        let mut args: Vec<std::ffi::OsString> = ["--request-timeout", "2"].map(Into::into).into();
+        args.extend(gated_fixture_args(dir.path(), &gate, &extra));
+        let mut release = open_gate(&gate);
+        let handshake = populate(&args, &log).await;
+        assert!(release.wait().await.unwrap().success());
+
+        let (vfs, sessions) = mount(&args).await;
+        let ino = resource_ino(&vfs);
+        let view = vfs.view();
+        let (output, opened) = tokio::time::timeout(Duration::from_secs(30), async {
+            futures::join!(call_do_stuff(&vfs), vfs.open(&view, ino))
+        })
+        .await
+        .expect("the request timeout must end the wait for the start");
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(
+            error_message(&output),
+            "request timed out after 2s while the server was starting"
+        );
+        assert_eq!(opened.err(), Some(FsError::Io));
+        assert_eq!(status_fields(&vfs).await[1], "starting");
+
+        let mut release = open_gate(&gate);
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert!(release.wait().await.unwrap().success());
+        assert_eq!(handshakes(&log), handshake);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
+    }
+
+    fn cache_key(uri: &str, args: &[std::ffi::OsString]) -> catalog_cache::Key {
+        let command = args
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(&[][..], |at| &args[at + 1..]);
+        catalog_cache::key(uri, command, std::env::current_dir().ok().as_deref())
+    }
+
+    fn cache_file(dir: &std::path::Path, key: &catalog_cache::Key) -> Vec<u8> {
+        std::fs::read(dir.join(format!("{key}.json"))).unwrap()
+    }
+
+    // Copies the recording stored under one key to another, so a server whose argv differs
+    // starts from a catalog it does not serve. Returns the bytes now cached.
+    fn seed(dir: &std::path::Path, from: &catalog_cache::Key, to: &catalog_cache::Key) -> Vec<u8> {
+        let recording = catalog_cache::load(dir, from).expect("the first mount stored a catalog");
+        catalog_cache::store(dir, to, &recording).unwrap();
+        cache_file(dir, to)
+    }
+
+    // The running session of the only server. No lease is held: a held lease would keep the
+    // revalidation waiting behind it.
+    fn live(vfs: &Vfs) -> Arc<session::Live> {
+        vfs.supervisors[0].link().expect("the server is running")
+    }
+
+    // The fixture creates a marker file when it receives the request it was told to hold; it
+    // has no other signal to give.
+    async fn appeared(marker: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !marker.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the fixture never received the held request");
+    }
+
+    // Waits for the background revalidation that the first start began.
+    async fn revalidated(vfs: &Vfs) {
+        tokio::time::timeout(Duration::from_secs(30), live(vfs).revalidated())
+            .await
+            .expect("the cached catalog was never revalidated");
+    }
+
+    #[tokio::test]
+    async fn the_first_start_revalidates_the_cached_catalog_and_reports_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let serving = cached_fixture_args(dir.path(), &marker, &format!("{extra} --tools-only"));
+        let (from, to) = (
+            cache_key("stdio://", &recorded),
+            cache_key("stdio://", &serving),
+        );
+        let stale = seed(dir.path(), &from, &to);
+
+        let (vfs, sessions) = mount(&serving).await;
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        let status = status_fields(&vfs).await;
+        assert_eq!(
+            (status[1].as_str(), status[3].as_str()),
+            ("ready", "catalog changed: remount to apply")
+        );
+        assert_ne!(cache_file(dir.path(), &to), stale);
+        sessions.shutdown().await.unwrap();
+
+        // The next mount shows what the server serves now, so nothing is left to apply.
+        let (vfs, sessions) = mount(&serving).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[3], "");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_catalog_is_fetched_again_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+        let key = cache_key("stdio://", &args);
+        let cached = cache_file(dir.path(), &key);
+
+        let (vfs, sessions) = mount(&args).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[3], "");
+        assert!(logged(&log).contains(&"tools/list".to_owned()));
+        assert_eq!(cache_file(dir.path(), &key), cached);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_revalidation_keeps_the_cached_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let failing =
+            cached_fixture_args(dir.path(), &marker, &format!("{extra} --fail-tools-page-2"));
+        let to = cache_key("stdio://", &failing);
+        let cached = seed(dir.path(), &cache_key("stdio://", &recorded), &to);
+
+        let (vfs, sessions) = mount(&failing).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        let status = status_fields(&vfs).await;
+        assert_eq!(status[1], "ready");
+        assert!(
+            status[3].starts_with("catalog revalidation failed: ")
+                && status[3].contains("tools page 2"),
+            "{status:?}"
+        );
+        assert_eq!(cache_file(dir.path(), &to), cached);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_revalidation_that_is_still_waiting_for_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let (held, exited) = (dir.path().join("held"), dir.path().join("exited"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let holding = cached_fixture_args(
+            dir.path(),
+            &marker,
+            &format!(
+                "{extra} --hold-discovery {} --exit-marker {}",
+                held.display(),
+                exited.display()
+            ),
+        );
+        seed(
+            dir.path(),
+            &cache_key("stdio://", &recorded),
+            &cache_key("stdio://", &holding),
+        );
+
+        let (vfs, sessions) = mount(&holding).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        let live = live(&vfs);
+        tokio::time::timeout(Duration::from_secs(30), live.fetching())
+            .await
+            .expect("the revalidation never began");
+        // The server has the discovery request in hand and will not answer it.
+        appeared(&held).await;
+        let status = status_fields(&vfs).await;
+        assert_eq!(
+            (status[1].as_str(), status[3].as_str()),
+            ("ready", "revalidating catalog")
+        );
+        // Taking and dropping a lease gives a handle on the supervisor's lease count.
+        let mut activity = vfs.supervisors[0].lease().await.unwrap().activity();
+
+        tokio::time::timeout(Duration::from_secs(30), sessions.shutdown())
+            .await
+            .expect("shutdown waited for a revalidation the server never answers")
+            .unwrap();
+        assert!(exited.exists());
+        // The task ended with the session: its lease is gone and it published nothing, not
+        // even the failure that a closed transport would have given it.
+        tokio::time::timeout(Duration::from_secs(30), activity.wait_for(|a| a.held == 0))
+            .await
+            .expect("the revalidation outlived the session")
+            .unwrap();
+        assert_eq!(live.note().as_deref(), Some("revalidating catalog"));
+        let status = status_fields(&vfs).await;
+        assert_eq!((status[1].as_str(), status[3].as_str()), ("cold", ""));
+    }
+
+    // A server that answers one request at a time and stops reading after its first
+    // discovery reply: a discovery sent ahead of the first call would leave the call unanswered.
+    #[tokio::test]
+    async fn the_first_call_runs_before_the_revalidation_on_a_one_request_at_a_time_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let serial = cached_fixture_args(dir.path(), &marker, &format!("{extra} --stop-reading"));
+        seed(
+            dir.path(),
+            &cache_key("stdio://", &recorded),
+            &cache_key("stdio://", &serial),
+        );
+
+        let (vfs, sessions) = mount(&serial).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(
+            output.status,
+            ToolStatus::Error,
+            "{}",
+            error_message(&output)
+        );
+        let methods = logged(&log);
+        let call = methods.iter().position(|method| method == "tools/call");
+        let list = methods.iter().position(|method| method == "tools/list");
+        assert!(
+            call.is_some() && list.is_none_or(|list| call < Some(list)),
+            "{methods:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(30), live(&vfs).fetching())
+            .await
+            .expect("the revalidation never began after the call");
+        tokio::time::timeout(Duration::from_secs(30), sessions.shutdown())
+            .await
+            .expect("shutdown waited for a server that stopped reading")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_http_server_reads_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&recorded, &log).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let uri = format!("http://127.0.0.1:{port}/mcp");
+        seed(
+            dir.path(),
+            &cache_key("stdio://", &recorded),
+            &cache_key(&uri, &[]),
+        );
+        let args: Vec<std::ffi::OsString> = [
+            OsStr::new("--cache-dir"),
+            dir.path().as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("ox-say"),
+            OsStr::new(&uri),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+
+        let (vfs, sessions) = mount(&args).await;
+        let view = vfs.view();
+        let server = vfs.lookup(&view, ROOT, OsStr::new("ox-say")).unwrap().ino;
+        let tools = vfs.lookup(&view, server, OsStr::new("tools")).unwrap().ino;
+        assert!(listing(&view, tools).contains(&"do_stuff".to_owned()));
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert!(!read_all(&vfs, tool).await.is_empty());
+
+        let opened = vfs.open(&view, tool).await.unwrap();
+        let output = vfs
+            .invoke(&view, tool, opened.fh, Map::new())
+            .await
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Error);
+        let expected = format!(
+            "{{\"error\":{{\"message\":\"oxmcp: ox-say is not running: nothing listens at http://127.0.0.1:{port} (connection refused)\"}}}}"
+        );
+        assert_eq!(String::from_utf8(output.bytes).unwrap(), expected);
+        assert_eq!(status_fields(&vfs).await[1], "failed");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_a_lazily_started_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --request-log {} --exit-marker {}",
+            log.display(),
+            exited.display()
+        );
+        let args = cached_fixture_args(dir.path(), &marker, &extra);
+        populate(&args, &log).await;
+        std::fs::remove_file(&exited).unwrap();
+
+        let (vfs, sessions) = mount(&args).await;
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert!(!exited.exists());
+        sessions.shutdown().await.unwrap();
+        assert!(exited.exists());
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(error_message(&output), "server not running: shutting down");
+
+        std::fs::write(&log, b"").unwrap();
+        let (_vfs, sessions) = mount(&args).await;
+        sessions.shutdown().await.unwrap();
+        assert_eq!(logged(&log), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -1248,16 +1908,19 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // An HTTP fixture that answers 401 unless the request carries the token now in `required`.
+    // An HTTP fixture. With `required` it answers 401 unless the request carries the token now
+    // in that file.
     #[cfg(unix)]
-    async fn auth_fixture(required: &std::path::Path) -> (tokio::process::Child, String) {
+    async fn http_fixture(required: Option<&std::path::Path>) -> (tokio::process::Child, String) {
         use tokio::io::{AsyncBufReadExt as _, BufReader};
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        let mut server = tokio::process::Command::new("python3")
-            .arg(fixture)
-            .args(["--http", "--require-token-file"])
-            .arg(required)
+        let mut command = tokio::process::Command::new("python3");
+        command.arg(fixture).arg("--http");
+        if let Some(required) = required {
+            command.arg("--require-token-file").arg(required);
+        }
+        let mut server = command
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -1309,7 +1972,7 @@ mod tests {
         let token = dir.path().join("token");
         write_token(&required, "first-token");
         write_token(&token, "first-token");
-        let (mut server, uri) = auth_fixture(&required).await;
+        let (mut server, uri) = http_fixture(Some(&required)).await;
         let args = http_cached_args(&cache, &token, &uri);
         assert!(mounted_tools(&args).await);
         let stored = std::fs::read_dir(&cache).map_or(0, Iterator::count);
@@ -1319,6 +1982,34 @@ mod tests {
         );
         server.kill().await.unwrap();
         assert!(!mounted_tools(&args).await);
+    }
+
+    // The cache key ignores credentials, so a catalog recorded by a plain mount is on disk
+    // under the key a credential mount of the same endpoint would load.
+    // Mutation: drop the `sends_credential` check in `Server::cache` -> the second mount lists tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_sends_a_credential_is_not_mounted_from_a_recorded_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, token) = (dir.path().join("cache"), dir.path().join("token"));
+        write_token(&token, "first-token");
+        let (mut server, uri) = http_fixture(None).await;
+        let plain: Vec<std::ffi::OsString> = [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri.as_str()),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        assert!(mounted_tools(&plain).await);
+        assert_eq!(std::fs::read_dir(&cache).map_or(0, Iterator::count), 1);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&plain).await);
+        assert!(!mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
     }
 
     #[tokio::test]

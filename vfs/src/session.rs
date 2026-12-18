@@ -4,13 +4,16 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
+use futures::future::BoxFuture;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::catalog_cache;
+use crate::supervisor::{Lease, Link, Phase, Snapshot, StartFailure, Supervisor};
 use crate::tool_filter::ToolFilter;
 use crate::{
     DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ShareUsers, ToolForm, credential,
@@ -46,6 +49,9 @@ enum Spelling {
     Deprecated,
 }
 
+/// Separator between server specifications in a named mount.
+pub const SERVER_FLAG: &str = "--server";
+
 /// Recognise both spellings of the request-timeout flag. Every place that treats the flag
 /// specially (the three parse sites and their mountpoint look-ahead) goes through here.
 fn timeout_flag(arg: &OsStr) -> Option<Spelling> {
@@ -78,6 +84,28 @@ impl Deprecated {
     }
 }
 
+/// Why a bearer token must not be sent to a server URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BearerRefusal {
+    UrlCredentials,
+    PlainHttp,
+}
+
+/// The mount's rule for sending a bearer token to `url`: not next to credentials embedded in the
+/// URL, and over plain `http://` only to a loopback host.
+pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some(BearerRefusal::UrlCredentials);
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    (url.scheme() == "http" && !loopback).then_some(BearerRefusal::PlainHttp)
+}
+
 pub struct Server {
     name: Option<String>,
     uri: String,
@@ -91,6 +119,7 @@ pub struct Server {
     command: Vec<OsString>,
     policy_command: Option<(PathBuf, Duration)>,
     cache_dir: Option<PathBuf>,
+    legacy_token_reported: std::sync::atomic::AtomicBool,
 }
 
 impl Server {
@@ -116,6 +145,7 @@ impl Server {
             command: Vec::new(),
             policy_command: None,
             cache_dir: None,
+            legacy_token_reported: std::sync::atomic::AtomicBool::new(false),
         };
         while !options.is_empty() {
             match options {
@@ -250,18 +280,19 @@ impl Server {
     }
 
     /// Whether the server sends a credential: a bearer token (`token` is what
-    /// `bearer_token` resolved) or HTTP Basic userinfo in the URL, which the HTTP
-    /// client sends on every request.
-    fn sends_credential(&self, token: &Result<Option<String>>) -> bool {
+    /// `bearer_token` resolved), HTTP Basic userinfo in the URL, which the HTTP client sends
+    /// on every request, or a query string, which may carry one.
+    fn sends_credential(&self, token: &Result<Option<Token>>) -> bool {
         self.token_source_count() > 0
             || !matches!(token, Ok(None))
-            || url::Url::parse(&self.uri)
-                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+            || url::Url::parse(&self.uri).is_ok_and(|url| {
+                !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+            })
     }
 
     // No cache directory (the library default), no readable working directory, or a
     // server that sends a credential: the server mounts without a cache.
-    fn cache(&self, token: &Result<Option<String>>) -> Option<Cache> {
+    fn cache(&self, token: &Result<Option<Token>>) -> Option<Cache> {
         if self.sends_credential(token) {
             return None;
         }
@@ -302,24 +333,16 @@ impl Server {
         let Ok(url) = url::Url::parse(&self.uri) else {
             return Ok(());
         };
-        ensure!(
-            url.username().is_empty() && url.password().is_none(),
-            "{label}: a bearer token cannot be combined with credentials in the server URL"
-        );
-        if url.scheme() == "http" {
-            let loopback = match url.host() {
-                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                None => false,
-            };
-            ensure!(
-                loopback,
+        match bearer_refusal(&url) {
+            Some(BearerRefusal::UrlCredentials) => bail!(
+                "{label}: a bearer token cannot be combined with credentials in the server URL"
+            ),
+            Some(BearerRefusal::PlainHttp) => bail!(
                 "{label}: refusing to send a bearer token over plain http to {}; use https (http is only allowed for loopback hosts)",
                 url.host_str().unwrap_or("?")
-            );
+            ),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Fail at startup, before any network I/O, when the token file is unusable.
@@ -339,20 +362,21 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
-    fn bearer_token(&self) -> Result<Option<String>> {
+    fn bearer_token(&self) -> Result<Option<Token>> {
         self.bearer_token_with(env_value)
     }
 
     fn bearer_token_with(
         &self,
         env_value: impl Fn(&str) -> Option<String>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Token>> {
         if self.token_command.is_some() || self.has_token_file() {
             // The command and the file are read per request; no copy is held here.
             Ok(None)
         } else if let Some(env) = &self.token_env {
-            let token =
-                env_value(env).with_context(|| format!("reading bearer token from {env}"))?;
+            let token = env_value(env)
+                .map(Token::new)
+                .with_context(|| format!("reading bearer token from {env}"))?;
             ensure!(
                 !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
                 "invalid bearer token in {env}"
@@ -360,35 +384,23 @@ impl Server {
             Ok(Some(token))
         } else if self.name.is_none() && self.uri != "stdio://" {
             let (token, legacy) = default_env_token(env_value);
-            if legacy {
+            // The token is resolved at mount and again on every connect attempt.
+            if legacy && !self.legacy_token_reported.swap(true, Ordering::Relaxed) {
                 report(format_args!(
                     "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
                 ));
             }
-            Ok(token)
+            Ok(token.map(Token::new))
         } else {
             Ok(None)
         }
     }
-
-    fn auth<'a>(
-        &mut self,
-        token: Option<&'a str>,
-        token_envs: Arc<[String]>,
-    ) -> Option<credential::Auth<'a>> {
-        if let Some(program) = self.token_command.take() {
-            return Some(credential::Auth::Command(credential::TokenCommand::new(
-                program, token_envs,
-            )));
-        }
-        #[cfg(unix)]
-        if let Some(file) = self.token_file.take() {
-            return Some(credential::Auth::File(file));
-        }
-        token.map(credential::Auth::Static)
-    }
 }
 
+/// A bearer token read from the environment, wiped when dropped.
+type Token = zeroize::Zeroizing<String>;
+
+#[derive(Clone)]
 struct Cache {
     dir: PathBuf,
     key: catalog_cache::Key,
@@ -516,8 +528,8 @@ fn leading_options<'a>(
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
-    while !matches!(args, [_, flag, ..] if flag == "--server")
-        && !matches!(args, [_, flag, _, server, ..] if timeout_flag(flag).is_some() && server == "--server")
+    while !matches!(args, [_, flag, ..] if flag == SERVER_FLAG)
+        && !matches!(args, [_, flag, _, server, ..] if timeout_flag(flag).is_some() && server == SERVER_FLAG)
     {
         match args {
             [flag, ..] if timeout_flag(flag).is_some() => {
@@ -640,18 +652,18 @@ fn parse_mount_options<'a>(
                 && seconds != "--"
                 && seconds != "--resource"
                 && seconds != "--bearer-token-command"
-                && server == "--server" =>
+                && server == SERVER_FLAG =>
         {
             take_request_timeout(options, &mut timeout, deprecated)?
         }
         _ => options,
     };
     if let [flag, specs @ ..] = named_options
-        && flag == "--server"
+        && flag == SERVER_FLAG
     {
         let mut names = HashSet::new();
         let mut servers = Vec::new();
-        for spec in specs.split(|arg| arg == "--server") {
+        for spec in specs.split(|arg| arg == SERVER_FLAG) {
             let [name, uri, options @ ..] = spec else {
                 bail!("--server requires NAME and URI");
             };
@@ -708,17 +720,10 @@ pub fn apply_default_cache_dir(servers: &mut [Server]) {
     }
 }
 
-/// How one server's startup ended, as shown in the mount's `status` file.
-pub(crate) struct ServerStatus {
-    pub(crate) name: Option<String>,
-    pub(crate) since: SystemTime,
-    pub(crate) outcome: Result<(), String>,
-}
-
 struct Started {
     tree: tree::Tree,
-    service: Option<mcp::Session>,
-    status: ServerStatus,
+    name: Option<String>,
+    supervisor: Arc<Supervisor<Live>>,
 }
 
 /// A startup stopped by a cancel signal: not a server failure, so nothing is reported for it.
@@ -733,8 +738,404 @@ impl std::fmt::Display for StartupCancelled {
 
 impl std::error::Error for StartupCancelled {}
 
+/// A server's connection settings, kept for the life of the mount. Credentials are read again
+/// on every attempt, so a reconnect to a server that has a namespace uses a rotated token.
+struct Connector {
+    server: Server,
+    token_envs: Arc<[String]>,
+}
+
+impl Connector {
+    fn label(&self) -> String {
+        self.server
+            .name
+            .clone()
+            .unwrap_or_else(|| "MCP server".into())
+    }
+
+    fn auth<'a>(&self, token: Option<&'a str>) -> Option<credential::Auth<'a>> {
+        if let Some(program) = &self.server.token_command {
+            return Some(credential::Auth::Command(credential::TokenCommand::new(
+                program.clone(),
+                self.token_envs.clone(),
+            )));
+        }
+        #[cfg(unix)]
+        if let Some(file) = &self.server.token_file {
+            return Some(credential::Auth::File(file.clone()));
+        }
+        token.map(credential::Auth::Static)
+    }
+
+    async fn open(&self) -> Result<mcp::Session> {
+        let label = self.label();
+        let connecting = || format!("connecting to {label}");
+        #[cfg(unix)]
+        self.server.check_token_file().with_context(connecting)?;
+        let token = self.server.bearer_token().with_context(connecting)?;
+        self.server
+            .check_bearer_transport(token.is_some())
+            .with_context(connecting)?;
+        let auth = self.auth(token.as_ref().map(|token| token.as_str()));
+        mcp::connect(
+            &self.server.uri,
+            &self.server.command,
+            auth,
+            &self.token_envs,
+        )
+        .await
+        .with_context(connecting)
+    }
+
+    fn failure(&self, error: &anyhow::Error) -> StartFailure {
+        let failure = StartFailure::new(redact_endpoint(format!("{error:#}"), &self.server.uri));
+        match self.refused_endpoint(error) {
+            Some(endpoint) => failure.with_message(format!(
+                "oxmcp: {} is not running: nothing listens at {endpoint} (connection refused)",
+                self.label()
+            )),
+            None => failure,
+        }
+    }
+
+    // The scheme, host and port only: the URL's path, query and userinfo can carry a credential.
+    fn refused_endpoint(&self, error: &anyhow::Error) -> Option<String> {
+        let url = url::Url::parse(&self.server.uri).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        error.downcast_ref::<mcp::ConnectionRefused>()?;
+        Some(format!(
+            "{}://{}:{}",
+            url.scheme(),
+            url.host_str()?,
+            url.port_or_known_default()?
+        ))
+    }
+}
+
+/// How a catalog fetched from a started server compares with the catalog the mount shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CatalogState {
+    Unchecked,
+    Revalidating,
+    Current,
+    Changed,
+    Failed(String),
+}
+
+/// A cached server's first start re-fetches its catalog: the cache gets the new recording,
+/// and the mounted tree, which only a remount replaces, is reported as stale.
+struct Revalidation {
+    connector: Arc<Connector>,
+    cache: Cache,
+    mounted: Option<mcp::RecordingDigest>,
+    template: tree::Paths,
+    tools: ToolForm,
+    // The servers of the mount that read this cache file, and the lock for replacing it. A stop
+    // waits for the lock, so it waits for a replacement in flight.
+    file: Arc<tree::CacheFile>,
+}
+
+impl Revalidation {
+    fn new(
+        connector: Arc<Connector>,
+        cache: Cache,
+        mounted: Option<mcp::RecordingDigest>,
+        template: tree::Paths,
+        tools: ToolForm,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|this: &std::sync::Weak<Self>| {
+            let file = template.register(&cache.key.to_string(), this.clone());
+            Self {
+                connector,
+                cache,
+                mounted,
+                template,
+                tools,
+                file,
+            }
+        })
+    }
+
+    async fn fetch(&self, client: &mcp::Client) -> Result<mcp::Recording> {
+        let server = &self.connector.server;
+        let source = mcp::Source::live(client.clone())?;
+        // The fetch charges budgets of its own: what the mount already charged is not its to use.
+        tokio::time::timeout(
+            mcp::TIMEOUT,
+            mcp::catalog(
+                &source,
+                &server.resources,
+                &server.tool_filter,
+                &self.tools,
+                self.template.restarted()?,
+            ),
+        )
+        .await
+        .context("timed out")??;
+        Ok(source.recording())
+    }
+
+    // The file is replaced once, for every server that reads it: each of them first sets aside
+    // what the catalog takes in its own projection, and all of it is given back if one cannot,
+    // the write fails or the session was stopped. A file that already holds the fetched catalog
+    // is left alone, with the reservations as they are.
+    async fn run(
+        self: &Arc<Self>,
+        client: &mcp::Client,
+        stopped: &Arc<AtomicBool>,
+    ) -> Result<CatalogState> {
+        let recording = self.fetch(client).await?;
+        let fresh = recording.digest();
+        let guard = Arc::clone(&self.file.publishing).lock_owned().await;
+        let (dir, key) = (self.cache.dir.clone(), self.cache.key.clone());
+        let stored = {
+            let (dir, key) = (dir.clone(), key.clone());
+            tokio::task::spawn_blocking(move || {
+                catalog_cache::load(&dir, &key).map(|stored| stored.digest())
+            })
+            .await?
+        };
+        if stored != Some(fresh) {
+            let mut growth = Vec::new();
+            for reader in self.file.readers() {
+                growth.extend(reader.reserve(&recording).await?);
+            }
+            let stopped = Arc::clone(stopped);
+            // The write runs on after an abort, holding the guard and the reservations.
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                // A stopped session records nothing: its stop waits for the guard, and the next
+                // session's fetch is newer.
+                if !stopped.load(Ordering::Acquire) {
+                    catalog_cache::store(&dir, &key, &recording)?;
+                    growth.into_iter().for_each(tree::Growth::commit);
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(if self.mounted == Some(fresh) {
+            CatalogState::Current
+        } else {
+            CatalogState::Changed
+        })
+    }
+}
+
+impl tree::Reader for Revalidation {
+    // The cost is that of the recording replayed as the next mount will replay it: the same
+    // content can cost more or less than what was fetched, since pagination cursors count
+    // against the budget.
+    fn reserve(
+        &self,
+        recording: &mcp::Recording,
+    ) -> futures::future::BoxFuture<'_, Result<Option<tree::Growth>>> {
+        let source = mcp::Source::replay(recording.clone());
+        Box::pin(async move {
+            let server = &self.connector.server;
+            let paths = self.template.restarted()?;
+            let (budget, attempt) = (paths.bytes.clone(), paths.reservation());
+            let before = budget.remaining();
+            let tree = mcp::catalog(
+                &source,
+                &server.resources,
+                &server.tool_filter,
+                &self.tools,
+                paths,
+            )
+            .await?;
+            // A catalog the mount could not finish building is not worth recording.
+            finalize(vec![(server.name.clone(), tree)], &self.tools)?;
+            if self.template.mount_servers() < 2 {
+                return Ok(None);
+            }
+            self.template
+                .reserve_growth(before - budget.remaining(), attempt.nodes())
+                .map(Some)
+        })
+    }
+}
+
+/// Tasks that belong to one session: they end with it, whether it is stopped or replaced.
+#[derive(Default)]
+struct Background {
+    stopped: Arc<AtomicBool>,
+    tasks: Vec<AbortHandle>,
+}
+
+impl Background {
+    fn abort(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// A running MCP session as the supervisor keeps it.
+pub(crate) struct Live {
+    label: String,
+    client: mcp::Client,
+    cache: crate::cache::Cache,
+    session: std::sync::Mutex<Option<mcp::Session>>,
+    revalidation: Option<Arc<Revalidation>>,
+    catalog: watch::Sender<CatalogState>,
+    background: std::sync::Mutex<Background>,
+}
+
+impl Live {
+    fn new(
+        label: String,
+        session: mcp::Session,
+        revalidation: Option<Arc<Revalidation>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            label,
+            client: session.peer().clone(),
+            cache: session.service().clone(),
+            background: std::sync::Mutex::new(Background {
+                stopped: Arc::default(),
+                tasks: mcp::watch_resources(&session),
+            }),
+            session: std::sync::Mutex::new(Some(session)),
+            revalidation,
+            catalog: watch::Sender::new(CatalogState::Unchecked),
+        })
+    }
+
+    pub(crate) fn client(&self) -> &mcp::Client {
+        &self.client
+    }
+
+    pub(crate) fn cache(&self) -> &crate::cache::Cache {
+        &self.cache
+    }
+
+    // Waits until the revalidation has begun its fetch or ended.
+    #[cfg(test)]
+    pub(crate) async fn fetching(&self) {
+        self.catalog
+            .subscribe()
+            .wait_for(|state| *state != CatalogState::Unchecked)
+            .await
+            .expect("the live session owns its sender");
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn revalidated(&self) {
+        self.catalog
+            .subscribe()
+            .wait_for(|state| {
+                matches!(
+                    state,
+                    CatalogState::Current | CatalogState::Changed | CatalogState::Failed(_)
+                )
+            })
+            .await
+            .expect("the live session owns its sender");
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.background.lock().unwrap().abort();
+    }
+}
+
+impl Link for Live {
+    fn is_closed(&self) -> bool {
+        self.client.is_transport_closed()
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.background.lock().unwrap().abort();
+            if let Some(revalidation) = &self.revalidation {
+                // A cache replacement already begun finishes before the session goes.
+                drop(revalidation.file.publishing.lock().await);
+            }
+            let session = self.session.lock().unwrap().take();
+            let Some(session) = session else {
+                return Ok(());
+            };
+            session
+                .cancel()
+                .await
+                .map(drop)
+                .map_err(|error| format!("closing {}: {error:#}", self.label))
+        })
+    }
+
+    fn ready(self: &Arc<Self>, lease: Lease<Self>) {
+        let Some(revalidation) = self.revalidation.clone() else {
+            return;
+        };
+        let mut background = self.background.lock().unwrap();
+        if background.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let stopped = Arc::clone(&background.stopped);
+        let task = tokio::spawn(async move {
+            // The first call comes first: a server that answers one request at a time would
+            // hold it up behind a discovery sent ahead of it. A connection that is replaced
+            // meanwhile leaves its successor to check.
+            if !lease.behind_calls().await {
+                return;
+            }
+            lease.catalog.send_replace(CatalogState::Revalidating);
+            let state = match revalidation.run(lease.client(), &stopped).await {
+                Ok(state) => state,
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    CatalogState::Failed(redact_endpoint(text, &revalidation.connector.server.uri))
+                }
+            };
+            if let CatalogState::Failed(error) = &state {
+                report(format_args!(
+                    "catalog cache: could not revalidate {}: {error}",
+                    lease.label
+                ));
+            }
+            lease.catalog.send_replace(state);
+        });
+        background.tasks.push(task.abort_handle());
+    }
+
+    fn note(&self) -> Option<String> {
+        match &*self.catalog.borrow() {
+            CatalogState::Unchecked | CatalogState::Current => None,
+            CatalogState::Revalidating => Some("revalidating catalog".to_owned()),
+            CatalogState::Changed => Some("catalog changed: remount to apply".to_owned()),
+            CatalogState::Failed(error) => Some(format!("catalog revalidation failed: {error}")),
+        }
+    }
+}
+
+fn supervise(
+    connector: Arc<Connector>,
+    initial: Result<Option<Arc<Live>>, String>,
+    revalidation: Option<Arc<Revalidation>>,
+) -> Arc<Supervisor<Live>> {
+    let connect = Arc::new(
+        move || -> BoxFuture<'static, Result<Arc<Live>, StartFailure>> {
+            let connector = Arc::clone(&connector);
+            let revalidation = revalidation.clone();
+            Box::pin(async move {
+                connector
+                    .open()
+                    .await
+                    .map(|session| Live::new(connector.label(), session, revalidation))
+                    .map_err(|error| connector.failure(&error))
+            })
+        },
+    );
+    Supervisor::new(connect, initial)
+}
+
 async fn start_server(
-    mut server: Server,
+    server: Server,
     token_envs: Arc<[String]>,
     mut cancelled: watch::Receiver<()>,
     tools: &ToolForm,
@@ -743,101 +1144,98 @@ async fn start_server(
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = server.name.clone();
-    let label = name.clone().unwrap_or_else(|| "MCP server".into());
-    let token = server.bearer_token();
-    let cache = server.cache(&token);
+    let cache = server.cache(&server.bearer_token());
     let replay = cache.as_ref().map(|_| paths.for_replay());
-    let live = paths.reservation();
-    let (tree, service, outcome) = match connect_server(
-        &mut server,
-        token,
-        &token_envs,
-        &mut cancelled,
-        tools,
-        paths,
-    )
-    .await
-    {
-        Ok((tree, service, recording)) => {
-            if let Some(cache) = &cache
-                && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
-            {
-                report(format_args!(
-                    "catalog cache: could not store the recording for {label}: {error:#}"
-                ));
-            }
-            (tree, Some(service), Ok(()))
-        }
-        Err(error) => {
-            let text = redact_endpoint(format!("{error:#}"), &server.uri);
-            if error.downcast_ref::<StartupCancelled>().is_none() {
-                report(format_args!("{text}"));
-            }
-            live.release();
-            let cached = cache
-                .as_ref()
-                .and_then(|cache| catalog_cache::load(&cache.dir, &cache.key));
-            let tree = match (replay, cached) {
-                (Some(paths), Some(recording)) => {
-                    let replayed = paths.reservation();
-                    match mcp::catalog(
-                        &mcp::Source::replay(recording),
-                        &server.resources,
-                        &server.tool_filter,
-                        tools,
-                        paths,
-                    )
-                    .await
-                    {
-                        Ok(tree) => tree,
-                        Err(replay_error) => {
-                            replayed.release();
-                            report(format_args!(
-                                "catalog cache: could not replay the recording for {label}: {replay_error:#}"
-                            ));
-                            tree::Tree::empty(bytes, naming)?
-                        }
-                    }
-                }
-                _ => tree::Tree::empty(bytes, naming)?,
-            };
-            (tree, None, Err(text))
+    let template = cache.as_ref().map(|_| paths.restarted()).transpose()?;
+    let connector = Arc::new(Connector { server, token_envs });
+    let label = connector.label();
+    let revalidation = {
+        let (connector, cache, tools) = (Arc::clone(&connector), cache.clone(), tools.clone());
+        move |mounted| {
+            cache.zip(template).map(|(cache, template)| {
+                Revalidation::new(connector, cache, mounted, template, tools)
+            })
         }
     };
+    if let (Some(cache), Some(paths)) = (&cache, replay)
+        && let Some(recording) = catalog_cache::load(&cache.dir, &cache.key)
+    {
+        let replayed = paths.reservation();
+        let mounted = recording.digest();
+        match mcp::catalog(
+            &mcp::Source::replay(recording),
+            &connector.server.resources,
+            &connector.server.tool_filter,
+            tools,
+            paths,
+        )
+        .await
+        {
+            Ok(tree) => {
+                return Ok(Started {
+                    tree,
+                    name,
+                    supervisor: supervise(
+                        Arc::clone(&connector),
+                        Ok(None),
+                        revalidation(Some(mounted)),
+                    ),
+                });
+            }
+            Err(replay_error) => {
+                replayed.release();
+                report(format_args!(
+                    "catalog cache: could not replay the recording for {label}: {replay_error:#}"
+                ));
+            }
+        }
+    }
+    let live = paths.reservation();
+    let (tree, initial, mounted) =
+        match connect_server(&connector, &mut cancelled, tools, paths).await {
+            Ok((tree, session, recording)) => {
+                if let Some(cache) = &cache
+                    && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
+                {
+                    report(format_args!(
+                        "catalog cache: could not store the recording for {label}: {error:#}"
+                    ));
+                }
+                let mounted = recording.digest();
+                (
+                    tree,
+                    Ok(Some(Live::new(label, session, None))),
+                    Some(mounted),
+                )
+            }
+            Err(error) => {
+                let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
+                if error.downcast_ref::<StartupCancelled>().is_none() {
+                    report(format_args!("{text}"));
+                }
+                live.release();
+                (tree::Tree::empty(bytes, naming)?, Err(text), None)
+            }
+        };
     Ok(Started {
-        status: ServerStatus {
-            name,
-            since: SystemTime::now(),
-            outcome,
-        },
         tree,
-        service,
+        name,
+        supervisor: supervise(Arc::clone(&connector), initial, revalidation(mounted)),
     })
 }
 
 async fn connect_server(
-    server: &mut Server,
-    token: Result<Option<String>>,
-    token_envs: &Arc<[String]>,
+    connector: &Connector,
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
 ) -> Result<(tree::Tree, mcp::Session, mcp::Recording)> {
-    let label = server.name.clone().unwrap_or_else(|| "MCP server".into());
-    #[cfg(unix)]
-    server
-        .check_token_file()
-        .with_context(|| format!("connecting to {label}"))?;
-    let token = token.with_context(|| format!("connecting to {label}"))?;
-    server
-        .check_bearer_transport(token.is_some())
-        .with_context(|| format!("connecting to {label}"))?;
-    let auth = server.auth(token.as_deref(), token_envs.clone());
-    let connect = mcp::connect(&server.uri, &server.command, auth, token_envs);
+    let label = connector.label();
+    let server = &connector.server;
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
-        result = connect => result.with_context(|| format!("connecting to {label}")),
+        result = connector.open() => result,
     }?;
     let source = mcp::Source::live(service.peer().clone())
         .with_context(|| format!("connecting to {label}"))?;
@@ -870,24 +1268,28 @@ async fn connect_server(
     }
 }
 
-/// Keeps the MCP clients and their resource watchers alive for a mounted VFS.
-/// A server that failed to start has no session.
-pub struct Sessions(pub(crate) Vec<Option<mcp::Session>>);
+/// Keeps the supervisors of a mounted VFS: each one starts its MCP server on first use and
+/// stops it at shutdown.
+pub struct Sessions(pub(crate) Vec<Arc<Supervisor<Live>>>);
 
 impl Sessions {
     pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.0.into_iter().flatten().collect()).await
+        stop_servers(self.0).await
     }
 }
 
-async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
+async fn stop_servers(servers: Vec<Arc<Supervisor<Live>>>) -> Result<()> {
     let mut pending = JoinSet::new();
-    for service in services {
-        pending.spawn(service.cancel());
+    for server in servers {
+        pending.spawn(async move { server.shutdown().await });
     }
     let mut stopped = Ok(());
     while let Some(result) = pending.join_next().await {
-        stopped = stopped.and(result.and_then(|result| result).map(|_| ()));
+        let outcome = match result {
+            Ok(stop) => stop.map_err(anyhow::Error::msg),
+            Err(error) => Err(error.into()),
+        };
+        stopped = stopped.and(outcome);
     }
     stopped.context("closing MCP sessions")
 }
@@ -897,7 +1299,7 @@ pub(crate) async fn start_servers(
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
-) -> Result<Option<(tree::Tree, Sessions, Vec<ServerStatus>)>> {
+) -> Result<Option<(tree::Tree, Sessions, Vec<Option<String>>)>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
@@ -948,53 +1350,56 @@ pub(crate) async fn start_servers(
         }
     }
     if stop_requested || failure.is_some() {
-        let services = started
+        let supervisors = started
             .into_iter()
-            .filter_map(|(_, server)| server.service)
+            .map(|(_, server)| server.supervisor)
             .collect();
-        let stopped = stop_servers(services).await;
+        let stopped = stop_servers(supervisors).await;
         if stop_requested {
             return stopped.map(|()| None);
         }
         return Err(failure.unwrap());
     }
-    // The merged tree records each backend by its position in the services slice.
+    // The merged tree records each backend by its position in the supervisors slice.
     started.sort_unstable_by_key(|(index, _)| *index);
     let mut catalogs = Vec::with_capacity(started.len());
-    let mut services = Vec::with_capacity(started.len());
-    let mut statuses = Vec::with_capacity(started.len());
+    let mut supervisors = Vec::with_capacity(started.len());
+    let mut names = Vec::with_capacity(started.len());
     for (_, server) in started {
-        catalogs.push((server.status.name.clone(), server.tree));
-        services.push(server.service);
-        statuses.push(server.status);
+        catalogs.push((server.name.clone(), server.tree));
+        supervisors.push(server.supervisor);
+        names.push(server.name);
     }
-    let tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
-        Ok(catalogs.pop().unwrap().1)
+    let tree = finalize(catalogs, &tools);
+    match tree {
+        Ok(tree) => Ok(Some((tree, Sessions(supervisors), names))),
+        Err(error) => {
+            // The tree error is the one that surfaces; a failed stop adds nothing to it.
+            let _ = stop_servers(supervisors).await;
+            Err(error)
+        }
+    }
+}
+
+/// The steps that turn the servers' catalogs into the mounted namespace. A catalog that fails
+/// them cannot be mounted.
+fn finalize(
+    mut catalogs: Vec<(Option<String>, tree::Tree)>,
+    tools: &ToolForm,
+) -> Result<tree::Tree> {
+    let mut tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
+        catalogs.pop().unwrap().1
     } else {
         tree::Tree::merge(
             catalogs
                 .into_iter()
                 .map(|(name, tree)| (name.expect("server names in a named mount"), tree))
                 .collect(),
-        )
+        )?
     };
-    let tree = tree.and_then(|mut tree| {
-        tree.add_status()?;
-        tree.finish(&tools)?;
-        Ok(tree)
-    });
-    match tree {
-        Ok(tree) => {
-            for service in services.iter().flatten() {
-                mcp::watch_resources(service);
-            }
-            Ok(Some((tree, Sessions(services), statuses)))
-        }
-        Err(error) => {
-            let _ = stop_servers(services.into_iter().flatten().collect()).await;
-            Err(error)
-        }
-    }
+    tree.add_status()?;
+    tree.finish(tools)?;
+    Ok(tree)
 }
 
 /// Drop userinfo, query and fragment from every copy of the server URL in an error text: the
@@ -1022,22 +1427,23 @@ fn redact_endpoint(error: String, uri: &str) -> String {
 }
 
 /// The `status` file: one tab-separated line per server, `name state since detail`.
-pub(crate) fn render_status(statuses: &[ServerStatus]) -> Vec<u8> {
+pub(crate) fn render_status<'a>(
+    servers: impl IntoIterator<Item = (Option<&'a str>, Snapshot)>,
+) -> Vec<u8> {
     let mut out = String::new();
-    for status in statuses {
-        let (state, detail) = match &status.outcome {
-            Ok(()) => ("ready", ""),
-            Err(error) => ("failed", error.as_str()),
+    for (name, snapshot) in servers {
+        let (state, detail) = match (snapshot.phase, snapshot.failure.as_deref()) {
+            (Phase::Running, _) => ("ready", snapshot.note.as_deref().unwrap_or("")),
+            (Phase::Starting, _) => ("starting", ""),
+            (Phase::Stopping, _) => ("stopping", ""),
+            (Phase::Stopped, Some(detail)) => ("failed", detail),
+            (Phase::Stopped, None) => ("cold", ""),
         };
         let detail = detail.replace(['\t', '\n'], " ");
         out.push_str(&format!(
             "{}\t{state}\t{}\t{detail}\n",
-            status
-                .name
-                .as_deref()
-                .unwrap_or("-")
-                .replace(['\t', '\n'], " "),
-            rfc3339(status.since),
+            name.unwrap_or("-").replace(['\t', '\n'], " "),
+            rfc3339(snapshot.since),
         ));
     }
     out.into_bytes()
@@ -1098,13 +1504,14 @@ mod tests {
 
     #[test]
     fn a_status_row_keeps_one_line_and_four_columns() {
-        let status = ServerStatus {
-            name: Some("a\tb\nc".into()),
+        let snapshot = Snapshot {
+            phase: Phase::Stopped,
             since: SystemTime::UNIX_EPOCH,
-            outcome: Err("x\ty\nz".into()),
+            failure: Some("x\ty\nz".into()),
+            note: None,
         };
         assert_eq!(
-            String::from_utf8(render_status(&[status])).unwrap(),
+            String::from_utf8(render_status([(Some("a\tb\nc"), snapshot)])).unwrap(),
             "a b c\tfailed\t1970-01-01T00:00:00Z\tx y z\n"
         );
     }
@@ -1449,10 +1856,11 @@ mod tests {
 
     #[test]
     fn a_url_with_userinfo_keeps_no_catalog_cache() {
-        // Mutation: drop the userinfo check in `sends_credential` -> this test fails.
+        // Mutation: drop the userinfo or query check in `sends_credential` -> this test fails.
         for (uri, cached) in [
             ("https://user:secret@example.test/mcp", false),
             ("https://user@example.test/mcp", false),
+            ("https://example.test/mcp?key=secret", false),
             ("https://example.test/mcp", true),
         ] {
             let args = ["--cache-dir", "/tmp/oxmcp-cache", uri, "/mnt"];
@@ -1799,7 +2207,11 @@ mod tests {
         let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let policy = command_policy(&servers).unwrap();
         let token_envs = token_environment(&servers);
-        let Some(credential::Auth::Command(helper)) = servers[0].auth(None, token_envs) else {
+        let connector = Connector {
+            server: servers.remove(0),
+            token_envs,
+        };
+        let Some(credential::Auth::Command(helper)) = connector.auth(None) else {
             panic!("expected a credential helper");
         };
         let expected = [
@@ -1847,11 +2259,29 @@ mod tests {
             ]
             .map(OsString::from);
             let (_, servers, _, _) = parse_mount(&args).unwrap();
+            let token = servers[0].bearer_token_with(snapshot).unwrap();
             assert_eq!(
-                servers[0].bearer_token_with(snapshot).unwrap(),
-                Some(format!("token-of-{name}"))
+                token.as_ref().map(|token| token.as_str()),
+                Some(format!("token-of-{name}").as_str())
             );
         }
+    }
+
+    // Mutation: drop the `legacy_token_reported` swap in `bearer_token_with` -> the second count is 2.
+    #[test]
+    fn the_deprecated_default_token_name_is_reported_once_per_server() {
+        let captured = crate::Captured::start();
+        let args = ["https://example.invalid", "/mnt"].map(OsString::from);
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        let legacy = |name: &str| (name == LEGACY_TOKEN_ENV).then(|| "old".to_owned());
+        for _ in 0..3 {
+            let token = servers[0].bearer_token_with(legacy).unwrap();
+            assert_eq!(token.as_ref().map(|token| token.as_str()), Some("old"));
+        }
+        assert_eq!(
+            captured.lines(),
+            ["MCPFS_BEARER_TOKEN is deprecated, use OXMCP_BEARER_TOKEN"]
+        );
     }
 
     fn mount_args(extra: &[&str]) -> Vec<OsString> {
@@ -2129,7 +2559,7 @@ mod tests {
             .map(Into::into)
             .collect();
         let (_, servers, _, _) = parse_mount(&args).unwrap();
-        let (_, sessions, statuses) = start_servers(
+        let (_, sessions, _) = start_servers(
             servers,
             NamingPolicy::Posix,
             ToolForm::bash("oxmcp-tool"),
@@ -2138,11 +2568,11 @@ mod tests {
         .await
         .unwrap()
         .expect("a failed server must not fail the mount");
-        assert!(sessions.0.iter().all(Option::is_none));
-        statuses[0]
-            .outcome
-            .clone()
-            .expect_err("startup must fail: nothing serves these URLs")
+        let snapshot = sessions.0[0].snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        snapshot
+            .failure
+            .expect("startup must fail: nothing serves these URLs")
     }
 
     #[tokio::test]
@@ -2375,7 +2805,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let error = started.status.outcome.as_ref().unwrap_err();
+        let error = started.supervisor.snapshot().failure.unwrap();
         assert!(error.contains("tools page 2"), "{error}");
         let probe = CatalogBudget::with_limit(before);
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
@@ -2402,18 +2832,19 @@ mod tests {
         let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
             .await
             .unwrap();
-        started.status.outcome.as_ref().unwrap();
-        started.service.unwrap().cancel().await.unwrap();
+        assert_eq!(started.supervisor.snapshot().phase, Phase::Running);
+        started.supervisor.shutdown().await.unwrap();
 
-        // With the marker the live attempt fails at once and the replay is the only build:
-        // one byte less than it needs makes it fail part-way.
+        // With the marker the replay is the only build: one byte less than it needs makes it
+        // fail part-way.
         std::fs::write(&marker, b"").unwrap();
         let (server, paths) = start(1 << 30);
         let bytes = paths.bytes.clone();
         let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
             .await
             .unwrap();
-        assert!(started.status.outcome.is_err());
+        assert_eq!(started.supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(started.supervisor.snapshot().failure, None);
         let limit = (1 << 30) - bytes.remaining() - 1;
         let (server, paths) = start(limit);
         let bytes = paths.bytes.clone();
@@ -2422,7 +2853,7 @@ mod tests {
         let started = start_server(server, Arc::from([]), cancelled, &tools, paths)
             .await
             .expect("the empty fallback must fit what the discarded replay released");
-        assert!(started.status.outcome.is_err());
+        assert!(started.supervisor.snapshot().failure.is_some());
         let probe = CatalogBudget::with_limit(limit);
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         assert_eq!(bytes.remaining(), probe.remaining());
@@ -2451,7 +2882,7 @@ mod tests {
         .await
         .unwrap();
         assert!(captured.lines().is_empty(), "{:?}", captured.lines());
-        let error = started.status.outcome.as_ref().unwrap_err();
+        let error = started.supervisor.snapshot().failure.unwrap();
         assert!(error.contains("startup cancelled"), "{error}");
     }
 
@@ -2473,7 +2904,328 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(started.status.outcome.is_err());
+        assert!(started.supervisor.snapshot().failure.is_some());
         assert_eq!(captured.lines().len(), 1, "{:?}", captured.lines());
+    }
+
+    // The revalidation of the fixture server, which the cache directory `dir` is for.
+    fn fixture_revalidation(dir: &Path, template: tree::Paths) -> Arc<Revalidation> {
+        let marker = dir.join("fail");
+        let args = crate::tests::cached_fixture_args(dir, &marker, "");
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
+        let server = servers.pop().unwrap();
+        let cache = server
+            .cache(&server.bearer_token())
+            .expect("the fixture is cached");
+        Revalidation::new(
+            Arc::new(Connector {
+                server,
+                token_envs: Arc::from([]),
+            }),
+            cache,
+            None,
+            template,
+            ToolForm::bash("oxmcp-tool"),
+        )
+    }
+
+    fn one_server() -> tree::Paths {
+        tree::Paths::for_mount(1, false).unwrap().pop().unwrap()
+    }
+
+    fn recorded(revalidation: &Revalidation) -> bool {
+        catalog_cache::load(&revalidation.cache.dir, &revalidation.cache.key).is_some()
+    }
+
+    #[tokio::test]
+    async fn a_catalog_the_mount_could_not_finish_building_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = fixture_revalidation(dir.path(), one_server());
+        let session = probe.connector.open().await.unwrap();
+
+        // What building the tree takes from the pool, and what finishing it takes after that.
+        let paths = one_server().restarted().unwrap();
+        let (budget, server) = (paths.bytes.clone(), &probe.connector.server);
+        let full = budget.remaining();
+        let source = mcp::Source::live(session.peer().clone()).unwrap();
+        let tree = mcp::catalog(
+            &source,
+            &server.resources,
+            &server.tool_filter,
+            &probe.tools,
+            paths,
+        )
+        .await
+        .unwrap();
+        let built = full - budget.remaining();
+        finalize(vec![(None, tree)], &probe.tools).unwrap();
+        let finished = full - budget.remaining();
+        assert!(finished > built);
+
+        let short =
+            fixture_revalidation(dir.path(), one_server().tightened((built + finished) / 2));
+        let error = short
+            .run(session.peer(), &Arc::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("byte limit"), "{error:#}");
+        assert!(!recorded(&short));
+
+        let exact = fixture_revalidation(dir.path(), one_server().tightened(finished));
+        assert_eq!(
+            exact.run(session.peer(), &Arc::default()).await.unwrap(),
+            CatalogState::Changed
+        );
+        assert!(recorded(&exact));
+        session.cancel().await.unwrap();
+    }
+
+    // Two servers of one mount, with a cache directory each or with the same one, a live
+    // session to fetch from, and what the catalog takes from the mount in each projection.
+    struct Pair {
+        first: Arc<Revalidation>,
+        second: Arc<Revalidation>,
+        cost: (usize, usize),
+        session: mcp::Session,
+        _dirs: Vec<tempfile::TempDir>,
+    }
+
+    async fn pair(shared: bool, leave: impl FnOnce(usize, usize) -> (usize, usize)) -> Pair {
+        let dirs: Vec<_> = (0..if shared { 1 } else { 2 })
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect();
+        let dir = |index: usize| dirs[index.min(dirs.len() - 1)].path();
+        let probe = fixture_revalidation(dir(0), one_server());
+        let session = probe.connector.open().await.unwrap();
+        let recording = probe.fetch(session.peer()).await.unwrap();
+
+        // Measured on a mount of its own, so that the real one starts untouched.
+        let measuring = tree::Paths::for_mount(2, false).unwrap();
+        let paths = measuring[0].restarted().unwrap();
+        let (budget, attempt) = (paths.bytes.clone(), paths.reservation());
+        let before = budget.remaining();
+        let server = &probe.connector.server;
+        let tree = mcp::catalog(
+            &mcp::Source::replay(recording),
+            &server.resources,
+            &server.tool_filter,
+            &probe.tools,
+            paths,
+        )
+        .await
+        .unwrap();
+        finalize(vec![(server.name.clone(), tree)], &probe.tools).unwrap();
+        let cost = (before - budget.remaining(), attempt.nodes());
+        assert!(cost.1 >= 2);
+
+        let mount = tree::Paths::for_mount(2, false).unwrap();
+        let (bytes, nodes) = leave(cost.0, cost.1);
+        mount[0].leave(bytes, nodes);
+        Pair {
+            first: fixture_revalidation(dir(0), mount[0].restarted().unwrap()),
+            second: fixture_revalidation(dir(1), mount[1].restarted().unwrap()),
+            cost,
+            session,
+            _dirs: dirs,
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_catalogs_of_one_mount_are_held_to_what_the_mount_has_left_together() {
+        // Room for one changed catalog and a half in bytes, and plenty of nodes: only the bytes
+        // can refuse the second.
+        let pair = pair(false, |bytes, nodes| (bytes + bytes / 2, nodes * 4)).await;
+        let stopped = Arc::default();
+
+        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        assert!(recorded(&pair.first));
+        assert_eq!(pair.first.template.taken(), Some(pair.cost));
+        let error = pair
+            .second
+            .run(pair.session.peer(), &stopped)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("left after the other servers' changed catalogs"),
+            "{error:#}"
+        );
+        assert!(!recorded(&pair.second));
+        assert_eq!(pair.second.template.taken(), None);
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn returning_to_the_mounted_catalog_still_charges_for_the_replacement() {
+        let pair = pair(false, |bytes, nodes| (bytes + bytes / 2, nodes * 4)).await;
+        let mounted = pair
+            .first
+            .fetch(pair.session.peer())
+            .await
+            .unwrap()
+            .digest();
+        let first = Arc::into_inner(pair.first).unwrap();
+        let first = Revalidation::new(
+            first.connector,
+            first.cache,
+            Some(mounted),
+            first.template,
+            first.tools,
+        );
+        let previous = serde_json::from_value(serde_json::json!({
+            "capabilities": {"resources": true, "tools": true, "skills": null},
+            "pages": []
+        }))
+        .unwrap();
+        catalog_cache::store(&first.cache.dir, &first.cache.key, &previous).unwrap();
+        assert_ne!(
+            catalog_cache::load(&first.cache.dir, &first.cache.key)
+                .unwrap()
+                .digest(),
+            mounted
+        );
+        let stopped = Arc::default();
+        assert_eq!(
+            first.run(pair.session.peer(), &stopped).await.unwrap(),
+            CatalogState::Current
+        );
+        assert_eq!(
+            catalog_cache::load(&first.cache.dir, &first.cache.key)
+                .unwrap()
+                .digest(),
+            mounted
+        );
+        assert_eq!(first.template.taken(), Some(pair.cost));
+        let error = pair
+            .second
+            .run(pair.session.peer(), &stopped)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("left after the other servers"),
+            "{error:#}"
+        );
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_nodes_a_changed_catalog_projects_count_against_the_mount_too() {
+        let pair = pair(false, |bytes, nodes| (bytes * 4, nodes - 1)).await;
+        let error = pair
+            .first
+            .run(pair.session.peer(), &Arc::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("and {} nodes left", pair.cost.1 - 1)),
+            "{error:#}"
+        );
+        assert!(!recorded(&pair.first));
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_catalog_that_could_not_be_written_gives_back_what_it_took() {
+        let pair = pair(false, |bytes, nodes| (bytes + bytes / 2, nodes + nodes / 2)).await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // The cache directory is a file, so the write fails after the reservation.
+        let unwritable =
+            fixture_revalidation(file.path(), pair.first.template.restarted().unwrap());
+        assert!(
+            unwritable
+                .run(pair.session.peer(), &Arc::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(pair.first.template.taken(), None);
+
+        pair.second
+            .run(pair.session.peer(), &Arc::default())
+            .await
+            .unwrap();
+        assert!(recorded(&pair.second));
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn servers_that_read_one_cache_file_each_take_their_share_for_one_replacement() {
+        let pair = pair(true, |bytes, nodes| (bytes * 4, nodes * 4)).await;
+        assert_eq!(pair.first.cache.key, pair.second.cache.key);
+
+        pair.first
+            .run(pair.session.peer(), &Arc::default())
+            .await
+            .unwrap();
+        assert!(recorded(&pair.first));
+        assert_eq!(pair.first.template.taken(), Some(pair.cost));
+        assert_eq!(pair.second.template.taken(), Some(pair.cost));
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shared_cache_file_is_not_replaced_when_one_of_its_servers_cannot_take_its_share() {
+        // The file costs each of the two servers what it costs one; only one and a half fit.
+        let pair = pair(true, |bytes, nodes| (bytes + bytes / 2, nodes * 4)).await;
+
+        let error = pair
+            .first
+            .run(pair.session.peer(), &Arc::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("left after the other servers' changed catalogs"),
+            "{error:#}"
+        );
+        assert!(!recorded(&pair.first));
+        // The share the first reader had already set aside went back with the refusal.
+        assert_eq!(pair.first.template.taken(), None);
+        assert_eq!(pair.second.template.taken(), None);
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_that_already_holds_the_fetched_catalog_leaves_the_reservations_alone() {
+        let pair = pair(false, |bytes, nodes| (bytes * 4, nodes * 4)).await;
+        let stopped = Arc::default();
+        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        // A smaller figure, as a rerun with other paging could produce.
+        pair.first.template.reserve_growth(1, 1).unwrap().commit();
+
+        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        assert_eq!(pair.first.template.taken(), Some((1, 1)));
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_records_and_reserves_nothing() {
+        let pair = pair(false, |bytes, nodes| (bytes * 4, nodes * 4)).await;
+        let stopped = Arc::new(AtomicBool::new(true));
+
+        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        assert!(!recorded(&pair.first));
+        assert_eq!(pair.first.template.taken(), None);
+
+        stopped.store(false, Ordering::Release);
+        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        assert!(recorded(&pair.first));
+        pair.session.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_for_a_cache_write_already_begun() {
+        let dir = tempfile::tempdir().unwrap();
+        let revalidation = fixture_revalidation(dir.path(), one_server());
+        let session = revalidation.connector.open().await.unwrap();
+        let live = Live::new("fixture".into(), session, Some(Arc::clone(&revalidation)));
+
+        let writing = revalidation.file.publishing.lock().await;
+        let mut stop = live.stop();
+        assert!(futures::FutureExt::now_or_never(stop.as_mut()).is_none());
+        assert!(
+            live.session.lock().unwrap().is_some(),
+            "the session was stopped while a cache write was in flight"
+        );
+        drop(writing);
+        stop.await.unwrap();
+        assert!(live.session.lock().unwrap().is_none());
     }
 }

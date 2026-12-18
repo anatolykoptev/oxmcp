@@ -22,6 +22,19 @@ pub(crate) const DESCRIPTION: &str = "user.mcp.description";
 pub(crate) const FRONTMATTER: &str = "user.mcp.frontmatter";
 pub(crate) const NAMESPACES: [&str; 3] = ["tools", "resources", "skills"];
 
+impl NamingPolicy {
+    /// Whether a named server needs the ~server- prefix at the mount root.
+    pub fn reserves_server_name(self, name: &str) -> bool {
+        match self {
+            Self::Posix => NAMESPACES.contains(&name) || matches!(name, "search" | "status"),
+            Self::Windows => NAMESPACES
+                .iter()
+                .chain(&["search.exe", "status"])
+                .any(|fixed| fixed.eq_ignore_ascii_case(name)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Resource {
     pub(crate) uri: String,
@@ -206,6 +219,90 @@ pub(crate) fn uri_path(uri: &str) -> Vec<String> {
 // into inodes. A conservative bound also limits temporary, unshared path keys.
 const MAX_PROJECTED_NODES: usize = 262_144;
 
+/// The budgets a server's collector began with, before any catalog build charged them.
+#[derive(Clone, Copy)]
+struct Start {
+    nodes: usize,
+    fixed_bytes: usize,
+    servers: usize,
+    index: usize,
+}
+
+/// What a mount's servers have set aside, since the mount began, for catalogs that changed
+/// later. A server's entry replaces its earlier one, and each reservation is checked under one
+/// lock against what the mount has left less the other servers' entries.
+struct Grown {
+    bytes: CatalogBudget,
+    nodes: Arc<Mutex<usize>>,
+    taken: Mutex<BTreeMap<usize, (usize, usize)>>,
+    files: Mutex<BTreeMap<String, Arc<CacheFile>>>,
+}
+
+/// A server of the mount that reads a cache file. Held weakly: the server owns the collector
+/// that owns this registry.
+pub(crate) trait Reader: Send + Sync {
+    /// Builds the catalog `recording` the way the next mount would for this server, and sets
+    /// aside what it takes. `None` when the mount has no other server to share a budget with.
+    fn reserve(
+        &self,
+        recording: &crate::mcp::Recording,
+    ) -> futures::future::BoxFuture<'_, Result<Option<Growth>>>;
+}
+
+/// The servers of a mount that read one cache file, and the lock that serializes replacing it.
+#[derive(Default)]
+pub(crate) struct CacheFile {
+    pub(crate) publishing: Arc<tokio::sync::Mutex<()>>,
+    readers: Mutex<Vec<std::sync::Weak<dyn Reader>>>,
+}
+
+impl CacheFile {
+    /// The servers that read the file and are still part of the mount.
+    pub(crate) fn readers(&self) -> Vec<Arc<dyn Reader>> {
+        self.readers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
+}
+
+/// Bytes and nodes set aside for one server's changed catalog. Until `commit` the server keeps
+/// the larger of its old and new entry, so nothing another server takes meanwhile is lost if
+/// the write fails; dropped before `commit`, it restores the old entry.
+pub(crate) struct Growth {
+    grown: Arc<Grown>,
+    server: usize,
+    before: Option<(usize, usize)>,
+    target: (usize, usize),
+    committed: bool,
+}
+
+impl Growth {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        self.grown
+            .taken
+            .lock()
+            .unwrap()
+            .insert(self.server, self.target);
+    }
+}
+
+impl Drop for Growth {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut taken = self.grown.taken.lock().unwrap();
+        match self.before {
+            Some(before) => taken.insert(self.server, before),
+            None => taken.remove(&self.server),
+        };
+    }
+}
+
 pub(crate) struct Paths {
     paths: BTreeMap<Vec<String>, usize>,
     entries: Vec<Entry>,
@@ -216,6 +313,8 @@ pub(crate) struct Paths {
     naming: NamingPolicy,
     windows_prefix: usize,
     windows_skill_roots: BTreeMap<usize, String>,
+    start: Start,
+    grown: Arc<Grown>,
 }
 
 /// The bytes and projected nodes one catalog build attempt took from the budgets its
@@ -230,6 +329,11 @@ impl Reservation {
     #[cfg(test)]
     pub(crate) fn remaining_nodes(&self) -> usize {
         *self.remaining.lock().unwrap()
+    }
+
+    /// The projected nodes this attempt has taken so far.
+    pub(crate) fn nodes(&self) -> usize {
+        *self.nodes.lock().unwrap()
     }
 
     pub(crate) fn release(&self) {
@@ -270,6 +374,7 @@ impl Paths {
             paths[0].bytes.charge_fixed(image.len())?;
             let published = windows_names::servers(names)?;
             for (index, path) in paths.iter_mut().enumerate() {
+                path.start.fixed_bytes = image.len();
                 path.naming = naming;
                 if let Some((_, directory)) = published.get(index) {
                     path.windows_prefix = windows_names::units(directory) + 1;
@@ -290,10 +395,17 @@ impl Paths {
             .checked_sub(servers)
             .and_then(|n| n.checked_sub(1 + usize::from(named)))
             .context("catalog exceeds projected node limit")?;
+        let remaining_nodes = remaining;
         let remaining = Arc::new(Mutex::new(remaining));
         let bytes = CatalogBudget::default();
+        let grown = Arc::new(Grown {
+            bytes: bytes.clone(),
+            nodes: Arc::clone(&remaining),
+            taken: Mutex::default(),
+            files: Mutex::default(),
+        });
         Ok((0..servers)
-            .map(|_| Self {
+            .map(|index| Self {
                 paths: BTreeMap::new(),
                 entries: Vec::new(),
                 bytes: bytes.child(),
@@ -303,6 +415,13 @@ impl Paths {
                 naming: NamingPolicy::Posix,
                 windows_prefix: 0,
                 windows_skill_roots: BTreeMap::new(),
+                start: Start {
+                    nodes: remaining_nodes,
+                    fixed_bytes: 0,
+                    servers,
+                    index,
+                },
+                grown: Arc::clone(&grown),
             })
             .collect())
     }
@@ -328,7 +447,109 @@ impl Paths {
             naming: self.naming,
             windows_prefix: self.windows_prefix,
             windows_skill_roots: BTreeMap::new(),
+            start: self.start,
+            grown: Arc::clone(&self.grown),
         }
+    }
+
+    /// A fresh collector with the budgets this one began with: the byte pool and node budget
+    /// the mount has charged since are not shared, so a later fetch is limited on its own.
+    pub(crate) fn restarted(&self) -> Result<Paths> {
+        let bytes = CatalogBudget::default();
+        bytes.charge_fixed(self.start.fixed_bytes)?;
+        Ok(Paths {
+            paths: BTreeMap::new(),
+            entries: Vec::new(),
+            bytes: bytes.child(),
+            remaining: Arc::new(Mutex::new(self.start.nodes)),
+            nodes: Arc::default(),
+            projections: self.projections,
+            naming: self.naming,
+            windows_prefix: self.windows_prefix,
+            windows_skill_roots: BTreeMap::new(),
+            start: self.start,
+            grown: Arc::clone(&self.grown),
+        })
+    }
+
+    /// How many servers the mount this collector was made for has.
+    pub(crate) fn mount_servers(&self) -> usize {
+        self.start.servers
+    }
+
+    /// Sets aside `bytes` and `nodes` for this server's changed catalog, in place of what it set
+    /// aside before. They must fit what the mount has left after the other servers' changed
+    /// catalogs; if they do not, nothing changes.
+    pub(crate) fn reserve_growth(&self, bytes: usize, nodes: usize) -> Result<Growth> {
+        let server = self.start.index;
+        let mut taken = self.grown.taken.lock().unwrap();
+        let (others_bytes, others_nodes) = taken
+            .iter()
+            .filter(|(index, _)| **index != server)
+            .fold((0, 0), |(bytes, nodes), (_, (more_bytes, more_nodes))| {
+                (bytes + more_bytes, nodes + more_nodes)
+            });
+        let left_bytes = self.grown.bytes.remaining().saturating_sub(others_bytes);
+        let left_nodes = self
+            .grown
+            .nodes
+            .lock()
+            .unwrap()
+            .saturating_sub(others_nodes);
+        ensure!(
+            bytes <= left_bytes && nodes <= left_nodes,
+            "the catalog needs {bytes} bytes and {nodes} projected nodes; the mount has {left_bytes} bytes and {left_nodes} nodes left after the other servers' changed catalogs"
+        );
+        let before = taken.get(&server).copied();
+        let held = before.map_or((bytes, nodes), |(old_bytes, old_nodes)| {
+            (bytes.max(old_bytes), nodes.max(old_nodes))
+        });
+        taken.insert(server, held);
+        Ok(Growth {
+            grown: Arc::clone(&self.grown),
+            server,
+            before,
+            target: (bytes, nodes),
+            committed: false,
+        })
+    }
+
+    /// Registers a server that reads the cache file `file` and returns the file's record.
+    pub(crate) fn register(
+        &self,
+        file: &str,
+        reader: std::sync::Weak<dyn Reader>,
+    ) -> Arc<CacheFile> {
+        let mut files = self.grown.files.lock().unwrap();
+        let record = Arc::clone(files.entry(file.to_owned()).or_default());
+        record.readers.lock().unwrap().push(reader);
+        record
+    }
+
+    /// What this server has set aside for a changed catalog.
+    #[cfg(test)]
+    pub(crate) fn taken(&self) -> Option<(usize, usize)> {
+        self.grown
+            .taken
+            .lock()
+            .unwrap()
+            .get(&self.start.index)
+            .copied()
+    }
+
+    /// Leaves the mount only `bytes` and `nodes` for catalogs that change after it began.
+    #[cfg(test)]
+    pub(crate) fn leave(&self, bytes: usize, nodes: usize) {
+        let pool = &self.grown.bytes;
+        pool.charge_fixed(pool.remaining() - bytes).unwrap();
+        *self.grown.nodes.lock().unwrap() = nodes;
+    }
+
+    /// The same collector, restarting with only `remaining` bytes of the pool left.
+    #[cfg(test)]
+    pub(crate) fn tightened(mut self, remaining: usize) -> Self {
+        self.start.fixed_bytes = CatalogBudget::default().remaining() - remaining;
+        self
     }
 
     pub(crate) fn naming(&self) -> NamingPolicy {
@@ -703,10 +924,7 @@ impl Tree {
             ensure!(!name.is_empty(), "server name cannot be empty");
             let (label, directory) = published.get(server).cloned().unwrap_or_else(|| {
                 let label = component(&name);
-                let directory = if NAMESPACES.contains(&name.as_str())
-                    || name == "search"
-                    || name == "status"
-                {
+                let directory = if NamingPolicy::Posix.reserves_server_name(&name) {
                     format!("~server-{name}")
                 } else {
                     label.clone()
@@ -1118,6 +1336,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_reservation_keeps_the_larger_of_old_and_new_in_each_limit_until_it_commits() {
+        let mount = Paths::for_mount(2, false).unwrap();
+        mount[0].leave(20, 20);
+        mount[0].reserve_growth(15, 15).unwrap().commit();
+
+        // Bytes shrink while nodes grow.
+        let changing = mount[0].reserve_growth(5, 18).unwrap();
+        // 15 bytes and 18 nodes are still held: 5 and 2 are left.
+        assert!(mount[1].reserve_growth(6, 1).is_err());
+        assert!(mount[1].reserve_growth(1, 3).is_err());
+        drop(changing);
+
+        // Nodes shrink while bytes grow. Neither can be spent before commit.
+        let changing = mount[0].reserve_growth(18, 5).unwrap();
+        assert!(mount[1].reserve_growth(1, 6).is_err());
+        assert!(mount[1].reserve_growth(3, 1).is_err());
+        drop(changing);
+
+        // The old entry is back, not the intermediate one: exactly 5 and 5 are left.
+        assert_eq!(mount[0].taken(), Some((15, 15)));
+        assert!(mount[1].reserve_growth(6, 5).is_err());
+        assert!(mount[1].reserve_growth(5, 6).is_err());
+        mount[1].reserve_growth(5, 5).unwrap().commit();
+
+        // Committing is what lowers it.
+        mount[0].reserve_growth(5, 15).unwrap().commit();
+        assert_eq!(mount[0].taken(), Some((5, 15)));
+    }
+
+    #[test]
     fn the_shared_launcher_image_charge_survives_a_failed_first_server() {
         let image = ToolForm::Executable(Arc::from(vec![0u8; 4096]));
         let paths =
@@ -1126,6 +1374,30 @@ mod tests {
         let after_charge = paths[1].bytes.remaining();
         paths[0].bytes.refund();
         assert_eq!(paths[1].bytes.remaining(), after_charge);
+    }
+
+    #[test]
+    fn a_restarted_collector_starts_with_the_mounts_budgets_not_what_the_mount_spent() {
+        let image = ToolForm::Executable(Arc::from(vec![0u8; 4096]));
+        let mount = || {
+            Paths::for_mount_options(1, ["a"].into_iter(), NamingPolicy::Windows, &image)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let untouched = mount();
+        let spent = mount();
+        spent.bytes.charge(1000).unwrap();
+        *spent.remaining.lock().unwrap() -= 5;
+
+        let restarted = spent.restarted().unwrap();
+        assert_eq!(restarted.bytes.remaining(), untouched.bytes.remaining());
+        assert_eq!(
+            *restarted.remaining.lock().unwrap(),
+            *untouched.remaining.lock().unwrap()
+        );
+        assert_eq!(restarted.windows_prefix, untouched.windows_prefix);
+        assert!(spent.bytes.remaining() < restarted.bytes.remaining());
     }
 
     #[test]
