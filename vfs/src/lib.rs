@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -299,7 +300,8 @@ pub struct ToolOutput {
 
 struct OpenFile {
     ino: u64,
-    bytes: Arc<[u8]>,
+    // Whoever holds these bytes holds what they cost: a search script carries its budget charge.
+    bytes: Bytes,
     modified: SystemTime,
     _handle: Option<OwnedSemaphorePermit>,
     _snapshot: Option<OwnedSemaphorePermit>,
@@ -691,10 +693,14 @@ impl Vfs {
                         report(format_args!("resources/read: {e:#}"));
                         FsError::Io
                     })?;
-                (data.bytes, Some((data.mime, data.digest, data.fetched)))
+                (
+                    Bytes::from_owner(data.bytes),
+                    Some((data.mime, data.digest, data.fetched)),
+                )
             }
         };
-        // The catalog already owns script bytes. Charge each resource snapshot,
+        // A search script carries its own catalog charge in its bytes, which this handle now
+        // holds. Charge each resource snapshot,
         // including shared cache hits, so cache eviction cannot increase this budget.
         let snapshot = self
             .open_budget
@@ -835,7 +841,11 @@ impl Vfs {
         if open.open.get(&fh).map(|file| file.ino) != Some(ino) {
             return Err(FsError::BadHandle);
         }
-        executable.descriptor.clone().ok_or(FsError::NotTool)
+        executable
+            .descriptor
+            .as_deref()
+            .cloned()
+            .ok_or(FsError::NotTool)
     }
 
     pub fn validate_tool(&self, view: &View, ino: u64, fh: u64) -> Result<(), FsError> {
@@ -3437,5 +3447,77 @@ mod tests {
             "{lines:?}"
         );
         sessions.shutdown().await.unwrap();
+    }
+
+    /// A mount that holds only the catalog `view`, with no server behind it.
+    fn vfs_over(view: View) -> Vfs {
+        Vfs {
+            catalog: watch::channel(Arc::new(view)).0,
+            publishing: Mutex::new(()),
+            supervisors: Vec::new(),
+            roots: Vec::new(),
+            accesses: Vec::new(),
+            request_timeouts: Vec::new(),
+            names: Vec::new(),
+            handles: Mutex::default(),
+            open_budget: None,
+            policy: None,
+            next: AtomicU64::new(1),
+            mounted: SystemTime::now(),
+        }
+    }
+
+    // Oracle: the bytes a handle can still read. Mutation: build the script in `Tree::search_executable`
+    // as `Executable::script(..)` with the charge left in the tree's ledger, or make `OpenFile::bytes`
+    // an `Arc<[u8]>` again -> the pool regains the script while the handle still reads it, and this
+    // goes RED.
+    #[tokio::test]
+    async fn an_open_search_script_stays_charged_until_its_last_reader_is_gone() {
+        let tools = ToolForm::bash("oxmcp-tool");
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let pool = paths.bytes.clone();
+        let mut tree = tree::Tree::build(paths).unwrap();
+        tree.add_status().unwrap();
+        tree.finish(&tools).unwrap();
+        let charged = pool.remaining();
+        let vfs = vfs_over(View::new(tree, SystemTime::now()));
+        let view = vfs.view();
+        let search = vfs.lookup(&view, ROOT, OsStr::new("search")).unwrap().ino;
+
+        let first = vfs.open(&view, search).await.unwrap();
+        let second = vfs.open(&view, search).await.unwrap();
+        let read = vfs.read(&view, search, first.fh, 0, u32::MAX).unwrap();
+        let script = read.as_ref().to_vec();
+        drop(read);
+        assert!(script.starts_with(b"#!/bin/bash\n"));
+        assert_eq!(
+            pool.remaining(),
+            charged,
+            "opening a script charges nothing"
+        );
+
+        // The mount moves to a catalog of its own, so no tree or view holds this script now.
+        drop(view);
+        let other = tree::Tree::empty(
+            catalog_budget::CatalogBudget::default(),
+            NamingPolicy::Posix,
+        )
+        .unwrap();
+        vfs.catalog
+            .send_replace(Arc::new(View::new(other, SystemTime::now())));
+        let view = vfs.view();
+        assert_eq!(pool.remaining(), charged, "a handle still holds the script");
+        let read = vfs.read(&view, search, first.fh, 0, u32::MAX).unwrap();
+        assert_eq!(read.as_ref(), script.as_slice());
+        drop(read);
+
+        assert!(vfs.release(search, first.fh));
+        assert_eq!(
+            pool.remaining(),
+            charged,
+            "another handle still holds the script"
+        );
+        assert!(vfs.release(search, second.fh));
+        assert_eq!(pool.remaining(), charged + script.len());
     }
 }

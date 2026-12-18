@@ -35,9 +35,9 @@ impl CatalogBudget {
         }
     }
 
-    /// A ledger of its own, whose charges go back to the pool when its last holder drops it.
-    pub(crate) fn scoped(&self) -> Arc<Scoped> {
-        Arc::new(Scoped(self.child()))
+    /// A ledger of its own, whose charges go back to the pool when it drops.
+    pub(crate) fn scoped(&self) -> Scoped {
+        Scoped(self.child())
     }
 
     pub(crate) fn remaining(&self) -> usize {
@@ -101,6 +101,28 @@ impl std::ops::Deref for Scoped {
 impl Drop for Scoped {
     fn drop(&mut self) {
         self.0.refund();
+    }
+}
+
+/// Bytes that keep their own charge: whoever holds the bytes holds the charge, so it goes back
+/// to the pool with the last holder (`Bytes::from_owner` shares one `Charged` between clones).
+pub(crate) struct Charged {
+    bytes: Vec<u8>,
+    _charge: Scoped,
+}
+
+impl Charged {
+    pub(crate) fn new(bytes: Vec<u8>, charge: Scoped) -> Self {
+        Self {
+            bytes,
+            _charge: charge,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Charged {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 

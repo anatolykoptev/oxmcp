@@ -1143,12 +1143,14 @@ impl tree::Reader for Revalidation {
             .await?;
             // A catalog the mount could not finish building is not worth recording. The tree
             // lives until the cost is read, because its search script is charged only while it does.
-            let _mounted = finalize(vec![(server.name.clone(), tree)], &self.tools)?;
+            let mounted = finalize(vec![(server.name.clone(), tree)], &self.tools)?;
+            let cost = before - budget.remaining();
+            drop(mounted);
             if self.template.mount_servers() < 2 {
                 return Ok(None);
             }
             self.template
-                .reserve_growth(before - budget.remaining(), attempt.nodes())
+                .reserve_growth(cost, attempt.nodes())
                 .map(Some)
         })
     }
@@ -3785,6 +3787,10 @@ mod tests {
         }
     }
 
+    // Mutation: make `Revalidation::reserve` drop the finalized tree before it reads the cost
+    // (`finalize(..)?;` with no binding) -> the search script is refunded first, the cost falls short
+    // of `pair.cost`, and this goes RED by assertion. The single-server tests cannot see it: `reserve`
+    // returns before it reserves anything when the mount has fewer than two servers.
     #[tokio::test]
     async fn changed_catalogs_of_one_mount_are_held_to_what_the_mount_has_left_together() {
         // Room for one changed catalog and a half in bytes, and plenty of nodes: only the bytes

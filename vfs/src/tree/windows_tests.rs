@@ -146,10 +146,11 @@ fn named_windows_mount_indexes_merged_aliases_and_scoped_published_paths() {
         assert_eq!(path.rsplit('/').next().unwrap(), command);
         assert!(help.contains(&format!("\nSYNOPSIS\n  {command} --help\n")));
         assert_eq!(options["flag"], "boolean");
-        assert!(Arc::ptr_eq(
-            &image,
-            &executable(&tree, at(&tree, path)).image
-        ));
+        // The tool shares the image itself, not a copy of it.
+        assert_eq!(
+            image.as_ptr(),
+            executable(&tree, at(&tree, path)).image.as_ptr()
+        );
     }
 
     for directory in ["~server-search.EXE", "Team", "%74eam"] {
@@ -163,10 +164,10 @@ fn named_windows_mount_indexes_merged_aliases_and_scoped_published_paths() {
             out,
             format!("{directory}/tools/lookup.exe\tFind cases\n").as_bytes()
         );
-        assert!(Arc::ptr_eq(
-            &image,
-            &executable(&tree, at(&tree, &path)).image
-        ));
+        assert_eq!(
+            image.as_ptr(),
+            executable(&tree, at(&tree, &path)).image.as_ptr()
+        );
     }
 }
 

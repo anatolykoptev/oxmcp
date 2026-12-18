@@ -8,10 +8,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::catalog_budget::{CatalogBudget, Scoped};
+use crate::catalog_budget::{CatalogBudget, Charged, Scoped};
 use crate::{NamingPolicy, ToolForm};
 
 pub(crate) const ROOT: u64 = 1;
@@ -44,14 +45,20 @@ pub(crate) struct Resource {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Tool {
-    pub(crate) name: String,
+    // Exact-size, so a tool keeps the memory an entry cost before its image became `Bytes`.
+    pub(crate) name: Box<str>,
     pub(crate) executable: Executable,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Executable {
-    pub(crate) image: Arc<[u8]>,
-    pub(crate) descriptor: Option<Arc<[u8]>>,
+    /// What a reader gets. Whoever keeps these bytes keeps what they cost: the search script
+    /// carries its own budget charge, so the charge outlives every tree and open handle that
+    /// still holds the script.
+    pub(crate) image: Bytes,
+    // Only Windows names carry one. It sits behind a pointer so a POSIX entry stays the size it
+    // was before the image became `Bytes`.
+    pub(crate) descriptor: Option<Box<Arc<[u8]>>>,
 }
 
 impl Executable {
@@ -62,11 +69,22 @@ impl Executable {
         }
     }
 
+    fn search(script: Vec<u8>, charge: Scoped) -> Self {
+        Self {
+            image: Bytes::from_owner(Charged::new(script, charge)),
+            descriptor: None,
+        }
+    }
+
     fn image(image: &Arc<[u8]>, descriptor: Vec<u8>) -> Self {
         Self {
-            image: Arc::clone(image),
-            descriptor: Some(descriptor.into()),
+            image: Bytes::from_owner(Arc::clone(image)),
+            descriptor: Self::descriptor(descriptor),
         }
+    }
+
+    pub(crate) fn descriptor(bytes: Vec<u8>) -> Option<Box<Arc<[u8]>>> {
+        Some(Box::new(bytes.into()))
     }
 
     fn bytes(&self) -> usize {
@@ -130,7 +148,7 @@ impl Entry {
             Kind::Resource(resource) => {
                 resource.uri.capacity() + resource.digest.as_ref().map_or(0, String::capacity)
             }
-            Kind::Tool(tool) => tool.name.capacity() + tool.executable.bytes(),
+            Kind::Tool(tool) => tool.name.len() + tool.executable.bytes(),
             Kind::Search(executable) => executable.bytes(),
             Kind::Status => 0,
         };
@@ -850,9 +868,6 @@ pub(crate) struct Tree {
     // The directory inode and the alias prefix of each server in a merged tree.
     roots: Vec<u64>,
     labels: Vec<String>,
-    // What the `search` script took from the budget. A graft that replaces the script takes a new
-    // charge for the new tree, and this one goes back to the pool with the last tree that holds it.
-    index: Option<Arc<Scoped>>,
 }
 
 impl Tree {
@@ -1053,7 +1068,6 @@ impl Tree {
             windows_skill_files: BTreeSet::new(),
             roots: Vec::new(),
             labels: Vec::new(),
-            index: None,
         })
     }
 
@@ -1144,7 +1158,8 @@ impl Tree {
             unreachable!()
         };
         let descriptor = tool.executable.descriptor.as_ref().unwrap();
-        tool.executable.descriptor = Some(crate::tool::rename_descriptor(descriptor, name)?.into());
+        tool.executable.descriptor =
+            Executable::descriptor(crate::tool::rename_descriptor(descriptor, name)?);
         self.bytes
             .charge(size_of::<Node>() + size_of::<Entry>() + entry.payload_bytes())?;
         let ino = self.nodes.len() as u64 + ROOT;
@@ -1236,7 +1251,7 @@ impl Tree {
                         let updated = crate::tool::rename_descriptor(descriptor, &name)?;
                         self.bytes
                             .charge(updated.len().saturating_sub(descriptor.len()))?;
-                        tool.executable.descriptor = Some(updated.into());
+                        tool.executable.descriptor = Executable::descriptor(updated);
                     }
                 }
             }
@@ -1379,11 +1394,8 @@ impl Tree {
             },
         ) = (tree.nodes[0].child("search"), tools)
         {
-            let index = tree.bytes.scoped();
-            let script = crate::search::script(helper, interpreter, &tree, &index)?;
-            tree.index = Some(index);
-            tree.nodes[(search - ROOT) as usize].entry.kind =
-                Kind::Search(Executable::script(script));
+            let executable = tree.search_executable(helper, interpreter)?;
+            tree.nodes[(search - ROOT) as usize].entry.kind = Kind::Search(executable);
         }
         Ok(tree)
     }
@@ -1443,16 +1455,24 @@ impl Tree {
         Ok(())
     }
 
+    /// The `search` script of this catalog. Its bytes are charged to a ledger that the script
+    /// itself holds, so the charge goes back to the pool when the last tree, view or open handle
+    /// that keeps the script lets go of it, and a replaced script is not counted beside its
+    /// replacement.
+    fn search_executable(&self, helper: &Path, interpreter: &Path) -> Result<Executable> {
+        let charge = self.bytes.scoped();
+        let script = crate::search::script(helper, interpreter, self, &charge)?;
+        Ok(Executable::search(script, charge))
+    }
+
     fn add_search(&mut self, executable: &Path, interpreter: &Path) -> Result<()> {
-        let index = self.bytes.scoped();
-        let script = crate::search::script(executable, interpreter, self, &index)?;
-        self.index = Some(index);
+        let search = self.search_executable(executable, interpreter)?;
         self.bytes.charge(b"text/x-shellscript".len())?;
         self.add_node(
             ROOT,
             "search".into(),
             Entry {
-                kind: Kind::Search(Executable::script(script)),
+                kind: Kind::Search(search),
                 attrs: BTreeMap::from([(MIME, b"text/x-shellscript".to_vec())]),
                 ..Entry::default()
             },
@@ -2008,10 +2028,13 @@ mod tests {
         assert_eq!(attempt.remaining(), CatalogBudget::default().remaining());
     }
 
-    // Mutation: charge the replacement script to `tree.bytes` in `Tree::graft` -> the pool never
-    // gets back the script that was replaced, however many views have been dropped.
+    // Mutation: charge the script to `self.bytes` instead of its own ledger in
+    // `Tree::search_executable` -> the pool never gets back a script that was replaced, however many
+    // views and readers have been dropped. Mutation: refund with the last tree instead of the last
+    // holder of the bytes (`Executable::script` for the search script) -> the pool regains the script
+    // while `reading` still holds it, and the exact checks below go RED.
     #[test]
-    fn a_replaced_search_script_goes_back_to_the_pool_with_the_last_tree_that_held_it() {
+    fn a_replaced_search_script_goes_back_to_the_pool_with_the_last_holder_of_its_bytes() {
         let tools = ToolForm::bash("oxmcp-tool");
         let mut paths = Paths::for_mount(3, true).unwrap();
         let mut second = paths[1].for_replay();
@@ -2029,18 +2052,28 @@ mod tests {
         old.add_status().unwrap();
         old.finish(&tools).unwrap();
         let pool = old.bytes.clone();
-        let script = |tree: &Tree| match &tree.node(inode_at(tree, "search")).unwrap().entry.kind {
-            Kind::Search(executable) => executable.image.len(),
+        let image = |tree: &Tree| match &tree.node(inode_at(tree, "search")).unwrap().entry.kind {
+            Kind::Search(executable) => executable.image.clone(),
             _ => panic!("search is a script"),
         };
+        let script = |tree: &Tree| image(tree).len();
 
         let reader = old.clone();
-        let first_script = script(&old);
+        // What an open handle keeps of the script after every tree is gone.
+        let reading = image(&old);
+        let first_script = reading.len();
         let new = old.graft(1, Tree::build(second).unwrap(), &tools).unwrap();
         let both = pool.remaining();
         drop(old);
         assert_eq!(pool.remaining(), both, "a reader still holds the old tree");
         drop(reader);
+        assert_eq!(
+            pool.remaining(),
+            both,
+            "a handle still holds the old script"
+        );
+        assert!(reading.starts_with(b"#!/bin/bash\n"));
+        drop(reading);
         assert_eq!(pool.remaining(), both + first_script);
 
         let newer = new.graft(2, Tree::build(third).unwrap(), &tools).unwrap();
