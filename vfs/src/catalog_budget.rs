@@ -35,6 +35,11 @@ impl CatalogBudget {
         }
     }
 
+    /// A ledger of its own, whose charges go back to the pool when its last holder drops it.
+    pub(crate) fn scoped(&self) -> Arc<Scoped> {
+        Arc::new(Scoped(self.child()))
+    }
+
     pub(crate) fn remaining(&self) -> usize {
         *self.pool.lock().unwrap()
     }
@@ -79,6 +84,23 @@ impl CatalogBudget {
             bytes = bytes.saturating_add(copy.saturating_mul(2));
         }
         self.charge(bytes)
+    }
+}
+
+/// What a catalog's owner keeps charged only while the owner lives.
+pub(crate) struct Scoped(CatalogBudget);
+
+impl std::ops::Deref for Scoped {
+    type Target = CatalogBudget;
+
+    fn deref(&self) -> &CatalogBudget {
+        &self.0
+    }
+}
+
+impl Drop for Scoped {
+    fn drop(&mut self) {
+        self.0.refund();
     }
 }
 

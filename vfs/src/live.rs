@@ -95,6 +95,13 @@ impl View {
             }))
     }
 
+    /// Whether directory `dir` of this catalog holds `name` as the inode `ino`.
+    pub fn lists(&self, dir: u64, name: &str, ino: u64) -> bool {
+        self.tree
+            .node(dir)
+            .is_some_and(|dir| self.tree.child(dir, name) == Some(ino))
+    }
+
     /// Identify an inode without opening it or sending an MCP request.
     pub fn inode_kind(&self, ino: u64) -> Result<InodeKind, FsError> {
         let entry = &self.node(ino)?.entry;

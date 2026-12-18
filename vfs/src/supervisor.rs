@@ -258,6 +258,19 @@ impl<L: Link> State<L> {
         }
     }
 
+    /// Makes `link` the running connection, on a count of its own that retires the last one.
+    fn connected(&mut self, link: Arc<L>, idle: Option<Arc<Idle>>) {
+        self.generation.retire();
+        self.generation = Generation::new(idle);
+        self.held_at = Instant::now();
+        self.hold = None;
+        self.link = Some(link);
+        self.phase = Phase::Running;
+        self.since = SystemTime::now();
+        self.failure = None;
+        self.retry = None;
+    }
+
     fn reap_step(&mut self, idle: Duration) -> Step<L> {
         let Some(link) = self
             .link
@@ -553,15 +566,7 @@ impl<L: Link> Supervisor<L> {
         if state.shutdown.is_some() {
             return Err(link);
         }
-        state.generation.retire();
-        state.generation = Generation::new(self.idle.clone());
-        state.held_at = Instant::now();
-        state.hold = None;
-        state.link = Some(link);
-        state.phase = Phase::Running;
-        state.since = SystemTime::now();
-        state.failure = None;
-        state.retry = None;
+        state.connected(link, self.idle.clone());
         drop(state);
         self.wake();
         Ok(())
@@ -648,19 +653,15 @@ impl<L: Link> Supervisor<L> {
                 return;
             }
             let outcome = outcome.expect("only shutdown cancels a start");
-            state.since = SystemTime::now();
             let ready = match &outcome {
                 Ok(link) => {
                     // The connection's count exists, with the link's own lease in it, before
                     // any waiter is woken: nothing a caller does after the wakeup is missed.
-                    state.generation.retire();
-                    state.generation = Generation::new(this.idle.clone());
-                    state.link = Some(link.clone());
-                    state.phase = Phase::Running;
-                    state.failure = None;
+                    state.connected(Arc::clone(link), this.idle.clone());
                     Some(state.lease(Arc::clone(link)))
                 }
                 Err(failure) => {
+                    state.since = SystemTime::now();
                     state.phase = Phase::Stopped;
                     state.failure = Some(failure.detail.clone());
                     None
@@ -1180,6 +1181,39 @@ mod tests {
         decided(&supervisor).await;
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+
+    // A start and an adopted retry leave the same state behind. Mutation: leave `retry` out of
+    // `State::connected` -> the snapshot still shows the due retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_started_and_an_adopted_server_are_running_in_the_same_way() {
+        for adopted in [false, true] {
+            let link = FakeLink::new();
+            let (_, connect) =
+                scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+            let supervisor = Supervisor::new(connect, Err("refused".to_string()), Some(IDLE));
+            supervisor.schedule_retry(SystemTime::now() + IDLE);
+            tokio::time::advance(IDLE * 2).await;
+            let failed = supervisor.snapshot();
+            assert_eq!(failed.phase, Phase::Stopped);
+            assert!(failed.retry.is_some());
+
+            if adopted {
+                assert!(supervisor.adopt(Arc::clone(&link)).is_ok());
+            } else {
+                drop(supervisor.lease().await.unwrap());
+            }
+            tokio::task::yield_now().await;
+            let running = supervisor.snapshot();
+            assert_eq!(running.phase, Phase::Running, "adopted: {adopted}");
+            assert_eq!(running.failure, None, "adopted: {adopted}");
+            assert_eq!(running.retry, None, "adopted: {adopted}");
+            tokio::time::advance(IDLE - Duration::from_secs(1)).await;
+            assert_eq!(supervisor.snapshot().phase, Phase::Running);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            decided(&supervisor).await;
+            assert_eq!(link.stops.load(Ordering::Relaxed), 1, "adopted: {adopted}");
+        }
     }
 
     // Mutation: drop the `held > behind` condition in `State::reap_step` -> the phase leaves

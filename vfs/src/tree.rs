@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::catalog_budget::CatalogBudget;
+use crate::catalog_budget::{CatalogBudget, Scoped};
 use crate::{NamingPolicy, ToolForm};
 
 pub(crate) const ROOT: u64 = 1;
@@ -850,6 +850,9 @@ pub(crate) struct Tree {
     // The directory inode and the alias prefix of each server in a merged tree.
     roots: Vec<u64>,
     labels: Vec<String>,
+    // What the `search` script took from the budget. A graft that replaces the script takes a new
+    // charge for the new tree, and this one goes back to the pool with the last tree that holds it.
+    index: Option<Arc<Scoped>>,
 }
 
 impl Tree {
@@ -1050,6 +1053,7 @@ impl Tree {
             windows_skill_files: BTreeSet::new(),
             roots: Vec::new(),
             labels: Vec::new(),
+            index: None,
         })
     }
 
@@ -1375,7 +1379,9 @@ impl Tree {
             },
         ) = (tree.nodes[0].child("search"), tools)
         {
-            let script = crate::search::script(helper, interpreter, &tree, &tree.bytes)?;
+            let index = tree.bytes.scoped();
+            let script = crate::search::script(helper, interpreter, &tree, &index)?;
+            tree.index = Some(index);
             tree.nodes[(search - ROOT) as usize].entry.kind =
                 Kind::Search(Executable::script(script));
         }
@@ -1438,7 +1444,9 @@ impl Tree {
     }
 
     fn add_search(&mut self, executable: &Path, interpreter: &Path) -> Result<()> {
-        let script = crate::search::script(executable, interpreter, self, &self.bytes)?;
+        let index = self.bytes.scoped();
+        let script = crate::search::script(executable, interpreter, self, &index)?;
+        self.index = Some(index);
         self.bytes.charge(b"text/x-shellscript".len())?;
         self.add_node(
             ROOT,
@@ -1998,6 +2006,52 @@ mod tests {
         assert!(attempt.remaining() < found);
         attempt.refund();
         assert_eq!(attempt.remaining(), CatalogBudget::default().remaining());
+    }
+
+    // Mutation: charge the replacement script to `tree.bytes` in `Tree::graft` -> the pool never
+    // gets back the script that was replaced, however many views have been dropped.
+    #[test]
+    fn a_replaced_search_script_goes_back_to_the_pool_with_the_last_tree_that_held_it() {
+        let tools = ToolForm::bash("oxmcp-tool");
+        let mut paths = Paths::for_mount(3, true).unwrap();
+        let mut second = paths[1].for_replay();
+        let mut third = paths[2].for_replay();
+        catalog(&mut second, &["read"], &["notes://b/only"]);
+        catalog(&mut third, &["write"], &[]);
+        let mut old = Tree::merge(
+            ["a", "b", "c"]
+                .into_iter()
+                .zip(paths.drain(..))
+                .map(|(name, paths)| (name.to_owned(), Tree::build(paths).unwrap()))
+                .collect(),
+        )
+        .unwrap();
+        old.add_status().unwrap();
+        old.finish(&tools).unwrap();
+        let pool = old.bytes.clone();
+        let script = |tree: &Tree| match &tree.node(inode_at(tree, "search")).unwrap().entry.kind {
+            Kind::Search(executable) => executable.image.len(),
+            _ => panic!("search is a script"),
+        };
+
+        let reader = old.clone();
+        let first_script = script(&old);
+        let new = old.graft(1, Tree::build(second).unwrap(), &tools).unwrap();
+        let both = pool.remaining();
+        drop(old);
+        assert_eq!(pool.remaining(), both, "a reader still holds the old tree");
+        drop(reader);
+        assert_eq!(pool.remaining(), both + first_script);
+
+        let newer = new.graft(2, Tree::build(third).unwrap(), &tools).unwrap();
+        let both = pool.remaining();
+        let second_script = script(&new);
+        drop(new);
+        assert_eq!(pool.remaining(), both + second_script);
+        let last = pool.remaining();
+        let last_script = script(&newer);
+        drop(newer);
+        assert_eq!(pool.remaining(), last + last_script);
     }
 }
 

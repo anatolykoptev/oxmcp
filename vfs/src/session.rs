@@ -1141,8 +1141,9 @@ impl tree::Reader for Revalidation {
                 paths,
             )
             .await?;
-            // A catalog the mount could not finish building is not worth recording.
-            finalize(vec![(server.name.clone(), tree)], &self.tools)?;
+            // A catalog the mount could not finish building is not worth recording. The tree
+            // lives until the cost is read, because its search script is charged only while it does.
+            let _mounted = finalize(vec![(server.name.clone(), tree)], &self.tools)?;
             if self.template.mount_servers() < 2 {
                 return Ok(None);
             }
@@ -3707,8 +3708,9 @@ mod tests {
         .await
         .unwrap();
         let built = full - budget.remaining();
-        finalize(vec![(None, tree)], &probe.tools).unwrap();
+        let mounted = finalize(vec![(None, tree)], &probe.tools).unwrap();
         let finished = full - budget.remaining();
+        drop(mounted);
         assert!(finished > built);
 
         let short =
@@ -3766,8 +3768,9 @@ mod tests {
         )
         .await
         .unwrap();
-        finalize(vec![(server.name.clone(), tree)], &probe.tools).unwrap();
+        let mounted = finalize(vec![(server.name.clone(), tree)], &probe.tools).unwrap();
         let cost = (before - budget.remaining(), attempt.nodes());
+        drop(mounted);
         assert!(cost.1 >= 2);
 
         let mount = tree::Paths::for_mount(2, false).unwrap();

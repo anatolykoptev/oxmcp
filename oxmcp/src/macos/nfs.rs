@@ -575,7 +575,7 @@ impl Adapter {
             return if dir == ROOT && name == DIRECTORY.as_bytes() {
                 Ok(DIRECTORY_ID)
             } else {
-                self.ids(&view)?.lookup(dir, name, view.number())
+                self.ids(&view)?.lookup(dir, name, lists(&view))
             };
         }
         if dir > ACK_ID && !Calls::is_result(dir) && name == b"close" {
@@ -761,7 +761,7 @@ impl NfsReadFileSystem for NfsAdapter {
         let view = self.0.request_view();
         let ids = self.0.ids(&view)?;
         let children = if id < DIRECTORY_ID {
-            ids.page(id, cookie, view.number())?
+            ids.page(id, cookie, lists(&view))?
         } else {
             self.0.calls.check_dir(id)?;
             let parent = if id == DIRECTORY_ID {
@@ -769,7 +769,7 @@ impl NfsReadFileSystem for NfsAdapter {
             } else {
                 DIRECTORY_ID
             };
-            Listing::new(id, parent, cookie, Arc::default(), 0)?
+            Listing::new(id, parent, cookie, Arc::default(), |_| false)?
         };
         Ok(Entries {
             adapter: &self.0,
@@ -836,7 +836,8 @@ impl Entries<'_> {
 
 impl ReadDirPlusIterator<FileHandleU64> for Entries<'_> {
     async fn next(&mut self) -> NextResult<DirEntryPlus<FileHandleU64>> {
-        match self.children.next() {
+        let lists = lists(&self.view);
+        match self.children.next_known(|id| self.ids.visible(id, &lists)) {
             Some(id) => match self.entry(id) {
                 Ok(entry) => NextResult::Ok(entry),
                 Err(error) => NextResult::Err(error),
@@ -861,6 +862,11 @@ async fn open_snapshot(vfs: Arc<Vfs>, view: Arc<View>, ino: u64) -> FetchResult 
 fn slot_key(view: &View, ino: u64) -> (u64, u64) {
     let search = view.inode_kind(ino) == Ok(InodeKind::Search);
     (ino, if search { view.number() } else { 0 })
+}
+
+/// What a catalog view has below a directory, as `Ids` asks for it.
+fn lists(view: &View) -> impl Fn(u64, &[u8], u64) -> bool + '_ {
+    move |dir, name, ino| std::str::from_utf8(name).is_ok_and(|name| view.lists(dir, name, ino))
 }
 
 fn children(
