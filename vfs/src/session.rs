@@ -570,11 +570,15 @@ fn take_idle_timeout<'a>(
     Ok(rest)
 }
 
+fn is_mount_timeout(flag: &OsStr) -> bool {
+    timeout_flag(flag).is_some() || flag == IDLE_FLAG
+}
+
 // Whether `options` open with one or more timeout pairs that lead straight to `--server`.
 fn timeouts_before_server(mut options: &[OsString]) -> bool {
     let mut pairs = 0;
     while let [flag, seconds, rest @ ..] = options
-        && (timeout_flag(flag).is_some() || flag == IDLE_FLAG)
+        && is_mount_timeout(flag)
         && seconds != "--"
         && seconds != "--resource"
         && seconds != "--bearer-token-command"
@@ -585,16 +589,25 @@ fn timeouts_before_server(mut options: &[OsString]) -> bool {
     pairs > 0 && matches!(options, [server, ..] if server == SERVER_FLAG)
 }
 
+struct LeadingOptions {
+    timeout: Option<Duration>,
+    idle: Option<Duration>,
+    policy: Option<PathBuf>,
+    policy_timeout: Option<Duration>,
+    cache_dir: Option<PathBuf>,
+    sharing: ShareOptions,
+}
+
 fn leading_options<'a>(
     mut args: &'a [OsString],
-    timeout: &mut Option<Duration>,
-    idle: &mut Option<Duration>,
-    policy: &mut Option<PathBuf>,
-    policy_timeout: &mut Option<Duration>,
-    cache_dir: &mut Option<PathBuf>,
-    share: &mut ShareOptions,
     deprecated: &mut Deprecated,
-) -> Result<&'a [OsString]> {
+) -> Result<(&'a [OsString], LeadingOptions)> {
+    let mut timeout = None;
+    let mut idle = None;
+    let mut policy = None;
+    let mut policy_timeout = None;
+    let mut cache_dir = None;
+    let mut sharing = ShareOptions::default();
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
     while !matches!(args, [_, flag, ..] if flag == SERVER_FLAG)
@@ -602,10 +615,10 @@ fn leading_options<'a>(
     {
         match args {
             [flag, ..] if timeout_flag(flag).is_some() => {
-                args = take_request_timeout(args, timeout, deprecated)?;
+                args = take_request_timeout(args, &mut timeout, deprecated)?;
             }
             [flag, ..] if flag == IDLE_FLAG => {
-                args = take_idle_timeout(args, idle)?;
+                args = take_idle_timeout(args, &mut idle)?;
             }
             [flag, ..] if flag == "--policy-command" => {
                 ensure!(policy.is_none(), "duplicate --policy-command");
@@ -613,7 +626,7 @@ fn leading_options<'a>(
                     bail!("--policy-command requires a program");
                 };
                 ensure!(!program.is_empty(), "--policy-command requires a program");
-                *policy = Some(program.into());
+                policy = Some(program.into());
                 args = tail;
             }
             [flag, ..] if flag == "--cache-dir" => {
@@ -622,14 +635,14 @@ fn leading_options<'a>(
                     bail!("--cache-dir requires a directory");
                 };
                 ensure!(!value.is_empty(), "--cache-dir requires a directory");
-                *cache_dir = Some(PathBuf::from(value));
+                cache_dir = Some(PathBuf::from(value));
                 args = tail;
             }
             [flag, value, tail @ ..] if flag == SHARE_USER_FLAG || flag == SHARE_GROUP_FLAG => {
                 let list = if flag == SHARE_USER_FLAG {
-                    &mut share.users
+                    &mut sharing.users
                 } else {
-                    &mut share.groups
+                    &mut sharing.groups
                 };
                 let name = value
                     .to_str()
@@ -650,7 +663,7 @@ fn leading_options<'a>(
                 let [_, seconds, tail @ ..] = args else {
                     bail!(INVALID_TIMEOUT);
                 };
-                *policy_timeout = Some(
+                policy_timeout = Some(
                     seconds
                         .to_str()
                         .and_then(|seconds| seconds.parse::<f64>().ok())
@@ -664,7 +677,17 @@ fn leading_options<'a>(
             _ => break,
         }
     }
-    Ok(args)
+    Ok((
+        args,
+        LeadingOptions {
+            timeout,
+            idle,
+            policy,
+            policy_timeout,
+            cache_dir,
+            sharing,
+        },
+    ))
 }
 
 /// Parse shared mount arguments, including the mount-wide policy, and return the default
@@ -683,22 +706,17 @@ fn parse_mount_options<'a>(
     args: &'a [OsString],
     deprecated: &mut Deprecated,
 ) -> Result<(&'a Path, Vec<Server>, Duration, Option<ShareUsers>)> {
-    let mut timeout = None;
-    let mut idle = None;
-    let mut policy = None;
-    let mut policy_timeout = None;
-    let mut cache_dir = None;
-    let mut sharing = ShareOptions::default();
-    let args = leading_options(
+    let (
         args,
-        &mut timeout,
-        &mut idle,
-        &mut policy,
-        &mut policy_timeout,
-        &mut cache_dir,
-        &mut sharing,
-        deprecated,
-    )?;
+        LeadingOptions {
+            mut timeout,
+            mut idle,
+            policy,
+            policy_timeout,
+            cache_dir,
+            sharing,
+        },
+    ) = leading_options(args, deprecated)?;
     let share = if sharing.users.is_empty() && sharing.groups.is_empty() {
         None
     } else {
@@ -723,7 +741,7 @@ fn parse_mount_options<'a>(
     let mut named_options = options;
     if timeouts_before_server(options) {
         while let [flag, ..] = named_options
-            && (timeout_flag(flag).is_some() || flag == IDLE_FLAG)
+            && is_mount_timeout(flag)
         {
             named_options = if flag == IDLE_FLAG {
                 take_idle_timeout(named_options, &mut idle)?
