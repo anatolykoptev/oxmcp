@@ -73,6 +73,13 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|requested| *requested).await;
 }
 
+fn mount_options(helper: std::path::PathBuf, request_timeout: Duration) -> MountOptions {
+    let mut options = MountOptions::posix(helper);
+    options.request_timeout = request_timeout;
+    options.retry_failed = true;
+    options
+}
+
 async fn mount(args: &[OsString]) -> Result<()> {
     let (path, mut servers, request_timeout) = parse_mount(args)?;
     apply_default_cache_dir(&mut servers);
@@ -98,8 +105,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
         .context("binding the control socket")?;
     let nfs = runtime_dir.bind_nfs().context("binding the NFS socket")?;
     let source = MountSource::new(&runtime_dir.nfs_path())?;
-    let mut options = MountOptions::posix(helper);
-    options.request_timeout = request_timeout;
+    let options = mount_options(helper, request_timeout);
     let limits = OpenLimits {
         handles: 8192,
         snapshot_bytes: 256 * 1024 * 1024,
