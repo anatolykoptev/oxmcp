@@ -90,7 +90,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
-    use crate::supervisor::Phase;
+    use crate::supervisor::{Phase, StartFailure};
 
     struct NoLink;
 
@@ -114,7 +114,7 @@ mod tests {
 
     fn retrying(outcomes: Vec<Attempt>) -> Retrying {
         let supervisor = Supervisor::new(
-            Arc::new(|| Box::pin(async { Err("not used".to_string()) })),
+            Arc::new(|| Box::pin(async { Err(StartFailure::new("not used".to_string())) })),
             Err("refused".to_string()),
         );
         let access = Arc::new(Access::default());

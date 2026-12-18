@@ -2,6 +2,15 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.4.4](https://github.com/anatolykoptev/oxmcp/compare/v0.4.3...v0.4.4) (2026-12-16)
+
+
+### Added
+
+* **ioctl:** save image and audio blocks to files and print text-only tool errors as text ([#29](https://github.com/anatolykoptev/oxmcp/issues/29)) ([#91](https://github.com/anatolykoptev/oxmcp/issues/91)) ([22ffe7e](https://github.com/anatolykoptev/oxmcp/commit/22ffe7e976a5b7c7550a79f76d0e382080c1f945))
+* serve reviewed stdio instructions on demand ([#97](https://github.com/anatolykoptev/oxmcp/issues/97)) ([d0878e0](https://github.com/anatolykoptev/oxmcp/commit/d0878e07630f266d1baec8417aa4971380ffb175))
+* **vfs:** check cached catalogs after the first connection ([#94](https://github.com/anatolykoptev/oxmcp/issues/94)) ([bd39d42](https://github.com/anatolykoptev/oxmcp/commit/bd39d42247c6d4d7129f1c2b310ed12a5bc975fd))
+
 ## [0.4.3](https://github.com/anatolykoptev/oxmcp/compare/v0.4.2...v0.4.3) (2026-12-16)
 
 

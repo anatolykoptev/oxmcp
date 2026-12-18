@@ -67,7 +67,7 @@ That is about 60x fewer tokens than a client that loads every schema up front. A
 
 ## Features
 
-- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; `--spill=false` prints it whole; `--pretty` indents JSON output.
+- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; Image and audio data in a result is saved to files and the printed JSON carries their path and size. `--spill=false` prints a result whole; `--pretty` indents JSON output. A tool error that holds only text prints that text on stderr.
 - **Resources and skills are files.** `cat`, `grep` and your editor read them. `~/mcp/search 'streaming'` finds tools and resources by name or description.
 - **Many servers, one mount.** `--server NAME URI` gives each server its own directory. HTTP and `stdio://` servers mix freely.
 - **Three bearer-token sources.** A file that is re-read on every request, so a rotated token needs no remount; a program; or an environment variable.
@@ -177,6 +177,29 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/run.oxmcp.mount.plist
 
 Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details: [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md), [macOS](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md), [Windows](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
 
+## Load stdio instructions on demand
+
+On macOS and Linux, a client that defers tool schemas can start a local server through
+`oxmcp defer SHA256 REMINDER -- PROGRAM [ARG ...]`. Review the server's instructions
+and use the lowercase SHA-256 of the exact decoded UTF-8 text, including trailing
+newlines. Put essential safety constraints in the quoted reminder. Both arguments
+are public process metadata. Keep secrets out of them.
+
+For a matching `initialize` or `server/discover` response with tool support, the client
+sees the reminder and a request to read `oxmcp_guide` first. That read-only tool returns
+the original text from memory without calling the server. Put this command outside
+a lazy launcher to keep its cached discovery path. A changed or missing guide passes
+through unchanged. The name `oxmcp_guide` is reserved while deferral is active.
+A collision stops the connection with a diagnostic. If the server stops reading
+and a write to its input pipe makes no progress for five seconds, the relay stops
+the server. This timeout does not limit how long a tool can take to respond.
+
+This mode starts the specified program directly. It does not mount a filesystem,
+apply mount policy or enforce that the client reads the guide. Use it only for
+trusted local launch commands and clients with access to the guide. Keep ordinary
+launch settings for clients that already trim instructions or require them up front.
+To revert, restore the original program and arguments and reconnect the client.
+
 ## Mount options
 
 `oxmcp mount --help` prints the full list. The main options:
@@ -213,7 +236,6 @@ Planned, not in the current release. Each item is an open issue.
 - [Mount the healthy servers when one fails to start](https://github.com/anatolykoptev/oxmcp/issues/26)
 - [Start servers on first call and cache the catalog](https://github.com/anatolykoptev/oxmcp/issues/27)
 - [Ranked multi-word search with descriptions and a shorter `--help`](https://github.com/anatolykoptev/oxmcp/issues/28)
-- [Spill large and binary tool results to files](https://github.com/anatolykoptev/oxmcp/issues/29)
 - [Follow `tools/list_changed` without a remount](https://github.com/anatolykoptev/oxmcp/issues/30)
 - [OAuth for remote servers and import of server definitions from client config](https://github.com/anatolykoptev/oxmcp/issues/32)
 
