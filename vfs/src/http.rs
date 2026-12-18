@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE,
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    WWW_AUTHENTICATE,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
@@ -17,8 +18,8 @@ use rmcp::transport::common::http_header::{
     EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
 };
 use rmcp::transport::streamable_http_client::{
-    AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
-    StreamableHttpPostResponse, StreamableHttpResponseLimits,
+    AuthRequiredError, HttpStatusError, InsufficientScopeError, StreamableHttpClient,
+    StreamableHttpError, StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
 use sse_stream::SseStream;
 use zeroize::Zeroizing;
@@ -304,6 +305,9 @@ impl StreamableHttpClient for BoundedHttpClient {
         if response.status() != StatusCode::UNAUTHORIZED || self.token_source.is_none() {
             check_auth_challenge(&response, &secret)?;
         }
+        if let Some(error) = http_status_error(response.status(), response.headers()) {
+            return Err(error.into());
+        }
         let response = response.error_for_status()?;
         let content_type = response
             .headers()
@@ -550,6 +554,20 @@ fn check_auth_challenge(response: &Response, secret: &Secret) -> Result<(), Http
     Ok(())
 }
 
+// The SDK client types a 429 or 5xx on the SSE open as `HttpStatusError`, with the first
+// `Retry-After` value when it is UTF-8, so the SSE worker can pace its reconnect. This is the
+// SDK's private `http_status_error`; `HttpStatusError::new` drops a value over 128 bytes.
+fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        return None;
+    }
+    let retry_after = headers
+        .get(RETRY_AFTER)
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .map(str::to_owned);
+    Some(HttpStatusError::new(status.as_u16(), retry_after))
+}
+
 fn has_media_type(header: &str, expected: &str) -> bool {
     let essence = header.split_once(';').map_or(header, |(value, _)| value);
     essence.trim().eq_ignore_ascii_case(expected)
@@ -711,6 +729,45 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    // The SDK client types a 429 or 5xx on the SSE open as `HttpStatusError` with its bounded
+    // `Retry-After`; any other refusal stays a plain status error. A static token takes this
+    // path too. Mutation: drop the `http_status_error` check in `get_stream_with_max_sse_event_size`
+    // -> RED.
+    #[tokio::test]
+    async fn an_sse_open_types_429_and_5xx_with_the_retry_after() {
+        let long = "9".repeat(129);
+        let cases = [
+            ("429 Too Many Requests", Some("17"), Some((429, Some("17")))),
+            ("503 Service Unavailable", None, Some((503, None))),
+            (
+                "500 Internal Server Error",
+                Some(long.as_str()),
+                Some((500, None)),
+            ),
+            ("400 Bad Request", Some("17"), None),
+        ];
+        for (status, retry_after, expected) in cases {
+            let extra =
+                retry_after.map_or(String::new(), |value| format!("Retry-After: {value}\r\n"));
+            let reply = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\n\r\n");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+            let client = BoundedHttpClient::new(None).unwrap();
+            let (_, stream) = tokio::join!(
+                serve_response(&listener, &reply),
+                client.get_stream(url, None, None, Some("synthetic".into()), HashMap::new())
+            );
+            match (stream.err().unwrap(), expected) {
+                (HttpError::HttpStatus(error), Some((code, retry))) => {
+                    assert_eq!(error.status, code, "{status}");
+                    assert_eq!(error.retry_after.as_deref(), retry, "{status}");
+                }
+                (HttpError::Client(_), None) => {}
+                (error, _) => panic!("{status}: {error:?}"),
+            }
+        }
     }
 
     #[tokio::test]
