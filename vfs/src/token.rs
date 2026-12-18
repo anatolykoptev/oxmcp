@@ -1,6 +1,6 @@
 //! Bearer tokens read from a file, so the secret never sits in the daemon's environment.
 
-use std::fs::OpenOptions;
+use std::fs::{Metadata, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -10,6 +10,24 @@ use zeroize::Zeroizing;
 
 /// A token file is a few dozen bytes; anything larger is a wrong path, not a token.
 const MAX_TOKEN_FILE: u64 = 16 * 1024;
+
+/// Refuse a secret file that is not a regular file, is not owned by the running user, or is
+/// accessible to the group or to others. `what` names the file in the error.
+pub(crate) fn ensure_private(meta: &Metadata, what: std::fmt::Arguments<'_>) -> Result<()> {
+    ensure!(meta.is_file(), "{what} is not a regular file");
+    let owner = nix::unistd::geteuid().as_raw();
+    ensure!(
+        meta.uid() == owner,
+        "{what} is owned by uid {}, not the running uid {owner}",
+        meta.uid()
+    );
+    let mode = meta.mode() & 0o777;
+    ensure!(
+        mode & 0o077 == 0,
+        "{what} has mode {mode:04o}: group- or world-accessible (want 0600)"
+    );
+    Ok(())
+}
 
 /// Where a bearer token lives. The file is read on every request, so a rotated
 /// token is picked up without a remount, and nothing but the path is kept in memory.
@@ -43,21 +61,7 @@ impl TokenFile {
         let meta = file
             .metadata()
             .with_context(|| format!("reading bearer token file {path}"))?;
-        ensure!(
-            meta.is_file(),
-            "bearer token file {path} is not a regular file"
-        );
-        let owner = nix::unistd::geteuid().as_raw();
-        ensure!(
-            meta.uid() == owner,
-            "bearer token file {path} is owned by uid {}, not the running uid {owner}",
-            meta.uid()
-        );
-        let mode = meta.mode() & 0o777;
-        ensure!(
-            mode & 0o077 == 0,
-            "bearer token file {path} has mode {mode:04o}: group- or world-accessible (want 0600)"
-        );
+        ensure_private(&meta, format_args!("bearer token file {path}"))?;
         ensure!(
             meta.len() <= MAX_TOKEN_FILE,
             "bearer token file {path} is larger than {MAX_TOKEN_FILE} bytes"
