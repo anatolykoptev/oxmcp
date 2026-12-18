@@ -1170,15 +1170,22 @@ mod tests {
     }
 
     /// A server that failed at mount and recovers later appears under the file ids the client
-    /// already holds, through the same server loop a mount uses.
+    /// already holds, through the same server loop a mount uses, and the retry sends no call.
     #[tokio::test]
     async fn a_recovered_server_appears_under_the_file_ids_a_client_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("started");
+        let (marker, release, log) = (
+            dir.path().join("started"),
+            dir.path().join("release"),
+            dir.path().join("log"),
+        );
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        let script =
-            "if [ ! -e \"$1\" ]; then : > \"$1\"; exit 1; fi; exec python3 \"$2\" --modern";
+        // The second start waits for the release file, so the retry cannot succeed before the
+        // client has seen the mount without the server's catalog.
+        let script = "if [ ! -e \"$1\" ]; then : > \"$1\"; exit 1; fi; \
+             waited=0; while [ ! -e \"$3\" ] && [ $waited -lt 3000 ]; do sleep 0.01; waited=$((waited + 1)); done; \
+             exec python3 \"$2\" --modern --request-log \"$4\"";
         let args: Vec<std::ffi::OsString> = [
             "/mount".as_ref(),
             "--server".as_ref(),
@@ -1198,6 +1205,8 @@ mod tests {
             "sh".as_ref(),
             marker.as_os_str(),
             fixture.as_os_str(),
+            release.as_os_str(),
+            log.as_os_str(),
         ]
         .map(std::ffi::OsString::from)
         .into();
@@ -1221,6 +1230,7 @@ mod tests {
         let last_cookie = before.last().unwrap().2;
         let listed = wire.readdir(&root, 0).await;
 
+        std::fs::write(&release, b"").unwrap();
         // The first access to the failed server's directory brings its retry forward.
         wire.getattr(&flaky).await;
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -1278,6 +1288,8 @@ mod tests {
         assert!(added.iter().any(|entry| entry.1 == merged_tool_id));
         assert_ne!(merged_tool_id, own_tool_id);
 
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert!(!sent.lines().any(|method| method == "tools/call"), "{sent}");
         server.abort();
         adapter.shutdown();
         sessions.shutdown().await.unwrap();

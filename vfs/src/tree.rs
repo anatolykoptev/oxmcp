@@ -1004,12 +1004,7 @@ impl Tree {
                 }
                 for (name, origins) in children {
                     let conflict = origins.len() > 1
-                        && origins.iter().any(|&ino| {
-                            let node = &tree.nodes[(ino - ROOT) as usize];
-                            !node.is_directory()
-                                || node.entry.attrs.contains_key(URI)
-                                || (namespace == "skills" && node.child("SKILL.md").is_some())
-                        });
+                        && !origins.iter().all(|&ino| tree.mergeable(ino, namespace));
                     if conflict {
                         for ino in origins {
                             let label = &labels[tree.nodes[(ino - ROOT) as usize].server];
@@ -1399,7 +1394,9 @@ impl Tree {
             for (name, ino) in self.nodes[(origin - ROOT) as usize].children.clone() {
                 match held.get(&name) {
                     None => self.alias_origin(parent, name, ino)?,
-                    Some(&owner) if self.shareable(owner, ino, namespace) => {
+                    Some(&owner)
+                        if self.mergeable(owner, namespace) && self.mergeable(ino, namespace) =>
+                    {
                         pending.push((owner, ino));
                     }
                     Some(_) => {
@@ -1418,14 +1415,12 @@ impl Tree {
         Ok(())
     }
 
-    /// Two directories that no file claims as its own can hold the children of both servers.
-    fn shareable(&self, left: u64, right: u64, namespace: &str) -> bool {
-        [left, right].into_iter().all(|ino| {
-            let node = &self.nodes[(ino - ROOT) as usize];
-            node.is_directory()
-                && !node.entry.attrs.contains_key(URI)
-                && !(namespace == "skills" && node.child("SKILL.md").is_some())
-        })
+    /// A directory that no file claims as its own can hold the children of several servers.
+    fn mergeable(&self, ino: u64, namespace: &str) -> bool {
+        let node = &self.nodes[(ino - ROOT) as usize];
+        node.is_directory()
+            && !node.entry.attrs.contains_key(URI)
+            && !(namespace == "skills" && node.child("SKILL.md").is_some())
     }
 
     /// Link one server's file, or copy its directory with everything below it, into `parent`.

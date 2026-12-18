@@ -1378,11 +1378,12 @@ mod tests {
         spawn_http_fixture(&[OsStr::new("--port"), OsStr::new("not-a-port")]).await;
     }
 
-    async fn next_view(
+    // The catalog the retry installs, or what the mount shows when it does not within 30s.
+    async fn await_view(
         vfs: &Vfs,
         changes: &mut watch::Receiver<Arc<View>>,
         number: u64,
-    ) -> Arc<View> {
+    ) -> Result<Arc<View>, String> {
         let waited = tokio::time::timeout(
             Duration::from_secs(30),
             changes.wait_for(|view| view.number() == number),
@@ -1392,12 +1393,50 @@ mod tests {
             let view = vfs.view();
             let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
             let text = String::from_utf8_lossy(&read_all(vfs, status).await).into_owned();
-            panic!(
+            return Err(format!(
                 "the retry must install catalog {number}; the mount is at {} and its status reads:\n{text}",
                 view.number()
-            );
+            ));
         };
-        view.unwrap().clone()
+        Ok(view.unwrap().clone())
+    }
+
+    async fn next_view(
+        vfs: &Vfs,
+        changes: &mut watch::Receiver<Arc<View>>,
+        number: u64,
+    ) -> Arc<View> {
+        await_view(vfs, changes, number)
+            .await
+            .unwrap_or_else(|text| panic!("{text}"))
+    }
+
+    // What a plain TCP connect to the fixture's loopback port does, so a timeout in a sandbox
+    // that denies the connection itself reads differently from a retry that went wrong.
+    async fn loopback_connect(port: u16) -> String {
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(_)) => format!("a connect to 127.0.0.1:{port} succeeds"),
+            Ok(Err(error)) => format!(
+                "a connect to 127.0.0.1:{port} fails with {:?}: {error}",
+                error.kind()
+            ),
+            Err(_) => format!("a connect to 127.0.0.1:{port} does not finish within 2s"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_loopback_probe_tells_a_listening_port_from_a_closed_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(loopback_connect(port).await.ends_with("succeeds"));
+        drop(listener);
+        let closed = loopback_connect(port).await;
+        assert!(closed.contains("ConnectionRefused"), "{closed}");
     }
 
     async fn call(vfs: &Vfs, view: &View, tool: u64) -> ToolOutput {
@@ -1464,7 +1503,10 @@ mod tests {
         assert!(!access.touched());
         let down = vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap();
         assert!(access.touched());
-        let view = next_view(&vfs, &mut changes, 1).await;
+        let view = match await_view(&vfs, &mut changes, 1).await {
+            Ok(view) => view,
+            Err(text) => panic!("{text}\n{}", loopback_connect(port).await),
+        };
         assert!(vfs.attr(&view, ROOT, None).unwrap().modified > down.modified);
         assert_eq!(
             vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap().ino,
