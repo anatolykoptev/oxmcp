@@ -42,7 +42,7 @@ pub use mcp::{is_sha256_hex, matches_response_id};
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{
     BearerRefusal, SERVER_FLAG, Server, Sessions, apply_default_cache_dir, bearer_refusal,
-    parse_mount, take_token_env,
+    has_url_credentials, parse_mount, take_token_env,
 };
 pub use stdio::SHUTDOWN_GRACE;
 pub use tool::{Descriptor, SearchRow, input as tool_input};
@@ -2070,7 +2070,7 @@ mod tests {
     // The second mount is the control: with no change during discovery, the catalog is stored
     // under the token it carried. Mutation: record only the first request's token in
     // `Ledger::record` -> the first mount stores an entry; stop recording in
-    // `BoundedHttpClient::send` -> the control stores nothing.
+    // `BoundedHttpClient::dispatch` -> the control stores nothing.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_token_that_rotates_during_discovery_is_not_stored() {
@@ -2115,7 +2115,7 @@ mod tests {
 
     // The refusal is a 401 or 403 with a JSON-RPC error body and no challenge header. The entry
     // for the old token goes, and nothing new is stored.
-    // Mutation: stop recording the status in `BoundedHttpClient::send` -> the old entry stays.
+    // Mutation: stop recording the status in `BoundedHttpClient::dispatch` -> the old entry stays.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_refused_request_drops_the_entry_whatever_the_body_says() {
@@ -2185,6 +2185,59 @@ mod tests {
             server.kill().await.unwrap();
             assert!(!mounted_tools(&args).await, "{status}");
         }
+    }
+
+    // The helper's token is refused on the first call after a replay, and the helper cannot
+    // run again to refresh it, so the call fails on the helper and not on the 401. The entry
+    // must still go. The helper succeeds for the digest at mount and the session's first token.
+    // Mutation: record a reply only after the retry in `BoundedHttpClient::send` -> the entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_drops_the_entry_when_the_helper_cannot_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let marker = dir.path().join("refuse");
+        write_token(&required, "synthetic-one");
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "import sys\nfrom pathlib import Path\nleft = Path(__file__).with_name('runs-left')\nruns = int(left.read_text()) if left.exists() else 1000\nif runs == 0:\n    sys.exit(1)\nleft.write_text(str(runs - 1))\nprint('synthetic-one')\n",
+        );
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[
+                OsStr::new("--refuse"),
+                OsStr::new("initialize"),
+                OsStr::new("401"),
+                marker.as_os_str(),
+            ],
+        )
+        .await;
+        let args: Vec<std::ffi::OsString> = [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri.as_str()),
+            OsStr::new("--bearer-token-command"),
+            helper.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        assert!(mounted_tools(&args).await);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+
+        std::fs::write(&marker, b"").unwrap();
+        std::fs::write(dir.path().join("runs-left"), "2").unwrap();
+        let (vfs, sessions) = mount(&args).await;
+        assert!(listing(&vfs.view(), ROOT).contains(&"tools".to_owned()));
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new());
+        sessions.shutdown().await.unwrap();
+        server.kill().await.unwrap();
     }
 
     // A cached server whose entry for token one is older than what it serves now: the entry a

@@ -164,7 +164,7 @@ impl DigestKey {
 
 #[cfg(unix)]
 fn read_key(path: &Path) -> Result<Option<DigestKey>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let shown = path.display();
     let mut file = match fs::OpenOptions::new()
@@ -183,21 +183,7 @@ fn read_key(path: &Path) -> Result<Option<DigestKey>> {
     let meta = file
         .metadata()
         .with_context(|| format!("could not read the credential key {shown}"))?;
-    anyhow::ensure!(
-        meta.is_file(),
-        "the credential key {shown} is not a regular file"
-    );
-    let owner = nix::unistd::geteuid().as_raw();
-    anyhow::ensure!(
-        meta.uid() == owner,
-        "the credential key {shown} is owned by uid {}, not the running uid {owner}",
-        meta.uid()
-    );
-    let mode = meta.mode() & 0o777;
-    anyhow::ensure!(
-        mode & 0o077 == 0,
-        "the credential key {shown} has mode {mode:04o}: group- or world-accessible (want 0600)"
-    );
+    crate::token::ensure_private(&meta, format_args!("the credential key {shown}"))?;
     anyhow::ensure!(
         meta.len() == KEY_BYTES as u64,
         "the credential key {shown} is not {KEY_BYTES} bytes"

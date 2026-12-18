@@ -125,13 +125,37 @@ impl BoundedHttpClient {
         Arc::clone(&self.refused)
     }
 
-    async fn dispatch(&self, request: RequestBuilder) -> Result<Response, HttpError> {
-        request.send().await.map_err(|error| {
+    // Send `request` and note in the ledger the token it carried and the status it got, so a
+    // refusal is seen even when what follows it fails.
+    async fn dispatch(
+        &self,
+        request: RequestBuilder,
+        token: Option<&str>,
+    ) -> Result<Response, HttpError> {
+        let response = request.send().await.map_err(|error| {
             if connection_refused(&error) {
                 self.refused.store(true, Ordering::Relaxed);
             }
-            error.into()
-        })
+            HttpError::from(error)
+        })?;
+        if let Some(ledger) = &self.ledger {
+            ledger.record(token, response.status());
+        }
+        Ok(response)
+    }
+
+    // The token the SDK supplies is sent as given unless a token source owns the header.
+    fn static_token(
+        &self,
+        request: RequestBuilder,
+        auth_token: Option<String>,
+    ) -> (RequestBuilder, Secret) {
+        match auth_token {
+            Some(token) if self.token_source.is_none() => {
+                (request.bearer_auth(&token), Some(Zeroizing::new(token)))
+            }
+            _ => (request, None),
+        }
     }
 
     /// Record the token and the status of every request this client sends in `ledger`.
@@ -140,29 +164,17 @@ impl BoundedHttpClient {
         self
     }
 
-    // Send `request` and note in the ledger the token it carried and the status it got. `fixed`
-    // is a token the caller already put on the request, which `send_authorized` cannot see.
+    // `fixed` is the token `static_token` already put on `request`. Returns the token sent.
     async fn send(
         &self,
         request: RequestBuilder,
-        fixed: Option<&str>,
-    ) -> Result<(Response, Secret), HttpError> {
-        let (response, sent) = self.send_authorized(request).await?;
-        if let Some(ledger) = &self.ledger {
-            ledger.record(
-                sent.as_ref().map(|token| token.as_str()).or(fixed),
-                response.status(),
-            );
-        }
-        Ok((response, sent))
-    }
-
-    async fn send_authorized(
-        &self,
-        request: RequestBuilder,
+        fixed: Secret,
     ) -> Result<(Response, Secret), HttpError> {
         let command = match self.token_source.as_deref() {
-            None => return Ok((self.dispatch(request).await?, None)),
+            None => {
+                let token = fixed.as_ref().map(|token| token.as_str());
+                return Ok((self.dispatch(request, token).await?, fixed));
+            }
             #[cfg(unix)]
             Some(TokenSource::File(file)) => {
                 // Read per request: a rotated token needs no remount, and a 401 needs no
@@ -170,7 +182,9 @@ impl BoundedHttpClient {
                 let token = file
                     .read()
                     .map_err(|error| HttpError::Io(io::Error::other(format!("{error:#}"))))?;
-                let response = self.dispatch(request.bearer_auth(token.as_str())).await?;
+                let response = self
+                    .dispatch(request.bearer_auth(token.as_str()), Some(token.as_str()))
+                    .await?;
                 return Ok((response, Some(token)));
             }
             Some(TokenSource::Command(command)) => command,
@@ -180,7 +194,9 @@ impl BoundedHttpClient {
         })?;
         let credential_error = |error| HttpError::Io(io::Error::other(format!("{error:#}")));
         let token = command.token().await.map_err(credential_error)?;
-        let response = self.dispatch(request.bearer_auth(&*token)).await?;
+        let response = self
+            .dispatch(request.bearer_auth(&*token), Some(&*token))
+            .await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok((response, Some(Zeroizing::new(token.to_string()))));
         }
@@ -191,7 +207,9 @@ impl BoundedHttpClient {
             .after_rejection(&token)
             .await
             .map_err(credential_error)?;
-        let response = self.dispatch(retry.bearer_auth(&*token)).await?;
+        let response = self
+            .dispatch(retry.bearer_auth(&*token), Some(&*token))
+            .await?;
         Ok((response, Some(Zeroizing::new(token.to_string()))))
     }
 
@@ -258,20 +276,6 @@ impl StreamableHttpClient for BoundedHttpClient {
         max_event_size: usize,
     ) -> Result<BoxedSseResponse, HttpError> {
         let max_event_size = max_event_size.min(MAX_BODY);
-        if self.token_source.is_none() {
-            let stream = self
-                .client
-                .get_stream_with_max_sse_event_size(
-                    uri,
-                    session_id,
-                    last_event_id,
-                    auth_token,
-                    headers,
-                    max_event_size,
-                )
-                .await?;
-            return Ok(self.prepare_sse(stream));
-        }
         let mut request = self
             .client
             .get(uri.as_ref())
@@ -282,10 +286,11 @@ impl StreamableHttpClient for BoundedHttpClient {
         if let Some(last_event_id) = last_event_id {
             request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
         }
+        let (request, secret) = self.static_token(request, auth_token);
         let (response, secret) = self
             .send(
                 custom_headers(request, headers, self.token_source.is_some())?,
-                None,
+                secret,
             )
             .await?;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
@@ -294,9 +299,9 @@ impl StreamableHttpClient for BoundedHttpClient {
         if response.status() == StatusCode::NOT_FOUND && session_id.is_some() {
             return Err(HttpError::SessionExpired);
         }
-        // The helper already retried after refreshing. Keep a second 401 retryable
+        // A token source already retried after refreshing. Keep a second 401 retryable
         // so the SSE worker can reconnect with backoff.
-        if response.status() != StatusCode::UNAUTHORIZED {
+        if response.status() != StatusCode::UNAUTHORIZED || self.token_source.is_none() {
             check_auth_challenge(&response, &secret)?;
         }
         let response = response.error_for_status()?;
@@ -322,18 +327,16 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_token: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), HttpError> {
-        if self.token_source.is_none() {
-            return self
-                .client
-                .delete_session(uri, session_id, auth_token, headers)
-                .await;
-        }
         let request = self
             .client
             .delete(uri.as_ref())
             .header(HEADER_SESSION_ID, session_id.as_ref());
+        let (request, secret) = self.static_token(request, auth_token);
         let (response, _) = self
-            .send(custom_headers(request, headers, true)?, None)
+            .send(
+                custom_headers(request, headers, self.token_source.is_some())?,
+                secret,
+            )
             .await?;
         if response.status() != StatusCode::METHOD_NOT_ALLOWED {
             response.error_for_status()?;
@@ -383,30 +386,18 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<PostResponse, HttpError> {
-        let mut request = self
+        let request = self
             .client
             .post(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
         // A per-request token source supplies the header in `send`; a second one would duplicate it.
-        let mut secret: Secret = None;
-        if self.token_source.is_none()
-            && let Some(token) = auth_token
-        {
-            request = request.bearer_auth(&token);
-            secret = Some(Zeroizing::new(token));
-        }
-        request = custom_headers(request, headers, self.token_source.is_some())?;
+        let (request, secret) = self.static_token(request, auth_token);
+        let mut request = custom_headers(request, headers, self.token_source.is_some())?;
         if let Some(session_id) = &session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
         self.catalog.sent(&message);
-        let (response, sent) = self
-            .send(
-                request.json(&message),
-                secret.as_ref().map(|token| token.as_str()),
-            )
-            .await?;
-        let secret = sent.or(secret);
+        let (response, secret) = self.send(request.json(&message), secret).await?;
         let status = response.status();
         check_auth_challenge(&response, &secret)?;
 
@@ -1335,7 +1326,7 @@ mod tests {
 
     // A 401 or 403 whose body is a JSON-RPC error reaches the SDK as a reply, with no
     // WWW-Authenticate challenge to type it. Only the status says the credential was refused.
-    // Mutation: drop the `ledger.record` call in `send` -> this test goes RED.
+    // Mutation: drop the `ledger.record` call in `dispatch` -> this test goes RED.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_refusal_is_recorded_by_its_status_whatever_the_body() {
@@ -1418,6 +1409,100 @@ mod tests {
         std::fs::write(dir.path().join("token"), "synthetic-second\n").unwrap();
         tokio::join!(serve_response(&listener, accepted), post(&client));
         assert_eq!(ledger.outcome(), Outcome::Unbound);
+    }
+
+    // The 401 is a refusal even when the helper cannot refresh after it and the request fails.
+    // Mutation: record the reply of the retry only, in `send` -> RED.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_is_recorded_when_the_helper_fails_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorded = ledger(dir.path());
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "import sys\nfrom pathlib import Path\nran = Path(__file__).with_name('ran')\nif ran.exists():\n    sys.exit(1)\nran.write_text('')\nprint('synthetic-first')\n",
+        );
+        let client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
+            helper,
+            Arc::default(),
+        ))))
+        .unwrap()
+        .with_ledger(Some(recorded.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        let (_, posted) = tokio::join!(
+            serve_response(
+                &listener,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+            ),
+            client.post_message(url, ping(), None, None, HashMap::new())
+        );
+        let error = posted.err().unwrap().to_string();
+        assert!(error.contains("credential helper exited with"), "{error}");
+        assert_eq!(recorded.outcome(), Outcome::Refused);
+    }
+
+    // A token the SDK supplies is recorded on the SSE open and the session DELETE as it is on a
+    // POST: by the digest it carried and by the status it was answered with.
+    // Mutation: hand either request back to the SDK client when no token source is set -> RED.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_static_token_is_recorded_on_the_sse_open_and_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::catalog_cache::DigestKey::open(&dir.path().join("cache")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+        let recorded = ledger(dir.path());
+        let client = BoundedHttpClient::new(None)
+            .unwrap()
+            .with_ledger(Some(recorded.clone()));
+        let events = sse_response("data: x\n\n");
+        let (open, stream) = tokio::join!(
+            serve_response(&listener, &events),
+            client.get_stream(
+                url.clone(),
+                None,
+                None,
+                Some("synthetic-a".into()),
+                HashMap::new()
+            )
+        );
+        let _stream = stream.unwrap();
+        assert!(
+            open.contains("authorization: Bearer synthetic-a\r\n"),
+            "{open}"
+        );
+        assert_eq!(
+            recorded.outcome(),
+            Outcome::Bound(key.digest("synthetic-a"))
+        );
+        let (_, deleted) = tokio::join!(
+            serve_response(&listener, ok),
+            client.delete_session(
+                url.clone(),
+                "s".into(),
+                Some("synthetic-b".into()),
+                HashMap::new()
+            )
+        );
+        deleted.unwrap();
+        assert_eq!(recorded.outcome(), Outcome::Unbound);
+
+        let recorded = ledger(dir.path());
+        let client = BoundedHttpClient::new(None)
+            .unwrap()
+            .with_ledger(Some(recorded.clone()));
+        let (_, stream) = tokio::join!(
+            serve_response(
+                &listener,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+            ),
+            client.get_stream(url, None, None, Some("synthetic-a".into()), HashMap::new())
+        );
+        assert!(stream.is_err());
+        assert_eq!(recorded.outcome(), Outcome::Refused);
     }
 
     #[cfg(unix)]

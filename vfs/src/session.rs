@@ -82,10 +82,15 @@ pub enum BearerRefusal {
     PlainHttp,
 }
 
+/// Whether `url` embeds credentials as userinfo.
+pub fn has_url_credentials(url: &url::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
 /// The mount's rule for sending a bearer token to `url`: not next to credentials embedded in the
 /// URL, and over plain `http://` only to a loopback host.
 pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
-    if !url.username().is_empty() || url.password().is_some() {
+    if has_url_credentials(url) {
         return Some(BearerRefusal::UrlCredentials);
     }
     let loopback = match url.host() {
@@ -279,9 +284,8 @@ impl Server {
     fn cache(&self, token: &Result<Option<Token>>) -> Option<Cache> {
         let dir = self.cache_dir.clone()?;
         let bearer = self.token_source_count() > 0 || matches!(token, Ok(Some(_)));
-        let url_credential = url::Url::parse(&self.uri).is_ok_and(|url| {
-            !url.username().is_empty() || url.password().is_some() || url.query().is_some()
-        });
+        let url_credential = url::Url::parse(&self.uri)
+            .is_ok_and(|url| has_url_credentials(&url) || url.query().is_some());
         let unbindable = self.uri == "stdio://" || cfg!(not(unix));
         if token.is_err() || url_credential || (bearer && unbindable) {
             return None;
