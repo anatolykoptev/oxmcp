@@ -561,6 +561,21 @@ fn take_idle_timeout<'a>(
     Ok(rest)
 }
 
+/// Whether `options` open with one or more timeout pairs that lead straight to `--server`.
+fn timeouts_before_server(mut options: &[OsString]) -> bool {
+    let mut pairs = 0;
+    while let [flag, seconds, rest @ ..] = options
+        && (timeout_flag(flag).is_some() || flag == IDLE_FLAG)
+        && seconds != "--"
+        && seconds != "--resource"
+        && seconds != "--bearer-token-command"
+    {
+        options = rest;
+        pairs += 1;
+    }
+    pairs > 0 && matches!(options, [server, ..] if server == SERVER_FLAG)
+}
+
 fn leading_options<'a>(
     mut args: &'a [OsString],
     timeout: &mut Option<Duration>,
@@ -665,22 +680,18 @@ fn parse_mount_options<'a>(
     let [first, options @ ..] = args else {
         bail!("expected MCP server options");
     };
-    let named_options = match options {
-        [flag, seconds, server, ..]
-            if (timeout_flag(flag).is_some() || flag == IDLE_FLAG)
-                && seconds != "--"
-                && seconds != "--resource"
-                && seconds != "--bearer-token-command"
-                && server == SERVER_FLAG =>
+    let mut named_options = options;
+    if timeouts_before_server(options) {
+        while let [flag, ..] = named_options
+            && (timeout_flag(flag).is_some() || flag == IDLE_FLAG)
         {
-            if flag == IDLE_FLAG {
-                take_idle_timeout(options, &mut idle)?
+            named_options = if flag == IDLE_FLAG {
+                take_idle_timeout(named_options, &mut idle)?
             } else {
-                take_request_timeout(options, &mut timeout, deprecated)?
-            }
+                take_request_timeout(named_options, &mut timeout, deprecated)?
+            };
         }
-        _ => options,
-    };
+    }
     if let [flag, specs @ ..] = named_options
         && flag == SERVER_FLAG
     {
@@ -806,6 +817,7 @@ impl Connector {
             &self.server.command,
             auth,
             &self.token_envs,
+            self.server.idle_timeout().is_some(),
         )
         .await
         .with_context(connecting)
@@ -2273,6 +2285,44 @@ mod tests {
         assert_eq!(
             parse_mount(&single).unwrap().1[0].idle_timeout(),
             Some(Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn both_timeouts_may_follow_the_mountpoint_in_either_order() {
+        for (first, second) in [
+            (["--request-timeout", "30"], ["--idle-timeout", "600"]),
+            (["--idle-timeout", "600"], ["--request-timeout", "30"]),
+        ] {
+            let args: Vec<_> = ["/mount"]
+                .into_iter()
+                .chain(first)
+                .chain(second)
+                .chain(["--server", "local", "stdio://", "--command", "program"])
+                .map(OsString::from)
+                .collect();
+            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            assert_eq!(mount, Path::new("/mount"));
+            assert_eq!(timeout, Duration::from_secs(30));
+            assert_eq!(servers[0].idle_timeout(), Some(Duration::from_secs(600)));
+            assert_eq!(servers[0].command, ["program"]);
+        }
+        let duplicate = [
+            "/mount",
+            "--idle-timeout",
+            "1",
+            "--idle-timeout",
+            "2",
+            "--server",
+            "local",
+            "stdio://",
+            "--command",
+            "program",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            parse_mount(&duplicate).err().unwrap().to_string(),
+            "duplicate --idle-timeout"
         );
     }
 

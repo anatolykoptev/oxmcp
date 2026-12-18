@@ -47,7 +47,7 @@ impl ServiceRole for RawClient {
 
 pub(crate) struct StdioTransport {
     #[cfg(unix)]
-    group: process_group::ProcessGroup,
+    group: Option<process_group::ProcessGroup>,
     child: Child,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
@@ -58,16 +58,25 @@ pub(crate) struct StdioTransport {
 }
 
 impl StdioTransport {
-    pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
+    /// On Unix the server gets a process group of its own, which closing kills whole, on macOS
+    /// always and elsewhere only when `idle_stop` says the mount may stop it for being idle.
+    pub(crate) fn spawn(mut command: Command, idle_stop: bool) -> io::Result<Self> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         #[cfg(windows)]
         let (mut child, job) = windows::job::Job::spawn(&mut command)?;
+        #[cfg(windows)]
+        let _ = idle_stop;
         #[cfg(unix)]
-        command.process_group(0).kill_on_drop(true);
+        let grouped = idle_stop || cfg!(target_os = "macos");
+        #[cfg(unix)]
+        if grouped {
+            command.process_group(0).kill_on_drop(true);
+        }
         #[cfg(not(windows))]
         let mut child = command.spawn()?;
         #[cfg(unix)]
-        let group = process_group::ProcessGroup::new(child.id().expect("new child has a PID"));
+        let group = grouped
+            .then(|| process_group::ProcessGroup::new(child.id().expect("new child has a PID")));
         let stdout = child.stdout.take().expect("piped child stdout");
         let stdin = child.stdin.take().expect("piped child stdin");
         Ok(Self {
@@ -190,10 +199,15 @@ impl Transport<RoleClient> for StdioTransport {
         self.write_order.close();
         let graceful = async {
             self.transport.close().await?;
-            self.group.wait_for_exit().await
+            match &self.group {
+                Some(group) => group.wait_for_exit().await,
+                None => self.child.wait().await.map(|_| ()),
+            }
         };
         let outcome = tokio::time::timeout(SHUTDOWN_GRACE, graceful).await;
-        self.group.terminate();
+        if let Some(group) = &mut self.group {
+            group.terminate();
+        }
         let kill = if matches!(outcome, Ok(Ok(()))) {
             Ok(())
         } else {

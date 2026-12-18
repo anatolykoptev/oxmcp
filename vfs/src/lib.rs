@@ -1604,22 +1604,101 @@ mod tests {
     fn running(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 only checks that the process exists.
         if unsafe { libc::kill(pid, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ESRCH),
+                "probing {pid}: {error}"
+            );
             return false;
         }
         #[cfg(target_os = "linux")]
-        return std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(") ")
-                .is_some_and(|(_, fields)| !fields.starts_with("Z "))
-        });
+        let state = proc_state(std::fs::read_to_string(format!("/proc/{pid}/stat")), pid);
         #[cfg(not(target_os = "linux"))]
-        {
-            let stat = std::process::Command::new("ps")
+        let state = ps_state(
+            std::process::Command::new("ps")
                 .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap()
-                .stdout;
-            !stat.is_empty() && !stat.starts_with(b"Z")
+                .output(),
+            pid,
+        );
+        state.is_some_and(|state| !state.starts_with('Z'))
+    }
+
+    // The state letter of `/proc/PID/stat`, or None when the process left between the signal and
+    // the read. Any other failure is not an answer.
+    #[cfg(target_os = "linux")]
+    fn proc_state(stat: std::io::Result<String>, pid: libc::pid_t) -> Option<String> {
+        let stat = match stat {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("reading /proc/{pid}/stat: {error}"),
+        };
+        let (_, fields) = stat
+            .rsplit_once(") ")
+            .unwrap_or_else(|| panic!("unparsable /proc/{pid}/stat: {stat:?}"));
+        Some(fields.to_owned())
+    }
+
+    // The state column of `ps -p PID`, or None when ps found no such process (empty output, exit
+    // status 1). Any other failure is not an answer.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn ps_state(output: std::io::Result<std::process::Output>, pid: libc::pid_t) -> Option<String> {
+        let output = output.unwrap_or_else(|error| panic!("running ps for {pid}: {error}"));
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if state.is_empty() {
+            assert!(
+                output.status.code() == Some(1) && output.stderr.is_empty(),
+                "ps for {pid}: {output:?}"
+            );
+            return None;
         }
+        assert!(output.status.success(), "ps for {pid}: {output:?}");
+        Some(state)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_tells_a_live_process_from_a_zombie_and_a_reaped_one() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(running(pid as libc::pid_t));
+        child.kill().unwrap();
+        // The group waits for the exit without reaping, which leaves a zombie.
+        stdio::process_group::ProcessGroup::new(pid)
+            .wait_for_exit()
+            .await
+            .unwrap();
+        assert!(!running(pid as libc::pid_t));
+        child.wait().unwrap();
+        assert!(!running(pid as libc::pid_t));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "reading /proc/7/stat: permission denied")]
+    fn a_proc_read_that_fails_is_not_a_missing_process() {
+        proc_state(Err(std::io::ErrorKind::PermissionDenied.into()), 7);
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    #[should_panic(expected = "ps for 7")]
+    fn a_ps_that_fails_is_not_a_missing_process() {
+        use std::os::unix::process::ExitStatusExt as _;
+        ps_state(
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(2 << 8),
+                stdout: Vec::new(),
+                stderr: b"ps: illegal option".to_vec(),
+            }),
+            7,
+        );
     }
 
     #[cfg(unix)]
@@ -1693,6 +1772,56 @@ mod tests {
         assert_eq!(status_fields(&vfs).await[1], "cold");
         gone(pid).await;
         sessions.shutdown().await.unwrap();
+    }
+
+    // A shell that starts a grandchild and records its PID, then exits when its input closes.
+    // Returns the grandchild's PID once the transport is closed.
+    #[cfg(unix)]
+    async fn close_a_server_with_a_grandchild(idle_stop: bool) -> libc::pid_t {
+        use rmcp::transport::Transport as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorded = dir.path().join("grandchild");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", r#"sleep 600 & echo $! > "$0"; read line"#])
+            .arg(&recorded);
+        let mut transport = crate::stdio::StdioTransport::spawn(command, idle_stop).unwrap();
+        let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&recorded)
+                    && let Ok(pid) = text.trim().parse()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the server never recorded its grandchild");
+        assert!(running(pid));
+        transport.close().await.unwrap();
+        pid
+    }
+
+    // Mutation: do not give the server a process group when `idle_stop` is set, or drop
+    // `group.terminate()` from `StdioTransport::close` -> the grandchild survives.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_server_with_an_idle_stop_kills_its_grandchildren() {
+        gone(close_a_server_with_a_grandchild(true).await).await;
+    }
+
+    // Mutation: spawn the server in its own group without an idle stop on Linux -> the
+    // grandchild is killed with the server.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn closing_a_server_without_an_idle_stop_leaves_its_grandchildren_on_linux() {
+        let pid = close_a_server_with_a_grandchild(false).await;
+        assert!(running(pid));
+        // SAFETY: the PID is the sleep this test started and still holds.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        gone(pid).await;
     }
 
     #[cfg(target_os = "linux")]

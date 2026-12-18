@@ -233,8 +233,8 @@ struct State<L: Link> {
     // When an idle check last found the link held, which counts as use.
     held_at: Instant,
     hold: Option<String>,
-    // Set while the reaper stops an idle link; true once the stop has ended.
-    stopping: Option<watch::Receiver<bool>>,
+    // Set while the reaper stops an idle link; holds how the stop ended once it has.
+    stopping: Option<watch::Receiver<Option<Result<(), String>>>>,
 }
 
 /// What the reaper does next, as decided under the state lock.
@@ -242,7 +242,7 @@ enum Step<L> {
     Wait,
     Until(Instant),
     Held(Instant),
-    Stop(Arc<L>, watch::Sender<bool>),
+    Stop(Arc<L>, watch::Sender<Option<Result<(), String>>>),
 }
 
 impl<L: Link> State<L> {
@@ -276,7 +276,7 @@ impl<L: Link> State<L> {
             self.held_at = Instant::now();
             return Step::Held(self.held_at + idle);
         }
-        let (finished, stopping) = watch::channel(false);
+        let (finished, stopping) = watch::channel(None);
         self.link = None;
         self.hold = None;
         self.stopping = Some(stopping);
@@ -404,10 +404,10 @@ impl<L: Link> Supervisor<L> {
                         if state.shutdown.is_none() {
                             state.phase = Phase::Stopped;
                             state.since = SystemTime::now();
-                            state.failure = stopped.err();
+                            state.failure = stopped.clone().err();
                         }
                     }
-                    finished.send_replace(true);
+                    finished.send_replace(Some(stopped));
                     #[cfg(test)]
                     idle.decided.notify_one();
                     continue;
@@ -460,7 +460,7 @@ impl<L: Link> Supervisor<L> {
             };
             // The sender goes away only with the supervisor, which no waiter outlives; either
             // way the state is read again.
-            let _ = stopping.wait_for(|stopped| *stopped).await;
+            let _ = stopping.wait_for(Option::is_some).await;
         };
         let link = match attempt.result().await {
             Ok(link) => link,
@@ -538,14 +538,20 @@ impl<L: Link> Supervisor<L> {
                         // its outcome, so the stop below covers it.
                         let _ = attempt.result().await;
                     }
-                    if let Some(mut idle_stop) = idle_stop {
-                        // The reaper owns the link it took, so shutdown waits for that stop.
-                        let _ = idle_stop.wait_for(|stopped| *stopped).await;
-                    }
+                    // The reaper owns the link it took, so shutdown waits for that stop and
+                    // reports how it ended.
+                    let idle_stopped = match idle_stop {
+                        Some(mut idle_stop) => idle_stop
+                            .wait_for(Option::is_some)
+                            .await
+                            .ok()
+                            .and_then(|stopped| stopped.clone()),
+                        None => None,
+                    };
                     let link = shared_state.lock().unwrap().link.take();
                     let stopped = match link {
                         Some(link) => link.stop().await,
-                        None => Ok(()),
+                        None => idle_stopped.unwrap_or(Ok(())),
                     };
                     let mut state = shared_state.lock().unwrap();
                     state.phase = Phase::Stopped;
@@ -1213,6 +1219,42 @@ mod tests {
         tokio::time::advance(Duration::from_secs(4)).await;
         shutdown.await.unwrap();
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+    }
+
+    struct SlowStopFails;
+
+    impl Link for SlowStopFails {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Err("closing: broken pipe".to_string())
+            })
+        }
+    }
+
+    // Mutation: send only `true` when the idle stop ends -> shutdown finds no link and returns Ok.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_idle_stop_in_progress_reaches_the_shutdown_caller() {
+        let supervisor = Supervisor::new(
+            Arc::new(|| Box::pin(async { Ok(Arc::new(SlowStopFails)) })),
+            Ok(None),
+            Some(IDLE),
+        );
+        drop(supervisor.lease().await.unwrap());
+        tokio::time::advance(IDLE).await;
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+
+        let mut shutdown = Box::pin(supervisor.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(shutdown.await, Err("closing: broken pipe".to_string()));
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
     }
 
