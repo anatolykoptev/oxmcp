@@ -173,6 +173,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
     apply_default_cache_dir(&mut servers);
     let mut options = MountOptions::posix(helper);
     options.request_timeout = request_timeout;
+    options.retry_failed = true;
     let (_signals, shutdown) = ShutdownSignals::register()?;
     let (socket, mut listener) = Socket::bind(socket)?;
 

@@ -294,12 +294,12 @@ impl FetchQueue {
 
 pub struct Adapter {
     vfs: Arc<Vfs>,
-    ids: Ids,
+    ids: Mutex<Arc<Ids>>,
     calls: Calls,
     uid: u32,
     gid: u32,
     mounted: nfstime3,
-    snapshots: Mutex<HashMap<u64, Arc<Slot>>>,
+    snapshots: Mutex<HashMap<(u64, u64), Arc<Slot>>>,
     fetches: FetchQueue,
     snapshot_waiters: Semaphore,
     stopping: watch::Sender<bool>,
@@ -310,16 +310,12 @@ pub struct Adapter {
 impl Adapter {
     pub fn new(vfs: Arc<Vfs>, share_users: Option<ShareUsers>) -> Result<Self, FsError> {
         let view = vfs.view();
-        let ids = Ids::build(|ino| {
-            view.readdir(ino, 2).map(|entries| {
-                entries.map(|entry| (entry.ino, entry.name.as_bytes().to_vec(), entry.kind))
-            })
-        })?;
+        let ids = Ids::build(view.number(), |ino| children(&view, ino))?;
         // SAFETY: these getters take no arguments.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         Ok(Self {
             vfs,
-            ids,
+            ids: Mutex::new(Arc::new(ids)),
             calls: Calls::new(share_users, uid),
             uid,
             gid,
@@ -348,6 +344,19 @@ impl Adapter {
         REQUEST_VIEW
             .try_with(Arc::clone)
             .unwrap_or_else(|_| self.take_view())
+    }
+
+    /// The file ids for `view`. A catalog that grew since the ids were built gets entries for its
+    /// new names; the ids that exist do not change.
+    fn ids(&self, view: &View) -> Result<Arc<Ids>, nfsstat3> {
+        let mut held = self.ids.lock().unwrap();
+        if held.number() < view.number() {
+            *held = Arc::new(
+                held.grown(view.number(), |ino| children(view, ino))
+                    .map_err(filesystem_error)?,
+            );
+        }
+        Ok(Arc::clone(&held))
     }
 
     pub fn expire(&self) {
@@ -385,7 +394,8 @@ impl Adapter {
         let slot = {
             let mut snapshots = self.snapshots.lock().unwrap();
             let now = Instant::now();
-            let existing = snapshots.get(&ino);
+            let key = slot_key(view, ino);
+            let existing = snapshots.get(&key);
             let slot = existing.cloned().unwrap_or_else(|| {
                 Arc::new(Slot {
                     state: Mutex::new(SlotState {
@@ -422,7 +432,7 @@ impl Adapter {
                 state.retry_until = now;
                 state.deadline = deadline;
                 if existing.is_none() {
-                    snapshots.insert(ino, slot.clone());
+                    snapshots.insert(key, slot.clone());
                 }
                 let fetching = slot.clone();
                 let vfs = self.vfs.clone();
@@ -491,7 +501,13 @@ impl Adapter {
         if !self.is_resource(view, ino)? {
             return self.attrs(view, id, ino, None).map(Some);
         }
-        let Some(slot) = self.snapshots.lock().unwrap().get(&ino).cloned() else {
+        let Some(slot) = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(&slot_key(view, ino))
+            .cloned()
+        else {
             return Ok(None);
         };
         let snapshot = slot.state.lock().unwrap().listing_snapshot(Instant::now());
@@ -559,7 +575,7 @@ impl Adapter {
             return if dir == ROOT && name == DIRECTORY.as_bytes() {
                 Ok(DIRECTORY_ID)
             } else {
-                self.ids.lookup(dir, name)
+                self.ids(&view)?.lookup(dir, name, lists(&view))
             };
         }
         if dir > ACK_ID && !Calls::is_result(dir) && name == b"close" {
@@ -580,7 +596,7 @@ impl Adapter {
         let name = std::str::from_utf8(name).map_err(|_| NFS3ERR_NOENT)?;
         if dir == DIRECTORY_ID {
             let open = OpenName::parse(name).ok_or(NFS3ERR_NOENT)?;
-            let ino = self.ids.entry(open.tool)?.ino;
+            let ino = self.ids(&view)?.entry(open.tool)?.ino;
             if view.inode_kind(ino).map_err(filesystem_error)? != InodeKind::Tool {
                 return Err(NFS3ERR_NOENT);
             }
@@ -599,18 +615,22 @@ impl Adapter {
         let view = self.request_view();
         let count = count.min(MAX_READ);
         let (attr, bytes, include_attr) = if id < DIRECTORY_ID {
-            let entry = self.ids.entry(id)?;
-            if entry.kind == FileKind::Directory {
+            let ids = self.ids(&view)?;
+            let (ino, kind) = {
+                let entry = ids.entry(id)?;
+                (entry.ino, entry.kind)
+            };
+            if kind == FileKind::Directory {
                 return Err(NFS3ERR_ISDIR);
             }
             let SnapshotReply {
                 snapshot,
                 attributes,
-            } = self.snapshot(&view, entry.ino, true).await?;
-            let attr = self.attrs(&view, id, entry.ino, Some(snapshot.fh))?;
+            } = self.snapshot(&view, ino, true).await?;
+            let attr = self.attrs(&view, id, ino, Some(snapshot.fh))?;
             let bytes = self
                 .vfs
-                .read(&view, entry.ino, snapshot.fh, offset, count)
+                .read(&view, ino, snapshot.fh, offset, count)
                 .map_err(filesystem_error)?;
             (attr, bytes.as_ref().to_vec(), attributes)
         } else if Calls::is_result(id) {
@@ -688,7 +708,7 @@ impl NfsReadFileSystem for NfsAdapter {
         let fs = &self.0;
         if id < DIRECTORY_ID {
             let view = fs.request_view();
-            let ino = fs.ids.entry(id)?.ino;
+            let ino = fs.ids(&view)?.entry(id)?.ino;
             let snapshot = if fs.is_resource(&view, ino)? {
                 Some(fs.snapshot(&view, ino, false).await?.snapshot.fh)
             } else {
@@ -738,8 +758,10 @@ impl NfsReadFileSystem for NfsAdapter {
         cookie: u64,
     ) -> Result<impl ReadDirPlusIterator<Self::Handle>, nfsstat3> {
         let id = dir.as_u64();
+        let view = self.0.request_view();
+        let ids = self.0.ids(&view)?;
         let children = if id < DIRECTORY_ID {
-            self.0.ids.page(id, cookie)?
+            ids.page(id, cookie, lists(&view))?
         } else {
             self.0.calls.check_dir(id)?;
             let parent = if id == DIRECTORY_ID {
@@ -747,11 +769,12 @@ impl NfsReadFileSystem for NfsAdapter {
             } else {
                 DIRECTORY_ID
             };
-            Listing::new(id, parent, cookie, 0..0)?
+            Listing::new(id, parent, cookie, Arc::default(), |_| false)?
         };
         Ok(Entries {
             adapter: &self.0,
-            view: self.0.request_view(),
+            view,
+            ids,
             children,
         })
     }
@@ -783,6 +806,7 @@ impl NfsReadFileSystem for NfsAdapter {
 struct Entries<'a> {
     adapter: &'a Adapter,
     view: Arc<View>,
+    ids: Arc<Ids>,
     children: Listing,
 }
 
@@ -790,7 +814,7 @@ impl Entries<'_> {
     fn entry(&self, entry: ListedEntry) -> Result<DirEntryPlus<FileHandleU64>, nfsstat3> {
         let ListedEntry { id, cookie, dot } = entry;
         let (name, name_attributes) = if id < DIRECTORY_ID {
-            let target = self.adapter.ids.entry(id)?;
+            let target = self.ids.entry(id)?;
             let name = dot.map_or(target.name.as_slice(), |name| name).to_vec();
             (
                 name,
@@ -812,7 +836,8 @@ impl Entries<'_> {
 
 impl ReadDirPlusIterator<FileHandleU64> for Entries<'_> {
     async fn next(&mut self) -> NextResult<DirEntryPlus<FileHandleU64>> {
-        match self.children.next() {
+        let lists = lists(&self.view);
+        match self.children.next_known(|id| self.ids.visible(id, &lists)) {
             Some(id) => match self.entry(id) {
                 Ok(entry) => NextResult::Ok(entry),
                 Err(error) => NextResult::Err(error),
@@ -830,6 +855,26 @@ async fn open_snapshot(vfs: Arc<Vfs>, view: Arc<View>, ino: u64) -> FetchResult 
         fh: opened.fh,
         immutable: opened.immutable,
     }))
+}
+
+/// The script of `search` lists the catalog, so each view has its own; every other file is the
+/// same in all of them.
+fn slot_key(view: &View, ino: u64) -> (u64, u64) {
+    let search = view.inode_kind(ino) == Ok(InodeKind::Search);
+    (ino, if search { view.number() } else { 0 })
+}
+
+/// What a catalog view has below a directory, as `Ids` asks for it.
+fn lists(view: &View) -> impl Fn(u64, &[u8], u64) -> bool + '_ {
+    move |dir, name, ino| std::str::from_utf8(name).is_ok_and(|name| view.lists(dir, name, ino))
+}
+
+fn children(
+    view: &View,
+    ino: u64,
+) -> Result<impl Iterator<Item = (u64, Vec<u8>, FileKind)> + '_, FsError> {
+    view.readdir(ino, 2)
+        .map(|entries| entries.map(|entry| (entry.ino, entry.name.as_bytes().to_vec(), entry.kind)))
 }
 
 fn filesystem_error(error: FsError) -> nfsstat3 {
@@ -943,13 +988,11 @@ mod tests {
     /// child `getattr`) and READDIRPLUS (directory `getattr`, then the entries) answer from one.
     #[tokio::test]
     async fn an_nfs_call_takes_one_view() {
-        use nfs3_server::nfs3_types::mount;
         use nfs3_server::nfs3_types::nfs3::{
             self, LOOKUP3args, LOOKUP3res, NFS_PROGRAM, READDIRPLUS3args, READDIRPLUS3res,
-            cookieverf3, diropargs3, nfs_fh3,
+            cookieverf3, diropargs3,
         };
-        use nfs3_server::nfs3_types::xdr_codec::{Opaque, Unpack};
-        use nfs3_server::stream::NfsStreamServer;
+        use nfs3_server::nfs3_types::xdr_codec::Unpack;
         use std::sync::atomic::Ordering::Relaxed;
 
         let fixture =
@@ -971,28 +1014,7 @@ mod tests {
                 .await
                 .unwrap();
         let adapter = Arc::new(Adapter::new(vfs, None).unwrap());
-        let (mut client, stream) = tokio::io::duplex(1 << 20);
-        let served = adapter.clone();
-        let server = tokio::spawn(async move {
-            let _ = NfsStreamServer::read_only(NfsAdapter(served))
-                .serve(stream)
-                .await;
-        });
-
-        let mnt = (
-            mount::PROGRAM,
-            mount::VERSION,
-            mount::MOUNT_PROGRAM::MOUNTPROC3_MNT as u32,
-        );
-        let reply = rpc(&mut client, 1, mnt, &Opaque::borrowed(b"/")).await;
-        let mount::mountres3::Ok(mounted) =
-            mount::mountres3::unpack(&mut reply.as_slice()).unwrap().0
-        else {
-            panic!("mount refused");
-        };
-        let root = nfs_fh3 {
-            data: mounted.fhandle.0,
-        };
+        let (mut client, server, root) = serve(&adapter).await;
 
         let views = || adapter.views.load(Relaxed);
         let nfs = |proc: NFS_PROGRAM| (nfs3::PROGRAM, nfs3::VERSION, proc as u32);
@@ -1031,6 +1053,274 @@ mod tests {
         };
         assert_eq!(views() - before, 1, "READDIRPLUS");
 
+        server.abort();
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+    }
+
+    /// Serves the adapter over an in-memory stream and mounts it: the client end, the server task
+    /// and the root handle.
+    async fn serve(
+        adapter: &Arc<Adapter>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+        nfs3_server::nfs3_types::nfs3::nfs_fh3,
+    ) {
+        use nfs3_server::nfs3_types::mount;
+        use nfs3_server::nfs3_types::xdr_codec::{Opaque, Unpack};
+        use nfs3_server::stream::NfsStreamServer;
+
+        let (mut client, stream) = tokio::io::duplex(1 << 20);
+        let served = adapter.clone();
+        let server = tokio::spawn(async move {
+            let _ = NfsStreamServer::read_only(NfsAdapter(served))
+                .serve(stream)
+                .await;
+        });
+        let mnt = (
+            mount::PROGRAM,
+            mount::VERSION,
+            mount::MOUNT_PROGRAM::MOUNTPROC3_MNT as u32,
+        );
+        let reply = rpc(&mut client, 1, mnt, &Opaque::borrowed(b"/")).await;
+        let mount::mountres3::Ok(mounted) =
+            mount::mountres3::unpack(&mut reply.as_slice()).unwrap().0
+        else {
+            panic!("mount refused");
+        };
+        let root = nfs3_server::nfs3_types::nfs3::nfs_fh3 {
+            data: mounted.fhandle.0,
+        };
+        (client, server, root)
+    }
+
+    /// The NFS calls a client makes, answered by the real server loop.
+    struct Wire {
+        client: tokio::io::DuplexStream,
+        xid: u32,
+    }
+
+    impl Wire {
+        async fn call(
+            &mut self,
+            procedure: nfs3_server::nfs3_types::nfs3::NFS_PROGRAM,
+            args: &impl nfs3_server::nfs3_types::xdr_codec::Pack,
+        ) -> Vec<u8> {
+            use nfs3_server::nfs3_types::nfs3;
+            self.xid += 1;
+            let program = (nfs3::PROGRAM, nfs3::VERSION, procedure as u32);
+            rpc(&mut self.client, self.xid, program, args).await
+        }
+
+        async fn lookup(
+            &mut self,
+            dir: &nfs3_server::nfs3_types::nfs3::nfs_fh3,
+            name: &str,
+        ) -> Option<(nfs3_server::nfs3_types::nfs3::nfs_fh3, u64)> {
+            use nfs3_server::nfs3_types::nfs3::{LOOKUP3args, LOOKUP3res, NFS_PROGRAM, diropargs3};
+            use nfs3_server::nfs3_types::xdr_codec::Unpack;
+
+            let args = LOOKUP3args {
+                what: diropargs3 {
+                    dir: dir.clone(),
+                    name: name.as_bytes().into(),
+                },
+            };
+            let reply = self.call(NFS_PROGRAM::NFSPROC3_LOOKUP, &args).await;
+            match LOOKUP3res::unpack(&mut reply.as_slice()).unwrap().0 {
+                LOOKUP3res::Ok(found) => {
+                    let post_op_attr::Some(attributes) = found.obj_attributes else {
+                        panic!("lookup of {name} came without attributes");
+                    };
+                    Some((found.object, attributes.fileid))
+                }
+                LOOKUP3res::Err((NFS3ERR_NOENT, _)) => None,
+                LOOKUP3res::Err((status, _)) => panic!("lookup of {name}: {status:?}"),
+            }
+        }
+
+        async fn getattr(&mut self, object: &nfs3_server::nfs3_types::nfs3::nfs_fh3) {
+            use nfs3_server::nfs3_types::nfs3::{GETATTR3args, NFS_PROGRAM};
+            let args = GETATTR3args {
+                object: object.clone(),
+            };
+            self.call(NFS_PROGRAM::NFSPROC3_GETATTR, &args).await;
+        }
+
+        /// The whole of a file that one READ returns.
+        async fn read(&mut self, file: &nfs3_server::nfs3_types::nfs3::nfs_fh3) -> Vec<u8> {
+            use nfs3_server::nfs3_types::nfs3::{NFS_PROGRAM, READ3args, READ3res};
+            use nfs3_server::nfs3_types::xdr_codec::Unpack;
+
+            // A client asks for the size first, and the adapter answers READ with it.
+            self.getattr(file).await;
+            let args = READ3args {
+                file: file.clone(),
+                offset: 0,
+                count: MAX_READ,
+            };
+            let reply = self.call(NFS_PROGRAM::NFSPROC3_READ, &args).await;
+            let (READ3res::Ok(read), _) = READ3res::unpack(&mut reply.as_slice()).unwrap() else {
+                panic!("read failed");
+            };
+            assert!(read.eof);
+            read.data.0.as_ref().to_vec()
+        }
+
+        /// The names of a directory after `cookie`, with their file ids and cookies.
+        async fn readdir(
+            &mut self,
+            dir: &nfs3_server::nfs3_types::nfs3::nfs_fh3,
+            cookie: u64,
+        ) -> Vec<(String, u64, u64)> {
+            use nfs3_server::nfs3_types::nfs3::{
+                NFS_PROGRAM, READDIRPLUS3args, READDIRPLUS3res, cookieverf3,
+            };
+            use nfs3_server::nfs3_types::xdr_codec::Unpack;
+
+            let args = READDIRPLUS3args {
+                dir: dir.clone(),
+                cookie,
+                cookieverf: cookieverf3([0; 8]),
+                dircount: 4096,
+                maxcount: 65536,
+            };
+            let reply = self.call(NFS_PROGRAM::NFSPROC3_READDIRPLUS, &args).await;
+            let (READDIRPLUS3res::Ok(listing), _) =
+                READDIRPLUS3res::unpack(&mut reply.as_slice()).unwrap()
+            else {
+                panic!("readdirplus failed");
+            };
+            assert!(listing.reply.eof);
+            listing
+                .reply
+                .entries
+                .into_inner()
+                .into_iter()
+                .map(|entry| {
+                    let name = String::from_utf8(entry.name.0.as_ref().to_vec()).unwrap();
+                    (name, entry.fileid, entry.cookie)
+                })
+                .filter(|(name, ..)| name != "." && name != "..")
+                .collect()
+        }
+    }
+
+    /// A server that failed at mount and recovers later appears under the file ids the client
+    /// already holds, through the same server loop a mount uses, and the retry sends no call.
+    #[tokio::test]
+    async fn a_recovered_server_appears_under_the_file_ids_a_client_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let log = dir.path().join("log");
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        // Every start fails until the client has checked the initial catalog.
+        let script = r#"[ -e "$2" ] || exit 1; exec python3 "$1" --modern --request-log "$3""#;
+        let args: Vec<std::ffi::OsString> = [
+            "/mount".as_ref(),
+            "--server".as_ref(),
+            "good".as_ref(),
+            "stdio://".as_ref(),
+            "--command".as_ref(),
+            "python3".as_ref(),
+            fixture.as_os_str(),
+            "--modern".as_ref(),
+            "--server".as_ref(),
+            "flaky".as_ref(),
+            "stdio://".as_ref(),
+            "--command".as_ref(),
+            "sh".as_ref(),
+            "-c".as_ref(),
+            script.as_ref(),
+            "sh".as_ref(),
+            fixture.as_os_str(),
+            release.as_os_str(),
+            log.as_os_str(),
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+        let (_, servers, timeout, _) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let options = crate::macos::mount_options("oxmcp-tool".into(), timeout);
+        let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        let adapter = Arc::new(Adapter::new(vfs, None).unwrap());
+        let (client, server, root) = serve(&adapter).await;
+        let mut wire = Wire { client, xid: 1 };
+
+        let (flaky, flaky_id) = wire.lookup(&root, "flaky").await.unwrap();
+        let (_, status_id) = wire.lookup(&root, "status").await.unwrap();
+        let (search, search_id) = wire.lookup(&root, "search").await.unwrap();
+        let script = wire.read(&search).await;
+        assert!(!String::from_utf8_lossy(&script).contains("flaky:do_stuff"));
+        let (_, good_id) = wire.lookup(&root, "good").await.unwrap();
+        let (merged, merged_id) = wire.lookup(&root, "tools").await.unwrap();
+        assert!(wire.readdir(&flaky, 0).await.is_empty());
+        let before = wire.readdir(&merged, 0).await;
+        assert!(before.iter().any(|entry| entry.0 == "do_stuff"));
+        let last_cookie = before.last().unwrap().2;
+        let listed = wire.readdir(&root, 0).await;
+
+        std::fs::write(&release, b"").unwrap();
+        // The first access to the failed server's directory brings its retry forward.
+        wire.getattr(&flaky).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while wire.lookup(&flaky, "tools").await.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed server must recover");
+        let script = wire.read(&search).await;
+        assert!(String::from_utf8_lossy(&script).contains("flaky:do_stuff"));
+
+        for (name, id) in [
+            ("flaky", flaky_id),
+            ("status", status_id),
+            ("search", search_id),
+            ("good", good_id),
+            ("tools", merged_id),
+        ] {
+            assert_eq!(wire.lookup(&root, name).await.unwrap().1, id, "{name}");
+        }
+        let after = wire.readdir(&root, 0).await;
+        assert_eq!(
+            after
+                .iter()
+                .map(|(name, id, _)| (name.as_str(), *id))
+                .collect::<Vec<_>>(),
+            listed
+                .iter()
+                .map(|(name, id, _)| (name.as_str(), *id))
+                .collect::<Vec<_>>()
+        );
+        let (own_tools, _) = wire.lookup(&flaky, "tools").await.unwrap();
+        let (_, own_tool_id) = wire.lookup(&own_tools, "do_stuff").await.unwrap();
+        assert!(own_tool_id > merged_id.max(flaky_id));
+
+        // The name the first server holds keeps its id; the newcomer is listed after it, and the
+        // cookie of the last entry the client saw resumes with the newcomer alone.
+        let all = wire.readdir(&merged, 0).await;
+        assert_eq!(all[..before.len()], before);
+        let added = &all[before.len()..];
+        let prefixed: Vec<_> = before
+            .iter()
+            .map(|(name, ..)| format!("flaky:{name}"))
+            .collect();
+        assert_eq!(
+            added
+                .iter()
+                .map(|entry| entry.0.clone())
+                .collect::<Vec<_>>(),
+            prefixed
+        );
+        assert_eq!(wire.readdir(&merged, last_cookie).await, added);
+        let (_, merged_tool_id) = wire.lookup(&merged, "flaky:do_stuff").await.unwrap();
+        assert!(added.iter().any(|entry| entry.1 == merged_tool_id));
+        assert_ne!(merged_tool_id, own_tool_id);
+
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert!(!sent.lines().any(|method| method == "tools/call"), "{sent}");
         server.abort();
         adapter.shutdown();
         sessions.shutdown().await.unwrap();

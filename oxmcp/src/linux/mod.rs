@@ -66,6 +66,7 @@ fn mount(args: &[OsString]) -> Result<bool> {
         *interpreter = bash;
     }
     options.request_timeout = request_timeout;
+    options.retry_failed = true;
     let (vfs, sessions) = rt.block_on(Vfs::connect(servers, options, None))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
     let mounted = fuser::mount2(

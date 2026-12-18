@@ -1,5 +1,9 @@
+use std::time::{Duration, SystemTime};
+
+use anyhow::Result;
+
 use crate::tree::{Kind, Node, Tree};
-use crate::{DirEntry, FileKind, FsError, InodeKind};
+use crate::{DirEntry, FileKind, FsError, InodeKind, ToolForm};
 
 /// One immutable catalog. Everything a filesystem call answers comes from exactly one of these.
 ///
@@ -8,16 +12,40 @@ use crate::{DirEntry, FileKind, FsError, InodeKind};
 pub struct View {
     tree: Tree,
     number: u64,
+    modified: SystemTime,
 }
 
 impl View {
-    pub(crate) fn new(tree: Tree) -> Self {
-        Self { tree, number: 0 }
+    pub(crate) fn new(tree: Tree, modified: SystemTime) -> Self {
+        Self {
+            tree,
+            number: 0,
+            modified,
+        }
     }
 
     /// The generation of this catalog: 0 for the one built at mount time.
     pub fn number(&self) -> u64 {
         self.number
+    }
+
+    /// When this catalog was built: the modification time of every directory and of `search`.
+    pub(crate) fn modified(&self) -> SystemTime {
+        self.modified
+    }
+
+    /// The next generation, with a failed server's discovered catalog below its directory.
+    pub(crate) fn grafted(&self, server: usize, source: Tree, tools: &ToolForm) -> Result<Self> {
+        Ok(Self {
+            tree: self.tree.graft(server, source, tools)?,
+            number: self.number + 1,
+            modified: SystemTime::now().max(self.modified + Duration::from_nanos(1)),
+        })
+    }
+
+    /// The directory inode of a server: the mount root unless the mount merges several servers.
+    pub(crate) fn server_root(&self, server: usize) -> u64 {
+        self.tree.server_root(server)
     }
 
     /// The one door from `lib.rs` to the tree, for the methods that also need the handle table.
@@ -65,6 +93,13 @@ impl View {
                 kind: FileKind::of(self.tree.node(ino).unwrap()),
                 next_offset: offset + index + 1,
             }))
+    }
+
+    /// Whether directory `dir` of this catalog holds `name` as the inode `ino`.
+    pub fn lists(&self, dir: u64, name: &str, ino: u64) -> bool {
+        self.tree
+            .node(dir)
+            .is_some_and(|dir| self.tree.child(dir, name) == Some(ino))
     }
 
     /// Identify an inode without opening it or sending an MCP request.

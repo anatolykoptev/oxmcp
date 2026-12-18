@@ -8,10 +8,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::catalog_budget::CatalogBudget;
+use crate::catalog_budget::{CatalogBudget, Charged, Scoped};
 use crate::{NamingPolicy, ToolForm};
 
 pub(crate) const ROOT: u64 = 1;
@@ -44,29 +45,46 @@ pub(crate) struct Resource {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Tool {
-    pub(crate) name: String,
+    // Exact-size, so a tool keeps the memory an entry cost before its image became `Bytes`.
+    pub(crate) name: Box<str>,
     pub(crate) executable: Executable,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Executable {
-    pub(crate) image: Arc<[u8]>,
-    pub(crate) descriptor: Option<Arc<[u8]>>,
+    /// What a reader gets. Whoever keeps these bytes keeps what they cost: the search script
+    /// carries its own budget charge, so the charge outlives every tree and open handle that
+    /// still holds the script.
+    pub(crate) image: Bytes,
+    // Only Windows names carry one. It sits behind a pointer so a POSIX entry stays the size it
+    // was before the image became `Bytes`.
+    pub(crate) descriptor: Option<Box<Arc<[u8]>>>,
 }
 
 impl Executable {
     fn script(bytes: Vec<u8>) -> Self {
         Self {
-            image: bytes.into(),
+            image: bytes.into_boxed_slice().into(),
+            descriptor: None,
+        }
+    }
+
+    fn search(script: Vec<u8>, charge: Scoped) -> Self {
+        Self {
+            image: Bytes::from_owner(Charged::new(script, charge)),
             descriptor: None,
         }
     }
 
     fn image(image: &Arc<[u8]>, descriptor: Vec<u8>) -> Self {
         Self {
-            image: Arc::clone(image),
-            descriptor: Some(descriptor.into()),
+            image: Bytes::from_owner(Arc::clone(image)),
+            descriptor: Self::descriptor(descriptor),
         }
+    }
+
+    pub(crate) fn descriptor(bytes: Vec<u8>) -> Option<Box<Arc<[u8]>>> {
+        Some(Box::new(bytes.into()))
     }
 
     fn bytes(&self) -> usize {
@@ -130,7 +148,7 @@ impl Entry {
             Kind::Resource(resource) => {
                 resource.uri.capacity() + resource.digest.as_ref().map_or(0, String::capacity)
             }
-            Kind::Tool(tool) => tool.name.capacity() + tool.executable.bytes(),
+            Kind::Tool(tool) => tool.name.len() + tool.executable.bytes(),
             Kind::Search(executable) => executable.bytes(),
             Kind::Status => 0,
         };
@@ -807,21 +825,27 @@ fn insert_resource(
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     pub(crate) parent: u64,
     pub(crate) nlink: u32,
     pub(crate) server: usize,
     pub(crate) entry: Entry,
+    // In listing order: the first `sorted` are in name order, the rest are what grafts added.
     pub(crate) children: Vec<(String, u64)>,
+    sorted: u32,
 }
 
 impl Node {
     pub(crate) fn child(&self, name: &str) -> Option<u64> {
-        let index = self
-            .children
-            .binary_search_by(|(key, _)| key.as_str().cmp(name))
-            .ok()?;
-        Some(self.children[index].1)
+        let (sorted, added) = self.children.split_at(self.sorted as usize);
+        match sorted.binary_search_by(|(key, _)| key.as_str().cmp(name)) {
+            Ok(index) => Some(sorted[index].1),
+            Err(_) => added
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, ino)| *ino),
+        }
     }
 
     fn is_directory(&self) -> bool {
@@ -831,14 +855,19 @@ impl Node {
     fn sort_children(&mut self) {
         self.children
             .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        self.sorted = self.children.len() as u32;
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Tree {
     nodes: Vec<Node>,
     bytes: CatalogBudget,
     naming: NamingPolicy,
     windows_skill_files: BTreeSet<u64>,
+    // The directory inode and the alias prefix of each server in a merged tree.
+    roots: Vec<u64>,
+    labels: Vec<String>,
 }
 
 impl Tree {
@@ -993,12 +1022,7 @@ impl Tree {
                 }
                 for (name, origins) in children {
                     let conflict = origins.len() > 1
-                        && origins.iter().any(|&ino| {
-                            let node = &tree.nodes[(ino - ROOT) as usize];
-                            !node.is_directory()
-                                || node.entry.attrs.contains_key(URI)
-                                || (namespace == "skills" && node.child("SKILL.md").is_some())
-                        });
+                        && !origins.iter().all(|&ino| tree.mergeable(ino, namespace));
                     if conflict {
                         for ino in origins {
                             let label = &labels[tree.nodes[(ino - ROOT) as usize].server];
@@ -1023,6 +1047,8 @@ impl Tree {
             }
         }
         tree.nodes[0].sort_children();
+        tree.roots = roots;
+        tree.labels = labels;
         Ok(tree)
     }
 
@@ -1035,10 +1061,13 @@ impl Tree {
                 server: 0,
                 entry: Entry::default(),
                 children: Vec::new(),
+                sorted: 0,
             }],
             bytes,
             naming,
             windows_skill_files: BTreeSet::new(),
+            roots: Vec::new(),
+            labels: Vec::new(),
         })
     }
 
@@ -1059,6 +1088,7 @@ impl Tree {
             server: 0,
             entry,
             children: Vec::new(),
+            sorted: 0,
         });
         Ok(ino)
     }
@@ -1128,7 +1158,8 @@ impl Tree {
             unreachable!()
         };
         let descriptor = tool.executable.descriptor.as_ref().unwrap();
-        tool.executable.descriptor = Some(crate::tool::rename_descriptor(descriptor, name)?.into());
+        tool.executable.descriptor =
+            Executable::descriptor(crate::tool::rename_descriptor(descriptor, name)?);
         self.bytes
             .charge(size_of::<Node>() + size_of::<Entry>() + entry.payload_bytes())?;
         let ino = self.nodes.len() as u64 + ROOT;
@@ -1138,6 +1169,7 @@ impl Tree {
             entry,
             nlink: 1,
             children: Vec::new(),
+            sorted: 0,
         });
         Ok(ino)
     }
@@ -1219,7 +1251,7 @@ impl Tree {
                         let updated = crate::tool::rename_descriptor(descriptor, &name)?;
                         self.bytes
                             .charge(updated.len().saturating_sub(descriptor.len()))?;
-                        tool.executable.descriptor = Some(updated.into());
+                        tool.executable.descriptor = Executable::descriptor(updated);
                     }
                 }
             }
@@ -1306,14 +1338,141 @@ impl Tree {
         Ok(ino)
     }
 
+    /// The directory inode of a server: the mount root unless the mount merges several servers.
+    pub(crate) fn server_root(&self, server: usize) -> u64 {
+        self.roots.get(server).copied().unwrap_or(ROOT)
+    }
+
+    /// Add the catalog a failed server has now discovered below its directory. Every inode of
+    /// this tree keeps its number and the new nodes number on from the last one. A name that
+    /// `tools`, `resources` or `skills` already hold stays with its owner, and the newcomer is
+    /// published as `label:name`, where a fresh merge would prefix both.
+    pub(crate) fn graft(&self, server: usize, source: Tree, tools: &ToolForm) -> Result<Self> {
+        let mut tree = self.clone();
+        // The attempt that built `source` pays for what the graft adds, so a failure refunds it.
+        tree.bytes = source.bytes.clone();
+        let root = tree.server_root(server);
+        let base = tree.nodes.len() as u64;
+        let renumber = |ino: u64| if ino == ROOT { root } else { base + ino - 1 };
+        for (index, mut node) in source.nodes.into_iter().enumerate() {
+            for (_, child) in &mut node.children {
+                *child = renumber(*child);
+            }
+            if index == 0 {
+                let directory = &mut tree.nodes[(root - ROOT) as usize];
+                directory.nlink += node.nlink - 2;
+                directory.children.extend(node.children);
+                continue;
+            }
+            node.parent = renumber(node.parent);
+            node.server = server;
+            tree.nodes.push(node);
+        }
+        if !tree.roots.is_empty() {
+            let label = tree.labels[server].clone();
+            for namespace in NAMESPACES {
+                let Some(origin) = tree.nodes[(root - ROOT) as usize].child(namespace) else {
+                    continue;
+                };
+                let alias = match tree.nodes[0].child(namespace) {
+                    Some(alias) => alias,
+                    None => tree.add_node(ROOT, namespace.into(), Entry::default())?,
+                };
+                tree.alias_into(alias, origin, namespace, &label)?;
+            }
+        }
+        // Readers hold offsets into the listings that were mounted, so those only grow at the
+        // end. A directory the graft made has no reader yet.
+        for node in &mut tree.nodes[self.nodes.len()..] {
+            node.sort_children();
+        }
+        if let (
+            Some(search),
+            ToolForm::Bash {
+                helper,
+                interpreter,
+            },
+        ) = (tree.nodes[0].child("search"), tools)
+        {
+            let executable = tree.search_executable(helper, interpreter)?;
+            tree.nodes[(search - ROOT) as usize].entry.kind = Kind::Search(executable);
+        }
+        Ok(tree)
+    }
+
+    /// Publish the children of `origin` under a directory that other servers may share.
+    fn alias_into(&mut self, parent: u64, origin: u64, namespace: &str, label: &str) -> Result<()> {
+        let mut pending = vec![(parent, origin)];
+        while let Some((parent, origin)) = pending.pop() {
+            let held: BTreeMap<String, u64> = self.nodes[(parent - ROOT) as usize]
+                .children
+                .iter()
+                .cloned()
+                .collect();
+            for (name, ino) in self.nodes[(origin - ROOT) as usize].children.clone() {
+                match held.get(&name) {
+                    None => self.alias_origin(parent, name, ino)?,
+                    Some(&owner)
+                        if self.mergeable(owner, namespace) && self.mergeable(ino, namespace) =>
+                    {
+                        pending.push((owner, ino));
+                    }
+                    Some(_) => {
+                        let prefixed = bounded(format!("{label}:{name}"));
+                        ensure!(
+                            self.nodes[(parent - ROOT) as usize]
+                                .child(&prefixed)
+                                .is_none(),
+                            "conflicting catalog name: {prefixed}"
+                        );
+                        self.alias_origin(parent, prefixed, ino)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A directory that no file claims as its own can hold the children of several servers.
+    fn mergeable(&self, ino: u64, namespace: &str) -> bool {
+        let node = &self.nodes[(ino - ROOT) as usize];
+        node.is_directory()
+            && !node.entry.attrs.contains_key(URI)
+            && !(namespace == "skills" && node.child("SKILL.md").is_some())
+    }
+
+    /// Link one server's file, or copy its directory with everything below it, into `parent`.
+    fn alias_origin(&mut self, parent: u64, name: String, origin: u64) -> Result<()> {
+        let mut pending = Vec::new();
+        self.add_alias(parent, name, &[origin], &mut pending)?;
+        while let Some((parent, origins)) = pending.pop() {
+            for origin in origins {
+                for (name, ino) in self.nodes[(origin - ROOT) as usize].children.clone() {
+                    self.add_alias(parent, name, &[ino], &mut pending)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `search` script of this catalog. Its bytes are charged to a ledger that the script
+    /// itself holds, so the charge goes back to the pool when the last tree, view or open handle
+    /// that keeps the script lets go of it, and a replaced script is not counted beside its
+    /// replacement.
+    fn search_executable(&self, helper: &Path, interpreter: &Path) -> Result<Executable> {
+        let charge = self.bytes.scoped();
+        let script = crate::search::script(helper, interpreter, self, &charge)?;
+        Ok(Executable::search(script, charge))
+    }
+
     fn add_search(&mut self, executable: &Path, interpreter: &Path) -> Result<()> {
-        let script = crate::search::script(executable, interpreter, self, &self.bytes)?;
+        let search = self.search_executable(executable, interpreter)?;
         self.bytes.charge(b"text/x-shellscript".len())?;
         self.add_node(
             ROOT,
             "search".into(),
             Entry {
-                kind: Kind::Search(Executable::script(script)),
+                kind: Kind::Search(search),
                 attrs: BTreeMap::from([(MIME, b"text/x-shellscript".to_vec())]),
                 ..Entry::default()
             },
@@ -1677,6 +1836,255 @@ mod tests {
         assert_eq!(tree.node(alpha).unwrap().nlink, 4);
         assert_eq!(tree.node(other).unwrap().nlink, 4);
         assert!(tree.node(lookup("search")).is_some());
+    }
+
+    fn catalog(paths: &mut Paths, tools: &[&str], uris: &[&str]) {
+        let form = ToolForm::bash("oxmcp-tool");
+        let desc = json!({"inputSchema": {"type": "object"}, "description": "a tool"});
+        for tool in tools {
+            paths.add_tool(tool, &desc, &form).unwrap();
+        }
+        for uri in uris {
+            add_resource(paths, uri, Entry::resource(uri, &json!({}))).unwrap();
+        }
+    }
+
+    type Found<'a> = Option<(&'a [&'a str], &'a [&'a str])>;
+
+    fn mounted(servers: [(&str, Found); 3]) -> Tree {
+        let paths = Paths::for_mount(3, true).unwrap();
+        let trees = servers
+            .into_iter()
+            .zip(paths)
+            .map(|((name, found), mut paths)| {
+                if let Some((tools, uris)) = found {
+                    catalog(&mut paths, tools, uris);
+                }
+                (name.to_owned(), Tree::build(paths).unwrap())
+            })
+            .collect();
+        let mut tree = Tree::merge(trees).unwrap();
+        tree.add_status().unwrap();
+        tree.finish(&ToolForm::bash("oxmcp-tool")).unwrap();
+        tree
+    }
+
+    fn discovered(tools: &[&str], uris: &[&str]) -> Tree {
+        let mut paths = Paths::for_mount(3, true).unwrap().remove(1);
+        catalog(&mut paths, tools, uris);
+        Tree::build(paths).unwrap()
+    }
+
+    #[test]
+    fn a_grafted_server_keeps_every_inode_and_never_renames_a_name_already_taken() {
+        let old = mounted([
+            (
+                "a",
+                Some((&["read"], &["notes://shared/guide", "notes://a/only"])),
+            ),
+            ("b", None),
+            ("c", Some((&["list"], &["notes://c/only"]))),
+        ]);
+        let tools = ToolForm::bash("oxmcp-tool");
+        let new = old
+            .graft(
+                1,
+                discovered(
+                    &["read", "write"],
+                    &[
+                        "notes://shared/guide",
+                        "notes://shared/other",
+                        "notes://b/only",
+                    ],
+                ),
+                &tools,
+            )
+            .unwrap();
+        for (ino, node) in old.nodes.iter().enumerate() {
+            let kept = new.node(ino as u64 + ROOT).unwrap();
+            assert_eq!(kept.parent, node.parent, "inode {ino}");
+            for (name, child) in &node.children {
+                assert_eq!(kept.child(name), Some(*child), "{name} in inode {ino}");
+            }
+        }
+        let lookup = |path| inode_at(&new, path);
+        assert_eq!(lookup("b"), inode_at(&old, "b"));
+        assert_eq!(lookup("status"), inode_at(&old, "status"));
+        assert_eq!(lookup("search"), inode_at(&old, "search"));
+        // A name another server holds stays with it; the newcomer carries its server's prefix.
+        assert_eq!(lookup("tools/read"), inode_at(&old, "tools/read"));
+        assert_eq!(lookup("tools/b:read"), lookup("b/tools/read"));
+        assert_ne!(lookup("tools/b:read"), lookup("tools/read"));
+        assert_eq!(lookup("tools/write"), lookup("b/tools/write"));
+        assert_eq!(lookup("tools/list"), inode_at(&old, "tools/list"));
+        assert_eq!(
+            lookup("resources/notes/shared/guide"),
+            inode_at(&old, "resources/notes/shared/guide")
+        );
+        assert_eq!(
+            lookup("resources/notes/shared/b:guide"),
+            lookup("b/resources/notes/shared/guide")
+        );
+        assert_eq!(
+            lookup("resources/notes/shared/other"),
+            lookup("b/resources/notes/shared/other")
+        );
+        assert_eq!(
+            lookup("resources/notes/b/only"),
+            lookup("b/resources/notes/b/only")
+        );
+        // A client that is part-way through a listing holds an offset into it: what was listed
+        // stays where it was, the new names follow, and every name is still found by lookup.
+        let mut appended = 0;
+        for (ino, node) in old.nodes.iter().enumerate() {
+            let grown = new.node(ino as u64 + ROOT).unwrap();
+            assert_eq!(
+                grown.children[..node.children.len()],
+                node.children[..],
+                "inode {ino}"
+            );
+            appended += grown.children.len() - node.children.len();
+        }
+        assert!(appended > 0);
+        for (ino, node) in new.nodes.iter().enumerate() {
+            for (name, child) in &node.children {
+                assert_eq!(node.child(name), Some(*child), "{name} in inode {ino}");
+            }
+            assert_eq!(node.child("~absent"), None, "inode {ino}");
+        }
+        let subdirectories = |tree: &Tree, ino| {
+            tree.node(ino)
+                .unwrap()
+                .children
+                .iter()
+                .filter(|(_, child)| tree.node(*child).unwrap().is_directory())
+                .count() as u32
+        };
+        for ino in 1..=new.nodes.len() as u64 {
+            if new.node(ino).unwrap().is_directory() {
+                assert_eq!(
+                    new.node(ino).unwrap().nlink,
+                    2 + subdirectories(&new, ino),
+                    "{ino}"
+                );
+            }
+        }
+        let search = match &new.node(lookup("search")).unwrap().entry.kind {
+            Kind::Search(executable) => String::from_utf8(executable.image.to_vec()).unwrap(),
+            _ => panic!("search is a script"),
+        };
+        assert!(search.contains("tools/b:read") && search.contains("tools/write"));
+    }
+
+    #[test]
+    fn a_grafted_namespace_that_no_server_had_is_created_once() {
+        let old = mounted([("a", None), ("b", None), ("c", None)]);
+        assert!(old.node(ROOT).unwrap().child("tools").is_none());
+        let new = old
+            .graft(1, discovered(&["read"], &[]), &ToolForm::bash("oxmcp-tool"))
+            .unwrap();
+        assert_eq!(inode_at(&new, "tools/read"), inode_at(&new, "b/tools/read"));
+        assert_eq!(
+            new.node(ROOT).unwrap().nlink,
+            old.node(ROOT).unwrap().nlink + 1
+        );
+    }
+
+    #[test]
+    fn a_single_unnamed_server_grows_below_the_mount_root() {
+        let tools = ToolForm::bash("oxmcp-tool");
+        let mut old = Tree::empty(CatalogBudget::default(), NamingPolicy::Posix).unwrap();
+        old.add_status().unwrap();
+        old.finish(&tools).unwrap();
+        let mut paths = Paths::for_mount(1, false).unwrap().remove(0);
+        catalog(&mut paths, &["read"], &["notes://a/only"]);
+        let new = old.graft(0, Tree::build(paths).unwrap(), &tools).unwrap();
+        let names: Vec<_> = new
+            .node(ROOT)
+            .unwrap()
+            .children
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(names, ["search", "status", "resources", "tools"]);
+        let root = new.node(ROOT).unwrap();
+        for (name, ino) in &root.children {
+            assert_eq!(root.child(name), Some(*ino), "{name}");
+        }
+        assert_eq!(inode_at(&new, "status"), inode_at(&old, "status"));
+        assert_eq!(inode_at(&new, "search"), inode_at(&old, "search"));
+        assert_eq!(new.node(ROOT).unwrap().nlink, 4);
+    }
+
+    #[test]
+    fn what_a_graft_adds_is_charged_to_the_attempt_that_found_the_catalog() {
+        let old = mounted([("a", None), ("b", None), ("c", None)]);
+        let source = discovered(&["read"], &["notes://b/only"]);
+        let attempt = source.bytes.clone();
+        let found = attempt.remaining();
+        old.graft(1, source, &ToolForm::bash("oxmcp-tool")).unwrap();
+        assert!(attempt.remaining() < found);
+        attempt.refund();
+        assert_eq!(attempt.remaining(), CatalogBudget::default().remaining());
+    }
+
+    // Mutation: charge the script to `self.bytes` instead of its own ledger in
+    // `Tree::search_executable` -> the pool never gets back a script that was replaced, however many
+    // views and readers have been dropped. Mutation: refund with the last tree instead of the last
+    // holder of the bytes (`Executable::script` for the search script) -> the pool regains the script
+    // while `reading` still holds it, and the exact checks below go RED.
+    #[test]
+    fn a_replaced_search_script_goes_back_to_the_pool_with_the_last_holder_of_its_bytes() {
+        let tools = ToolForm::bash("oxmcp-tool");
+        let mut paths = Paths::for_mount(3, true).unwrap();
+        let mut second = paths[1].for_replay();
+        let mut third = paths[2].for_replay();
+        catalog(&mut second, &["read"], &["notes://b/only"]);
+        catalog(&mut third, &["write"], &[]);
+        let mut old = Tree::merge(
+            ["a", "b", "c"]
+                .into_iter()
+                .zip(paths.drain(..))
+                .map(|(name, paths)| (name.to_owned(), Tree::build(paths).unwrap()))
+                .collect(),
+        )
+        .unwrap();
+        old.add_status().unwrap();
+        old.finish(&tools).unwrap();
+        let pool = old.bytes.clone();
+        let image = |tree: &Tree| match &tree.node(inode_at(tree, "search")).unwrap().entry.kind {
+            Kind::Search(executable) => executable.image.clone(),
+            _ => panic!("search is a script"),
+        };
+        let script = |tree: &Tree| image(tree).len();
+
+        let reader = old.clone();
+        // What an open handle keeps of the script after every tree is gone.
+        let reading = image(&old);
+        let first_script = reading.len();
+        let new = old.graft(1, Tree::build(second).unwrap(), &tools).unwrap();
+        let both = pool.remaining();
+        drop(old);
+        assert_eq!(pool.remaining(), both, "a reader still holds the old tree");
+        drop(reader);
+        assert_eq!(
+            pool.remaining(),
+            both,
+            "a handle still holds the old script"
+        );
+        assert!(reading.starts_with(b"#!/bin/bash\n"));
+        drop(reading);
+        assert_eq!(pool.remaining(), both + first_script);
+
+        let newer = new.graft(2, Tree::build(third).unwrap(), &tools).unwrap();
+        let both = pool.remaining();
+        let second_script = script(&new);
+        drop(new);
+        assert_eq!(pool.remaining(), both + second_script);
+        let last = pool.remaining();
+        let last_script = script(&newer);
+        drop(newer);
+        assert_eq!(pool.remaining(), last + last_script);
     }
 }
 

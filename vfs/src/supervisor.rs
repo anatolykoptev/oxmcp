@@ -50,6 +50,8 @@ pub(crate) struct Snapshot {
     pub(crate) since: SystemTime,
     pub(crate) failure: Option<String>,
     pub(crate) note: Option<String>,
+    /// When the next background retry of a failed server is due.
+    pub(crate) retry: Option<SystemTime>,
     /// What kept the last idle check from stopping a running server.
     pub(crate) hold: Option<String>,
 }
@@ -226,6 +228,7 @@ struct State<L: Link> {
     phase: Phase,
     since: SystemTime,
     failure: Option<String>,
+    retry: Option<SystemTime>,
     link: Option<Arc<L>>,
     attempt: Option<Arc<Attempt<L>>>,
     shutdown: Option<watch::Receiver<Option<Result<(), String>>>>,
@@ -253,6 +256,19 @@ impl<L: Link> State<L> {
             link,
             generation: Arc::clone(&self.generation),
         }
+    }
+
+    /// Makes `link` the running connection, on a count of its own that retires the last one.
+    fn connected(&mut self, link: Arc<L>, idle: Option<Arc<Idle>>) {
+        self.generation.retire();
+        self.generation = Generation::new(idle);
+        self.held_at = Instant::now();
+        self.hold = None;
+        self.link = Some(link);
+        self.phase = Phase::Running;
+        self.since = SystemTime::now();
+        self.failure = None;
+        self.retry = None;
     }
 
     fn reap_step(&mut self, idle: Duration) -> Step<L> {
@@ -333,6 +349,7 @@ impl<L: Link> Supervisor<L> {
             phase,
             since: SystemTime::now(),
             failure,
+            retry: None,
             link,
             attempt: None,
             shutdown: None,
@@ -509,8 +526,50 @@ impl<L: Link> Supervisor<L> {
                 .as_ref()
                 .filter(|_| state.phase == Phase::Running)
                 .and_then(|link| link.note()),
+            retry: state.retry,
             hold: state.hold.clone().filter(|_| state.phase == Phase::Running),
         }
+    }
+
+    /// Records when the next retry of a failed server is due.
+    pub(crate) fn schedule_retry(&self, at: SystemTime) {
+        self.state.lock().unwrap().retry = Some(at);
+    }
+
+    /// Marks a discovery retry as running. False once shutdown has begun.
+    pub(crate) fn begin_retry(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown.is_some() {
+            return false;
+        }
+        state.phase = Phase::Starting;
+        state.since = SystemTime::now();
+        state.retry = None;
+        true
+    }
+
+    /// Returns a server whose retry failed to the failed state with the new reason.
+    pub(crate) fn retry_failed(&self, detail: String) {
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown.is_some() {
+            return;
+        }
+        state.phase = Phase::Stopped;
+        state.since = SystemTime::now();
+        state.failure = Some(detail);
+    }
+
+    /// Takes the link a successful retry connected. Once shutdown has begun the link comes back
+    /// for the caller to stop.
+    pub(crate) fn adopt(&self, link: Arc<L>) -> Result<(), Arc<L>> {
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown.is_some() {
+            return Err(link);
+        }
+        state.connected(link, self.idle.clone());
+        drop(state);
+        self.wake();
+        Ok(())
     }
 
     /// Cancels a pending connect and waits for link cleanup, returning how the stop ended. Later
@@ -594,19 +653,15 @@ impl<L: Link> Supervisor<L> {
                 return;
             }
             let outcome = outcome.expect("only shutdown cancels a start");
-            state.since = SystemTime::now();
             let ready = match &outcome {
                 Ok(link) => {
                     // The connection's count exists, with the link's own lease in it, before
                     // any waiter is woken: nothing a caller does after the wakeup is missed.
-                    state.generation.retire();
-                    state.generation = Generation::new(this.idle.clone());
-                    state.link = Some(link.clone());
-                    state.phase = Phase::Running;
-                    state.failure = None;
+                    state.connected(Arc::clone(link), this.idle.clone());
                     Some(state.lease(Arc::clone(link)))
                 }
                 Err(failure) => {
+                    state.since = SystemTime::now();
                     state.phase = Phase::Stopped;
                     state.failure = Some(failure.detail.clone());
                     None
@@ -1102,6 +1157,63 @@ mod tests {
         assert!(link.is_closed());
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    // The server failed at mount and was down for longer than the idle time before a retry
+    // connected it. Mutation: keep the old connection's count in `Supervisor::adopt` -> the link
+    // stops at once; skip the wake-up there -> it never stops.
+    #[tokio::test(start_paused = true)]
+    async fn an_adopted_server_is_idle_for_the_timeout_from_its_adoption() {
+        let link = FakeLink::new();
+        let (_, connect) = scripted_connect(Vec::new());
+        let supervisor = Supervisor::new(connect, Err("refused".to_string()), Some(IDLE));
+        tokio::time::advance(IDLE * 2).await;
+
+        assert!(supervisor.begin_retry());
+        assert!(supervisor.adopt(Arc::clone(&link)).is_ok());
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+        tokio::time::advance(IDLE - Duration::from_secs(1)).await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        decided(&supervisor).await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+
+    // A start and an adopted retry leave the same state behind. Mutation: leave `retry` out of
+    // `State::connected` -> the snapshot still shows the due retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_started_and_an_adopted_server_are_running_in_the_same_way() {
+        for adopted in [false, true] {
+            let link = FakeLink::new();
+            let (_, connect) =
+                scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+            let supervisor = Supervisor::new(connect, Err("refused".to_string()), Some(IDLE));
+            supervisor.schedule_retry(SystemTime::now() + IDLE);
+            tokio::time::advance(IDLE * 2).await;
+            let failed = supervisor.snapshot();
+            assert_eq!(failed.phase, Phase::Stopped);
+            assert!(failed.retry.is_some());
+
+            if adopted {
+                assert!(supervisor.adopt(Arc::clone(&link)).is_ok());
+            } else {
+                drop(supervisor.lease().await.unwrap());
+            }
+            tokio::task::yield_now().await;
+            let running = supervisor.snapshot();
+            assert_eq!(running.phase, Phase::Running, "adopted: {adopted}");
+            assert_eq!(running.failure, None, "adopted: {adopted}");
+            assert_eq!(running.retry, None, "adopted: {adopted}");
+            tokio::time::advance(IDLE - Duration::from_secs(1)).await;
+            assert_eq!(supervisor.snapshot().phase, Phase::Running);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            decided(&supervisor).await;
+            assert_eq!(link.stops.load(Ordering::Relaxed), 1, "adopted: {adopted}");
+        }
     }
 
     // Mutation: drop the `held > behind` condition in `State::reap_step` -> the phase leaves
