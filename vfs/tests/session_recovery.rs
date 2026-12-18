@@ -55,7 +55,7 @@ async fn mount(port: u16) -> (std::sync::Arc<Vfs>, Sessions, u64) {
         format!("http://127.0.0.1:{port}/mcp").into(),
         "unused-mount".into(),
     ];
-    let (_, servers, _) = parse_mount(&args).unwrap();
+    let (_, servers, _, _) = parse_mount(&args).unwrap();
     let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
         .await
         .unwrap();

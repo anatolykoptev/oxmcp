@@ -72,10 +72,16 @@ where
 
     match prog {
         portmap::PROGRAM => portmap_handlers::handle_portmap(context, message).await,
-        nfs3_types::mount::PROGRAM => mount_handlers::handle_mount(context, message).await,
+        nfs3_types::mount::PROGRAM => {
+            let vfs = context.vfs.clone();
+            let auth = context.auth.clone();
+            vfs.scope_request(&auth, mount_handlers::handle_mount(context, message))
+                .await
+        }
         nfs::PROGRAM => {
             let vfs = context.vfs.clone();
-            vfs.scope_request(nfs_handlers::handle_nfs(context, message))
+            let auth = context.auth.clone();
+            vfs.scope_request(&auth, nfs_handlers::handle_nfs(context, message))
                 .await
         }
         NFS_ACL_PROGRAM | NFS_ID_MAP_PROGRAM | NFS_METADATA_PROGRAM => {

@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.4.5](https://github.com/anatolykoptev/oxmcp/compare/v0.4.4...v0.4.5) (2026-12-18)
+
+
+### Fixed
+
+* **defer:** preserve termination errors when the relay fails ([#99](https://github.com/anatolykoptev/oxmcp/issues/99)) ([1748a6a](https://github.com/anatolykoptev/oxmcp/commit/1748a6ac1151e00b3c284b4a2e8be1051535f421))
+
 ## [0.4.4](https://github.com/anatolykoptev/oxmcp/compare/v0.4.3...v0.4.4) (2026-12-16)
 
 

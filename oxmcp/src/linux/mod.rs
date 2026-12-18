@@ -46,7 +46,11 @@ fn resolve_bash(default: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 fn mount(args: &[OsString]) -> Result<bool> {
-    let (mountpoint, mut servers, request_timeout) = parse_mount(args)?;
+    let (mountpoint, mut servers, request_timeout, share_users) = parse_mount(args)?;
+    anyhow::ensure!(
+        share_users.is_none(),
+        "mount sharing is supported only on macOS"
+    );
     apply_default_cache_dir(&mut servers);
     ensure!(
         mountpoint.is_dir(),

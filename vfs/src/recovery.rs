@@ -116,6 +116,7 @@ mod tests {
         let supervisor = Supervisor::new(
             Arc::new(|| Box::pin(async { Err(StartFailure::new("not used".to_string())) })),
             Err("refused".to_string()),
+            None,
         );
         let access = Arc::new(Access::default());
         let calls = Arc::new(AtomicUsize::new(0));

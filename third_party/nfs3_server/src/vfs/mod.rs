@@ -71,7 +71,11 @@ pub trait NfsReadFileSystem: Send + Sync {
     /// `lookup`, `readdirplus`, ...) all run inside `request`, so an implementation can establish
     /// per-call state around it, for example a catalog snapshot that every step of the call
     /// shares. The default runs `request` unchanged.
-    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    fn scope_request<F>(
+        &self,
+        _auth: &auth_unix,
+        request: F,
+    ) -> impl Future<Output = F::Output> + Send
     where
         F: Future + Send,
     {

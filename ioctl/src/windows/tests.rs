@@ -173,7 +173,7 @@ async fn mounted_descriptor_and_invocation_use_the_same_open_context() {
         fixture.into_os_string(),
         "--modern".into(),
     ];
-    let (_, servers, _) = parse_mount(&args).unwrap();
+    let (_, servers, _, _) = parse_mount(&args).unwrap();
     let (vfs, sessions) = Vfs::connect(
         servers,
         MountOptions::windows(Arc::from(&b"MZ shim"[..])),

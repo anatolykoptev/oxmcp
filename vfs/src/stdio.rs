@@ -1,5 +1,6 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
-#[cfg(all(unix, not(target_os = "linux")))]
+// Modified in OxMCP.
+#[cfg(unix)]
 pub(crate) mod process_group;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
@@ -45,8 +46,8 @@ impl ServiceRole for RawClient {
 }
 
 pub(crate) struct StdioTransport {
-    #[cfg(target_os = "macos")]
-    group: process_group::ProcessGroup,
+    #[cfg(unix)]
+    group: Option<process_group::ProcessGroup>,
     child: Child,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
@@ -57,16 +58,25 @@ pub(crate) struct StdioTransport {
 }
 
 impl StdioTransport {
-    pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
+    /// On Unix the server gets a process group of its own, which closing kills whole, on macOS
+    /// always and elsewhere only when `idle_stop` says the mount may stop it for being idle.
+    pub(crate) fn spawn(mut command: Command, idle_stop: bool) -> io::Result<Self> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         #[cfg(windows)]
         let (mut child, job) = windows::job::Job::spawn(&mut command)?;
-        #[cfg(target_os = "macos")]
-        command.process_group(0).kill_on_drop(true);
+        #[cfg(windows)]
+        let _ = idle_stop;
+        #[cfg(unix)]
+        let grouped = idle_stop || cfg!(target_os = "macos");
+        #[cfg(unix)]
+        if grouped {
+            command.process_group(0).kill_on_drop(true);
+        }
         #[cfg(not(windows))]
         let mut child = command.spawn()?;
-        #[cfg(target_os = "macos")]
-        let group = process_group::ProcessGroup::new(child.id().expect("new child has a PID"));
+        #[cfg(unix)]
+        let group = grouped
+            .then(|| process_group::ProcessGroup::new(child.id().expect("new child has a PID")));
         let stdout = child.stdout.take().expect("piped child stdout");
         let stdin = child.stdin.take().expect("piped child stdin");
         Ok(Self {
@@ -75,11 +85,52 @@ impl StdioTransport {
             catalog: CatalogRequests::default(),
             #[cfg(windows)]
             job,
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             group,
             #[cfg(any(windows, target_os = "macos"))]
             write_order: write_order::WriteOrder::new(),
         })
+    }
+
+    pub(crate) fn idle_guard(&self) -> IdleGuard {
+        IdleGuard {
+            #[cfg(target_os = "macos")]
+            group: self.child.id().map(|pid| pid as libc::pid_t),
+        }
+    }
+}
+
+/// What can forbid an idle stop of a stdio server: on macOS, an application that runs in the
+/// server's process group.
+#[derive(Default)]
+pub(crate) struct IdleGuard {
+    #[cfg(target_os = "macos")]
+    group: Option<libc::pid_t>,
+}
+
+impl IdleGuard {
+    /// Why the server must keep running, if it must. A group that cannot be listed holds too.
+    pub(crate) fn held(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            let group = self.group?;
+            match process_group::app_bundle_member(group) {
+                Ok(None) => None,
+                Ok(Some(executable)) => Some(
+                    executable
+                        .ancestors()
+                        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+                        .and_then(std::path::Path::file_name)
+                        .map_or_else(
+                            || executable.display().to_string(),
+                            |bundle| bundle.to_string_lossy().into_owned(),
+                        ),
+                ),
+                Err(error) => Some(format!("cannot list the process group: {error}")),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 }
 
@@ -126,9 +177,8 @@ impl Transport<RoleClient> for StdioTransport {
         None
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     async fn close(&mut self) -> io::Result<()> {
-        #[cfg(windows)]
         self.write_order.close();
         let graceful = async {
             self.transport.close().await?;
@@ -137,26 +187,27 @@ impl Transport<RoleClient> for StdioTransport {
         match tokio::time::timeout(SHUTDOWN_GRACE, graceful).await {
             Ok(status) => status.map(|_| ()),
             Err(_) => {
-                #[cfg(windows)]
-                {
-                    self.job.terminate()?;
-                    self.child.wait().await.map(|_| ())
-                }
-                #[cfg(not(windows))]
-                self.child.kill().await
+                self.job.terminate()?;
+                self.child.wait().await.map(|_| ())
             }
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     async fn close(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
         self.write_order.close();
         let graceful = async {
             self.transport.close().await?;
-            self.group.wait_for_exit().await
+            match &self.group {
+                Some(group) => group.wait_for_exit().await,
+                None => self.child.wait().await.map(|_| ()),
+            }
         };
         let outcome = tokio::time::timeout(SHUTDOWN_GRACE, graceful).await;
-        self.group.terminate();
+        if let Some(group) = &mut self.group {
+            group.terminate();
+        }
         let kill = if matches!(outcome, Ok(Ok(()))) {
             Ok(())
         } else {

@@ -428,7 +428,7 @@ fn http(row: &mut Row, fields: &Map<String, Value>) {
     }
     row.target = describe(&url);
     row.endpoint = Some(http_endpoint(&url));
-    if !url.username().is_empty() || url.password().is_some() {
+    if oxmcp_vfs::has_url_credentials(&url) {
         row.raise(
             Status::NeedsReview,
             "url contains credentials (not shown); OxMCP sends them as HTTP Basic",

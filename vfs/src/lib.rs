@@ -13,6 +13,7 @@ mod policy;
 mod recovery;
 mod search;
 mod session;
+mod share;
 mod stdio;
 mod supervisor;
 #[cfg(unix)]
@@ -44,8 +45,9 @@ pub use mcp::{is_sha256_hex, matches_response_id};
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{
     BearerRefusal, SERVER_FLAG, Server, Sessions, apply_default_cache_dir, bearer_refusal,
-    parse_mount, take_token_env,
+    has_url_credentials, parse_mount, take_token_env,
 };
+pub use share::{Caller, ShareUsers, user_name};
 pub use stdio::SHUTDOWN_GRACE;
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
@@ -54,6 +56,8 @@ pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for `--request-timeout`: a typo must not mean "never".
 pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Upper bound for `--idle-timeout`: one day.
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// The option text every mount adapter prints under its own synopsis: one copy, so the
 /// adapters cannot drift apart.
 pub const MOUNT_OPTIONS_HELP: &str = "\
@@ -63,8 +67,15 @@ the option, the mount uses the operating system's cache directory.
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds, at most
 3600). Within a named server's options it overrides the mount default for that server.
 --tool-timeout is a deprecated alias of --request-timeout.
+--idle-timeout SECONDS stops a stdio server that the mount started when it has had no tool call or
+resource read for that long (at most 86400); the next call starts it again. 0 or no option keeps it
+running. Within a named server's options it overrides the mount default for that server. HTTP servers
+are never stopped. On macOS a server whose process group runs an application is not stopped, and
+its status row says idle-blocked.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
+On macOS, repeat --share-user USER (local name or uid) or --share-group GROUP
+(local name or gid) before the mount arguments to grant read, execute and tool-call access.
 --bearer-token-file PATH (Linux and macOS) reads the token from a file (mode 0600, owned by the
 running user) on every request, so a rotated token needs no remount. Prefer it to
 --bearer-token-env: an environment variable is inherited by every child process and readable
@@ -865,7 +876,8 @@ impl Vfs {
     }
 
     /// Serialize the result into the supplied writer. The argument reservation
-    /// follows the transport's request until the transport drops it.
+    /// follows the transport's request until the transport drops it. `caller` is
+    /// the local user the call came from, reported to the policy command.
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_cancellable_into<W: Write + Send + 'static>(
         &self,
@@ -876,6 +888,7 @@ impl Vfs {
         cancelled: tokio::sync::oneshot::Receiver<()>,
         reservation: Option<OwnedSemaphorePermit>,
         writer: W,
+        caller: Option<Caller>,
     ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
         self.invoke_inner(
             view,
@@ -885,6 +898,7 @@ impl Vfs {
             Some(cancelled),
             reservation,
             writer,
+            caller,
         )
         .await?
         .map_err(|_| FsError::Io)
@@ -909,6 +923,7 @@ impl Vfs {
                 cancelled,
                 None,
                 Vec::with_capacity(INITIAL_OUTPUT_CAPACITY),
+                None,
             )
             .await?
         {
@@ -934,6 +949,7 @@ impl Vfs {
         mut cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
         reservation: Option<OwnedSemaphorePermit>,
         mut writer: W,
+        caller: Option<Caller>,
     ) -> Result<Result<mcp::WrittenToolOutput<W>, tokio::task::JoinError>, FsError> {
         self.validate_tool(view, ino, fh)?;
         let node = view.node(ino)?;
@@ -951,7 +967,9 @@ impl Vfs {
         // a start without cancelling it: the start is shared with every other caller.
         let acquired = async {
             if let Some(policy) = &self.policy
-                && let Err(reason) = policy.check(node.server, &tool.name, &arguments).await
+                && let Err(reason) = policy
+                    .check(node.server, &tool.name, &arguments, caller.as_ref())
+                    .await
             {
                 return Err(format!("denied by policy: {reason}"));
             }
@@ -998,13 +1016,19 @@ mod tests {
     fn mount_options_help_names_the_timeout_constants() {
         let default = DEFAULT_REQUEST_TIMEOUT.as_secs();
         let max = MAX_REQUEST_TIMEOUT.as_secs();
+        let idle = MAX_IDLE_TIMEOUT.as_secs();
         assert!(MOUNT_OPTIONS_HELP.contains(&format!("default {default} seconds")));
         assert!(MOUNT_OPTIONS_HELP.contains(&format!("at most\n{max}).")));
+        assert!(MOUNT_OPTIONS_HELP.contains(&format!("(at most {idle});")));
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let readme = std::fs::read_to_string(format!("{root}/README.md")).unwrap();
         assert!(readme.contains(&format!("Default {default}, at most {max}.")));
+        assert!(readme.contains(&format!("Default 0 (never), at most {idle}.")));
         let linux = std::fs::read_to_string(format!("{root}/docs/linux.md")).unwrap();
         assert!(linux.contains(&format!("The default is {default} seconds, fractional values are accepted and the most is {max};")));
+        assert!(linux.contains(&format!(
+            "the most is {idle}, and 0 or no option never stops it"
+        )));
     }
 
     #[test]
@@ -1093,7 +1117,7 @@ mod tests {
     #[tokio::test]
     async fn excluded_tool_cannot_be_looked_up_opened_listed_or_invoked() {
         let args = fixture_args(&["--exclude-tool", "rpc_error", "--exclude-tool", "lookup"]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
@@ -1177,7 +1201,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_server_leaves_the_others_mounted() {
         for down_first in [false, true] {
-            let (_, servers, _) = parse_mount(&two_servers_args(down_first)).unwrap();
+            let (_, servers, _, _) = parse_mount(&two_servers_args(down_first)).unwrap();
             let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .expect("a failed server must not fail the mount");
@@ -1216,7 +1240,7 @@ mod tests {
             ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
                 .map(Into::into)
                 .into();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1268,7 +1292,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let marker = cache.path().join("fail");
         let args = cached_fixture_args(cache.path(), &marker, "");
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a fresh cache must not fail the mount");
@@ -1277,7 +1301,7 @@ mod tests {
         assert!(vfs.lookup(&view, tools, OsStr::new("do_stuff")).is_ok());
         sessions.shutdown().await.unwrap();
         std::fs::write(&marker, b"").unwrap();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1473,7 +1497,7 @@ mod tests {
         .into_iter()
         .map(Into::into)
         .collect();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1579,7 +1603,7 @@ mod tests {
         let marker = cache.path().join("started");
         let mut args: Vec<std::ffi::OsString> = ["stdio://", "/mount", "--"].map(Into::into).into();
         args.extend(refusing_once(&marker).into_iter().skip(2));
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1633,7 +1657,7 @@ mod tests {
             .into();
         args.extend(["stdio://", "/mount", "--"].map(std::ffi::OsString::from));
         args.extend(refusing_once(&marker).into_iter().skip(2));
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1649,13 +1673,179 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
+    // Mounts an HTTP server that sends a bearer token while nothing listens at `port`, then
+    // starts the fixture there and brings the retry forward.
+    #[cfg(unix)]
+    async fn mount_before_it_is_up(
+        port: u16,
+        args: &[std::ffi::OsString],
+        flags: &[&OsStr],
+    ) -> (Arc<Vfs>, Sessions, tokio::process::Child) {
+        let (_, servers, _, _) = parse_mount(args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let port = port.to_string();
+        let mut fixture = vec![OsStr::new("--port"), OsStr::new(&port)];
+        fixture.extend_from_slice(flags);
+        let (server, _) = spawn_http_fixture(&fixture).await;
+        vfs.lookup(&vfs.view(), ROOT, OsStr::new("api")).unwrap();
+        (vfs, sessions, server)
+    }
+
+    #[cfg(unix)]
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    // The retry's requests all carry the token file's token, so its catalog is cached for that
+    // token and no other, and the retry sends no tool call.
+    // Mutation: store the retried catalog under no credential in `rediscover` -> the warm mount
+    // does not replay it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recovered_server_caches_its_catalog_for_the_token_it_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
+        write_token(&required, "synthetic-one synthetic-two");
+        write_token(&token, "synthetic-one");
+        let port = free_port();
+        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+        let (vfs, sessions, mut server) = mount_before_it_is_up(
+            port,
+            &args,
+            &[
+                OsStr::new("--require-token-file"),
+                required.as_os_str(),
+                OsStr::new("--token-log"),
+                log.as_os_str(),
+            ],
+        )
+        .await;
+        let mut changes = vfs.watch_view();
+        next_view(&vfs, &mut changes, 1).await;
+        sessions.shutdown().await.unwrap();
+
+        let seen = tokens_seen(&log);
+        let one = digest12("synthetic-one");
+        assert!(seen.contains(&format!("tools/list {one}")), "{seen:?}");
+        assert!(seen.iter().all(|line| line.ends_with(&one)), "{seen:?}");
+        assert!(!seen.iter().any(|line| line.starts_with("tools/call")));
+        let stored = cached_catalogs(&cache);
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert!(
+            !std::fs::read_to_string(&stored[0])
+                .unwrap()
+                .contains("synthetic-one")
+        );
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&args).await, "the warm mount did not replay");
+        write_token(&token, "synthetic-two");
+        assert!(
+            !mounted_tools(&args).await,
+            "the entry must be bound to the token it was fetched with"
+        );
+    }
+
+    // A retry whose requests did not all carry one token stores nothing, though its catalog is
+    // installed. The token file changes between `initialize` and `tools/list`.
+    // Mutation: pass no ledger to `connect_server` in `rediscover` -> the catalog is stored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recovered_server_that_used_two_tokens_caches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, next) = (dir.path().join("token"), dir.path().join("next"));
+        write_token(&required, "synthetic-one synthetic-two");
+        write_token(&token, "synthetic-one");
+        write_token(&next, "synthetic-two");
+        let port = free_port();
+        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+        let (vfs, sessions, _server) = mount_before_it_is_up(
+            port,
+            &args,
+            &[
+                OsStr::new("--require-token-file"),
+                required.as_os_str(),
+                OsStr::new("--swap-after"),
+                OsStr::new("initialize"),
+                next.as_os_str(),
+                token.as_os_str(),
+            ],
+        )
+        .await;
+        let mut changes = vfs.watch_view();
+        next_view(&vfs, &mut changes, 1).await;
+        sessions.shutdown().await.unwrap();
+        assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new());
+    }
+
+    // A server that refuses the retry's token takes the cached catalog with it, and the retry
+    // stores nothing new, whether or not the discovery went on to succeed.
+    // Mutation: skip `settle` and `bind` in `rediscover` -> the old entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recovery_that_is_refused_drops_the_cached_catalog() {
+        for status in ["401", "403"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+            let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
+            write_token(&required, "synthetic-one synthetic-two");
+            write_token(&token, "synthetic-one");
+            let port = free_port();
+            let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+            let (mut seeding, _) = spawn_http_fixture(&[
+                OsStr::new("--port"),
+                OsStr::new(&port.to_string()),
+                OsStr::new("--require-token-file"),
+                required.as_os_str(),
+            ])
+            .await;
+            assert!(mounted_tools(&args).await);
+            seeding.kill().await.unwrap();
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+
+            // The entry is for the first token, so the mount cannot replay it, and the server
+            // is down.
+            std::fs::write(&marker, b"").unwrap();
+            write_token(&token, "synthetic-two");
+            let (_vfs, sessions, _server) = mount_before_it_is_up(
+                port,
+                &args,
+                &[
+                    OsStr::new("--require-token-file"),
+                    required.as_os_str(),
+                    OsStr::new("--refuse"),
+                    OsStr::new("notifications/initialized"),
+                    OsStr::new(status),
+                    marker.as_os_str(),
+                ],
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !cached_catalogs(&cache).is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{status}: the refused retry left the cached catalog"));
+            sessions.shutdown().await.unwrap();
+            assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new(), "{status}");
+        }
+    }
+
     #[tokio::test]
     async fn shutting_down_ends_the_retry_of_a_failed_server() {
         let args: Vec<std::ffi::OsString> =
             ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
                 .map(Into::into)
                 .into();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1675,7 +1865,7 @@ mod tests {
             ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
                 .map(Into::into)
                 .into();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1733,7 +1923,7 @@ mod tests {
     }
 
     async fn mount(args: &[std::ffi::OsString]) -> (Arc<Vfs>, Sessions) {
-        let (_, servers, request_timeout) = parse_mount(args).unwrap();
+        let (_, servers, request_timeout, _) = parse_mount(args).unwrap();
         let mut options = MountOptions::posix("oxmcp-tool");
         options.request_timeout = request_timeout;
         Vfs::connect(servers, options, None)
@@ -2023,6 +2213,314 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
+    // The idle stop acts on a real process group and a real clock, so the live tests below use
+    // one second of idle time instead of the paused clock.
+    #[cfg(unix)]
+    fn idle_args(dir: &std::path::Path, extra: &str) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = ["--idle-timeout", "1"].map(Into::into).into();
+        args.extend(cached_fixture_args(dir, &dir.join("fail"), extra));
+        args
+    }
+
+    // The fixture writes the PID of the child it spawned next to its exit marker.
+    #[cfg(unix)]
+    fn child_pid(exit_marker: &std::path::Path) -> libc::pid_t {
+        std::fs::read_to_string(format!("{}.child", exit_marker.display()))
+            .expect("the fixture spawned a child")
+            .parse()
+            .unwrap()
+    }
+
+    // A killed child whose parent is gone stays a zombie until init reaps it, and a zombie
+    // still answers signal 0.
+    #[cfg(unix)]
+    fn running(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ESRCH),
+                "probing {pid}: {error}"
+            );
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        let state = proc_state(std::fs::read_to_string(format!("/proc/{pid}/stat")), pid);
+        #[cfg(not(target_os = "linux"))]
+        let state = ps_state(
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output(),
+            pid,
+        );
+        state.is_some_and(|state| !state.starts_with('Z'))
+    }
+
+    // The state letter of `/proc/PID/stat`, or None when the process left between the signal and
+    // the read. Any other failure is not an answer.
+    #[cfg(target_os = "linux")]
+    fn proc_state(stat: std::io::Result<String>, pid: libc::pid_t) -> Option<String> {
+        let stat = match stat {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("reading /proc/{pid}/stat: {error}"),
+        };
+        let (_, fields) = stat
+            .rsplit_once(") ")
+            .unwrap_or_else(|| panic!("unparsable /proc/{pid}/stat: {stat:?}"));
+        Some(fields.to_owned())
+    }
+
+    // The state column of `ps -p PID`, or None when ps found no such process (empty output, exit
+    // status 1). Any other failure is not an answer.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn ps_state(output: std::io::Result<std::process::Output>, pid: libc::pid_t) -> Option<String> {
+        let output = output.unwrap_or_else(|error| panic!("running ps for {pid}: {error}"));
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if state.is_empty() {
+            assert!(
+                output.status.code() == Some(1) && output.stderr.is_empty(),
+                "ps for {pid}: {output:?}"
+            );
+            return None;
+        }
+        assert!(output.status.success(), "ps for {pid}: {output:?}");
+        Some(state)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_tells_a_live_process_from_a_zombie_and_a_reaped_one() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let group = stdio::process_group::ProcessGroup::new(pid);
+        assert!(running(pid as libc::pid_t));
+        child.kill().unwrap();
+        // The group waits for the exit without reaping, which leaves a zombie.
+        group.wait_for_exit().await.unwrap();
+        drop(group);
+        assert!(!running(pid as libc::pid_t));
+        child.wait().unwrap();
+        assert!(!running(pid as libc::pid_t));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_stat_gives_the_state_after_the_last_command_name_parenthesis() {
+        let state = |stat: &str| proc_state(Ok(stat.to_owned()), 7);
+        assert_eq!(state("7 (a) b) Z 1 2").as_deref(), Some("Z 1 2"));
+        assert_eq!(
+            proc_state(Err(std::io::ErrorKind::NotFound.into()), 7),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "reading /proc/7/stat: permission denied")]
+    fn a_proc_read_that_fails_is_not_a_missing_process() {
+        proc_state(Err(std::io::ErrorKind::PermissionDenied.into()), 7);
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    #[should_panic(expected = "ps for 7")]
+    fn a_ps_that_fails_is_not_a_missing_process() {
+        use std::os::unix::process::ExitStatusExt as _;
+        ps_state(
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(2 << 8),
+                stdout: Vec::new(),
+                stderr: b"ps: illegal option".to_vec(),
+            }),
+            7,
+        );
+    }
+
+    #[cfg(unix)]
+    async fn gone(pid: libc::pid_t) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while running(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the child is still running");
+    }
+
+    #[cfg(unix)]
+    async fn idle_decision(vfs: &Vfs) {
+        tokio::time::timeout(Duration::from_secs(10), vfs.supervisors[0].decided())
+            .await
+            .expect("the reaper made no decision");
+    }
+
+    // The reaper wall needs a real process group, so this test cannot use the paused clock.
+    // The fixture's own interpreter can be `Python.app`, so the row names whichever bundle the
+    // listing finds first. Mutation: skip the `idle_hold` check in `State::reap_step` -> the
+    // status row reads `cold` and the child is killed.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_app_bundle_in_the_group_blocks_the_idle_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::stdio::process_group::fake_app(dir.path());
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child {} 600",
+            exited.display(),
+            fake.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let pid = child_pid(&exited);
+        idle_decision(&vfs).await;
+
+        let status = status_fields(&vfs).await;
+        assert_eq!(status[1], "ready");
+        assert!(
+            status[3].starts_with("idle-blocked: ") && status[3].ends_with(".app"),
+            "{status:?}"
+        );
+        assert!(running(pid));
+        sessions.shutdown().await.unwrap();
+        gone(pid).await;
+    }
+
+    // Linux only: on macOS the fixture's own interpreter is usually `Python.app`, which the
+    // reaper wall keeps running.
+    // Mutation: spawn the stdio server without its own process group on Linux, or drop
+    // `group.terminate()` from `StdioTransport::close` -> the child survives the idle stop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_idle_stop_kills_grandchildren_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let pid = child_pid(&exited);
+        assert!(running(pid));
+        idle_decision(&vfs).await;
+
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        gone(pid).await;
+        sessions.shutdown().await.unwrap();
+    }
+
+    // A shell that starts a grandchild and records its PID, then exits when its input closes.
+    // Returns the grandchild's PID once the transport is closed.
+    #[cfg(unix)]
+    async fn close_a_server_with_a_grandchild(idle_stop: bool) -> libc::pid_t {
+        use rmcp::transport::Transport as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorded = dir.path().join("grandchild");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", r#"sleep 600 & echo $! > "$0"; read line"#])
+            .arg(&recorded);
+        let mut transport = crate::stdio::StdioTransport::spawn(command, idle_stop).unwrap();
+        let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&recorded)
+                    && let Ok(pid) = text.trim().parse()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the server never recorded its grandchild");
+        assert!(running(pid));
+        transport.close().await.unwrap();
+        pid
+    }
+
+    // Mutation: do not give the server a process group when `idle_stop` is set, or drop
+    // `group.terminate()` from `StdioTransport::close` -> the grandchild survives.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_server_with_an_idle_stop_kills_its_grandchildren() {
+        gone(close_a_server_with_a_grandchild(true).await).await;
+    }
+
+    // Mutation: spawn the server in its own group without an idle stop on Linux -> the
+    // grandchild is killed with the server.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn closing_a_server_without_an_idle_stop_leaves_its_grandchildren_on_linux() {
+        let pid = close_a_server_with_a_grandchild(false).await;
+        assert!(running(pid));
+        // SAFETY: the PID is the sleep this test started and still holds.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        gone(pid).await;
+    }
+
+    // Mutation: pass `true` to `StdioTransport::spawn` from `Connector::open`, or read the raw
+    // `idle_timeout` field there -> unmounting kills the grandchild although the timeout is 0.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unmounting_with_a_zero_idle_timeout_leaves_the_servers_children_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+        let mut args: Vec<std::ffi::OsString> = ["--idle-timeout", "0"].map(Into::into).into();
+        args.extend(cached_fixture_args(
+            dir.path(),
+            &dir.path().join("fail"),
+            &extra,
+        ));
+
+        let (_vfs, sessions) = mount(&args).await;
+        let pid = child_pid(&exited);
+        sessions.shutdown().await.unwrap();
+
+        assert!(running(pid));
+        // SAFETY: the PID is the sleep this test started and still holds.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        gone(pid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_idle_server_restarts_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+
+        let (vfs, sessions) = mount(&idle_args(dir.path(), &extra)).await;
+        let first = child_pid(&exited);
+        idle_decision(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert!(exited.exists());
+
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        let second = child_pid(&exited);
+        assert_ne!(first, second);
+        assert!(running(second));
+        sessions.shutdown().await.unwrap();
+        gone(second).await;
+    }
+
     fn cache_key(uri: &str, args: &[std::ffi::OsString]) -> catalog_cache::Key {
         let command = args
             .iter()
@@ -2038,8 +2536,8 @@ mod tests {
     // Copies the recording stored under one key to another, so a server whose argv differs
     // starts from a catalog it does not serve. Returns the bytes now cached.
     fn seed(dir: &std::path::Path, from: &catalog_cache::Key, to: &catalog_cache::Key) -> Vec<u8> {
-        let recording = catalog_cache::load(dir, from).expect("the first mount stored a catalog");
-        catalog_cache::store(dir, to, &recording).unwrap();
+        let entry = catalog_cache::load(dir, from).expect("the first mount stored a catalog");
+        catalog_cache::store(dir, to, entry.credential, &entry.recording).unwrap();
         cache_file(dir, to)
     }
 
@@ -2330,14 +2828,14 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let marker = cache.path().join("fail");
         let recorded = cached_fixture_args(cache.path(), &marker, "");
-        let (_, servers, _) = parse_mount(&recorded).unwrap();
+        let (_, servers, _, _) = parse_mount(&recorded).unwrap();
         let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
         sessions.shutdown().await.unwrap();
         std::fs::write(&marker, b"").unwrap();
         let other = cached_fixture_args(cache.path(), &marker, " --fixture-name other");
-        let (_, servers, _) = parse_mount(&other).unwrap();
+        let (_, servers, _, _) = parse_mount(&other).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -2353,11 +2851,14 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // An HTTP fixture. With `required` it answers 401 unless the request carries the token now
-    // in that file.
+    // An HTTP fixture. With `required` it answers 401 unless the request carries a token now
+    // in that file. `extra` are more fixture flags.
     #[cfg(unix)]
-    async fn http_fixture(required: Option<&std::path::Path>) -> (tokio::process::Child, String) {
-        let mut args = Vec::new();
+    async fn http_fixture(
+        required: Option<&std::path::Path>,
+        extra: &[&OsStr],
+    ) -> (tokio::process::Child, String) {
+        let mut args = extra.to_vec();
         if let Some(required) = required {
             args.extend([OsStr::new("--require-token-file"), required.as_os_str()]);
         }
@@ -2388,7 +2889,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn mounted_tools(args: &[std::ffi::OsString]) -> bool {
-        let (_, servers, _) = parse_mount(args).unwrap();
+        let (_, servers, _, _) = parse_mount(args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -2398,60 +2899,527 @@ mod tests {
         mounted
     }
 
-    // A server that sends a credential is never cached: a catalog may differ per credential.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_server_that_sends_a_credential_keeps_no_catalog_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
-        let token = dir.path().join("token");
-        write_token(&required, "first-token");
-        write_token(&token, "first-token");
-        let (mut server, uri) = http_fixture(Some(&required)).await;
-        let args = http_cached_args(&cache, &token, &uri);
-        assert!(mounted_tools(&args).await);
-        let stored = std::fs::read_dir(&cache).map_or(0, Iterator::count);
-        assert_eq!(
-            stored, 0,
-            "a catalog was recorded for an authenticated server"
-        );
-        server.kill().await.unwrap();
-        assert!(!mounted_tools(&args).await);
+    fn plain_cached_args(cache: &std::path::Path, uri: &str) -> Vec<std::ffi::OsString> {
+        [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
     }
 
-    // The cache key ignores credentials, so a catalog recorded by a plain mount is on disk
-    // under the key a credential mount of the same endpoint would load.
-    // Mutation: drop the `sends_credential` check in `Server::cache` -> the second mount lists tools.
+    // The first 12 hex digits of the token's SHA-256, as the fixture's `--token-log` writes them.
+    #[cfg(unix)]
+    fn digest12(token: &str) -> String {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(token.as_bytes()))[..12].to_owned()
+    }
+
+    // `method digest` per POST the fixture received.
+    #[cfg(unix)]
+    fn tokens_seen(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn cached_catalogs(cache: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(cache)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect()
+    }
+
+    // The same catalog, cold then warm: the second mount replays it with the server gone, and
+    // the stored entry holds a digest of the token and never the token.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_server_that_sends_a_credential_is_not_mounted_from_a_recorded_catalog() {
+    async fn an_authenticated_catalog_is_replayed_while_its_token_is_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let (cache, token) = (dir.path().join("cache"), dir.path().join("token"));
-        write_token(&token, "first-token");
-        let (mut server, uri) = http_fixture(None).await;
-        let plain: Vec<std::ffi::OsString> = [
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
+        write_token(&required, "synthetic-one");
+        write_token(&token, "synthetic-one");
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[OsStr::new("--token-log"), log.as_os_str()],
+        )
+        .await;
+        let args = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&args).await);
+        let seen = tokens_seen(&log);
+        let one = digest12("synthetic-one");
+        assert!(seen.contains(&format!("tools/list {one}")), "{seen:?}");
+        let stored = cached_catalogs(&cache);
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        let text = std::fs::read_to_string(&stored[0]).unwrap();
+        assert!(!text.contains("synthetic-one"), "{text}");
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&args).await, "the warm mount did not replay");
+    }
+
+    // A rotated token is another credential: the entry is not replayed, the server is asked,
+    // and the new catalog replaces the old entry. An unreadable token file replays nothing.
+    // Mutation: ignore the stored credential in `Connector::replayable` -> the mount with the
+    // rotated token replays the old entry with the server down.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_or_unreadable_token_is_not_replayed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
+        write_token(&required, "synthetic-one synthetic-two");
+        write_token(&token, "synthetic-one");
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[OsStr::new("--token-log"), log.as_os_str()],
+        )
+        .await;
+        let args = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&args).await);
+
+        write_token(&token, "synthetic-two");
+        std::fs::write(&log, b"").unwrap();
+        assert!(mounted_tools(&args).await);
+        let seen = tokens_seen(&log);
+        let two = digest12("synthetic-two");
+        assert!(seen.contains(&format!("tools/list {two}")), "{seen:?}");
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&args).await, "the entry for the new token");
+        write_token(&token, "synthetic-one");
+        assert!(!mounted_tools(&args).await, "the old token's entry is gone");
+        write_token(&token, "synthetic-two");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!mounted_tools(&args).await, "an insecure token file");
+        std::fs::remove_file(&token).unwrap();
+        assert!(!mounted_tools(&args).await, "a missing token file");
+    }
+
+    // A catalog discovered with one token must not be filed under another: the token file
+    // changes between the `initialize` request and `tools/list`, as the fixture's log shows.
+    // The second mount is the control: with no change during discovery, the catalog is stored
+    // under the token it carried. Mutation: record only the first request's token in
+    // `Ledger::record` -> the first mount stores an entry; stop recording in
+    // `BoundedHttpClient::dispatch` -> the control stores nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_that_rotates_during_discovery_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (token, next) = (dir.path().join("token"), dir.path().join("next"));
+        let log = dir.path().join("tokens");
+        write_token(&required, "synthetic-one synthetic-two");
+        write_token(&token, "synthetic-one");
+        write_token(&next, "synthetic-two");
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[
+                OsStr::new("--token-log"),
+                log.as_os_str(),
+                OsStr::new("--swap-after"),
+                OsStr::new("initialize"),
+                next.as_os_str(),
+                token.as_os_str(),
+            ],
+        )
+        .await;
+        assert!(mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+        let seen = tokens_seen(&log);
+        let (one, two) = (digest12("synthetic-one"), digest12("synthetic-two"));
+        assert!(seen.contains(&format!("initialize {one}")), "{seen:?}");
+        assert!(seen.contains(&format!("tools/list {two}")), "{seen:?}");
+        assert!(cached_catalogs(&cache).is_empty(), "{seen:?}");
+
+        // The file now holds the second token, so staging it again changes nothing.
+        write_token(&next, "synthetic-two");
+        assert!(mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+        write_token(&token, "synthetic-one");
+        assert!(
+            !mounted_tools(&http_cached_args(&cache, &token, &uri)).await,
+            "the entry must be bound to the token it was fetched with"
+        );
+    }
+
+    // The refusal is a 401 or 403 with a JSON-RPC error body and no challenge header. The entry
+    // for the old token goes, and nothing new is stored.
+    // Mutation: stop recording the status in `BoundedHttpClient::dispatch` -> the old entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_request_drops_the_entry_whatever_the_body_says() {
+        for status in ["401", "403"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+            let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
+            write_token(&required, "synthetic-one synthetic-two");
+            write_token(&token, "synthetic-one");
+            let (_server, uri) = http_fixture(
+                Some(&required),
+                &[
+                    OsStr::new("--refuse"),
+                    OsStr::new("notifications/initialized"),
+                    OsStr::new(status),
+                    marker.as_os_str(),
+                ],
+            )
+            .await;
+            let args = http_cached_args(&cache, &token, &uri);
+            assert!(mounted_tools(&args).await);
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+
+            std::fs::write(&marker, b"").unwrap();
+            write_token(&token, "synthetic-two");
+            mounted_tools(&args).await;
+            assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new(), "{status}");
+        }
+    }
+
+    // The token is unchanged, so the warm mount replays without asking the server. The first
+    // call is the first request, and it is where a refusal shows. The server stops accepting the
+    // token with a JSON-RPC error body and no challenge header, and the entry must go, or every
+    // later mount would list a catalog the token may no longer see.
+    // Mutation: call `open(None)` instead of `reopen` in `supervise` -> the entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revoked_token_drops_the_entry_on_the_first_call_after_a_replay() {
+        for status in ["401", "403"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+            let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
+            write_token(&required, "synthetic-one");
+            write_token(&token, "synthetic-one");
+            let (mut server, uri) = http_fixture(
+                Some(&required),
+                &[
+                    OsStr::new("--refuse"),
+                    OsStr::new("initialize"),
+                    OsStr::new(status),
+                    marker.as_os_str(),
+                ],
+            )
+            .await;
+            let args = http_cached_args(&cache, &token, &uri);
+            assert!(mounted_tools(&args).await);
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+
+            std::fs::write(&marker, b"").unwrap();
+            let (vfs, sessions) = mount(&args).await;
+            assert!(listing(&vfs.view(), ROOT).contains(&"tools".to_owned()));
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+            let output = call_do_stuff(&vfs).await;
+            assert_eq!(output.status, ToolStatus::Error, "{status}");
+            assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new(), "{status}");
+            sessions.shutdown().await.unwrap();
+            server.kill().await.unwrap();
+            assert!(!mounted_tools(&args).await, "{status}");
+        }
+    }
+
+    // The helper's token is refused on the first call after a replay, and the helper cannot
+    // run again to refresh it, so the call fails on the helper and not on the 401. The entry
+    // must still go. The helper succeeds for the digest at mount and the session's first token.
+    // Mutation: record a reply only after the retry in `BoundedHttpClient::send` -> the entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_drops_the_entry_when_the_helper_cannot_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let marker = dir.path().join("refuse");
+        write_token(&required, "synthetic-one");
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "import sys\nfrom pathlib import Path\nleft = Path(__file__).with_name('runs-left')\nruns = int(left.read_text()) if left.exists() else 1000\nif runs == 0:\n    sys.exit(1)\nleft.write_text(str(runs - 1))\nprint('synthetic-one')\n",
+        );
+        let (mut server, uri) = http_fixture(
+            Some(&required),
+            &[
+                OsStr::new("--refuse"),
+                OsStr::new("initialize"),
+                OsStr::new("401"),
+                marker.as_os_str(),
+            ],
+        )
+        .await;
+        let args: Vec<std::ffi::OsString> = [
             OsStr::new("--cache-dir"),
             cache.as_os_str(),
             OsStr::new("/mount"),
             OsStr::new("--server"),
             OsStr::new("api"),
             OsStr::new(uri.as_str()),
+            OsStr::new("--bearer-token-command"),
+            helper.as_os_str(),
         ]
         .into_iter()
         .map(Into::into)
         .collect();
+        assert!(mounted_tools(&args).await);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+
+        std::fs::write(&marker, b"").unwrap();
+        std::fs::write(dir.path().join("runs-left"), "2").unwrap();
+        let (vfs, sessions) = mount(&args).await;
+        assert!(listing(&vfs.view(), ROOT).contains(&"tools".to_owned()));
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+        let output = call_do_stuff(&vfs).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new());
+        sessions.shutdown().await.unwrap();
+        server.kill().await.unwrap();
+    }
+
+    // A cached server whose entry for token one is older than what it serves now: the entry a
+    // server with every capability recorded is copied to the key of a second server that serves
+    // tools only, which is the one returned, with its mount arguments, its key and the stale
+    // bytes. `extra` are fixture flags for the second server. Both accept tokens one and two.
+    #[cfg(unix)]
+    async fn stale_authenticated_server(
+        dir: &std::path::Path,
+        extra: &[&OsStr],
+    ) -> (
+        tokio::process::Child,
+        Vec<std::ffi::OsString>,
+        catalog_cache::Key,
+        Vec<u8>,
+    ) {
+        let (cache, required) = (dir.join("cache"), dir.join("required"));
+        let token = dir.join("token");
+        write_token(&required, "synthetic-one synthetic-two");
+        write_token(&token, "synthetic-one");
+        let (mut recorded, recorded_uri) = http_fixture(Some(&required), &[]).await;
+        let recorded_args = http_cached_args(&cache, &token, &recorded_uri);
+        assert!(mounted_tools(&recorded_args).await);
+        recorded.kill().await.unwrap();
+
+        let mut flags = vec![OsStr::new("--tools-only")];
+        flags.extend_from_slice(extra);
+        let (serving, uri) = http_fixture(Some(&required), &flags).await;
+        let args = http_cached_args(&cache, &token, &uri);
+        let key = cache_key(&uri, &args);
+        let stale = seed(&cache, &cache_key(&recorded_uri, &recorded_args), &key);
+        (serving, args, key, stale)
+    }
+
+    // The first call after a replay starts the server, and its revalidation fetches the catalog
+    // again. The file it writes is bound to the token those requests carried, so the next mount
+    // replays it with the server gone, and only for that token.
+    // Mutation: store `None` as the credential in `Revalidation::run` -> the mount after the
+    // shutdown does not replay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revalidated_catalog_stays_bound_to_the_token_it_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tokens");
+        let (mut server, args, key, stale) =
+            stale_authenticated_server(dir.path(), &[OsStr::new("--token-log"), log.as_os_str()])
+                .await;
+
+        let (vfs, sessions) = mount(&args).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        assert_eq!(
+            status_fields(&vfs).await[3],
+            "catalog changed: remount to apply"
+        );
+        let seen = tokens_seen(&log);
+        let one = digest12("synthetic-one");
+        assert!(seen.contains(&format!("tools/list {one}")), "{seen:?}");
+        let fresh = cache_file(&dir.path().join("cache"), &key);
+        assert_ne!(fresh, stale);
+        assert!(!String::from_utf8_lossy(&fresh).contains("synthetic-one"));
+        sessions.shutdown().await.unwrap();
+
+        server.kill().await.unwrap();
+        assert!(
+            mounted_tools(&args).await,
+            "the revalidated entry did not replay"
+        );
+        write_token(&dir.path().join("token"), "synthetic-two");
+        assert!(!mounted_tools(&args).await, "another token's replay");
+    }
+
+    // The revalidation's `tools/list` is answered with 401 or 403, a JSON-RPC error body and no
+    // challenge header: the entry the mount replayed goes, though the call itself went through.
+    // Mutation: look at the ledger only after `fetched?` in `Revalidation::run` -> the entry stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_during_revalidation_drops_the_entry() {
+        for status in ["401", "403"] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("refuse");
+            let (_server, args, key, _) = stale_authenticated_server(
+                dir.path(),
+                &[
+                    OsStr::new("--refuse"),
+                    OsStr::new("tools/list"),
+                    OsStr::new(status),
+                    marker.as_os_str(),
+                ],
+            )
+            .await;
+            let entry = dir.path().join("cache").join(format!("{key}.json"));
+            std::fs::write(&marker, b"").unwrap();
+
+            let (vfs, sessions) = mount(&args).await;
+            assert!(entry.exists(), "{status}");
+            assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+            revalidated(&vfs).await;
+            let detail = status_fields(&vfs).await.remove(3);
+            assert!(
+                detail.starts_with("catalog revalidation failed: "),
+                "{detail}"
+            );
+            assert!(!entry.exists(), "{status}");
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
+    // The token file changes after the first call, so the revalidation's requests do not all
+    // carry the token the session began with. The changed catalog it fetched is not filed.
+    // Mutation: ignore the ledger in `Revalidation::run` -> the file is replaced.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_that_rotates_before_the_revalidation_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (token, next, log) = (
+            dir.path().join("token"),
+            dir.path().join("next"),
+            dir.path().join("tokens"),
+        );
+        write_token(&next, "synthetic-two");
+        let (_server, args, key, stale) = stale_authenticated_server(
+            dir.path(),
+            &[
+                OsStr::new("--token-log"),
+                log.as_os_str(),
+                OsStr::new("--swap-after"),
+                OsStr::new("tools/call"),
+                next.as_os_str(),
+                token.as_os_str(),
+            ],
+        )
+        .await;
+
+        let (vfs, sessions) = mount(&args).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        revalidated(&vfs).await;
+        let seen = tokens_seen(&log);
+        let two = digest12("synthetic-two");
+        assert!(seen.contains(&format!("tools/list {two}")), "{seen:?}");
+        assert_eq!(cache_file(&dir.path().join("cache"), &key), stale);
+        sessions.shutdown().await.unwrap();
+    }
+
+    // The cache key ignores credentials, so a catalog recorded for no credential is on disk
+    // under the key a credential mount of the same endpoint would load, and the reverse.
+    // Mutation: compare only `entry.credential.is_some()` in `Connector::replayable` -> the
+    // credential mount below lists tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plain_and_an_authenticated_mount_never_replay_each_others_catalogs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (token, required) = (dir.path().join("token"), dir.path().join("required"));
+        write_token(&token, "synthetic-one");
+        write_token(&required, "synthetic-one");
+
+        let cache = dir.path().join("plain-first");
+        let (mut server, uri) = http_fixture(None, &[]).await;
+        let plain = plain_cached_args(&cache, &uri);
         assert!(mounted_tools(&plain).await);
-        assert_eq!(std::fs::read_dir(&cache).map_or(0, Iterator::count), 1);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
         server.kill().await.unwrap();
         assert!(mounted_tools(&plain).await);
         assert!(!mounted_tools(&http_cached_args(&cache, &token, &uri)).await);
+
+        let cache = dir.path().join("credential-first");
+        let (mut server, uri) = http_fixture(Some(&required), &[]).await;
+        let authenticated = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&authenticated).await);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&authenticated).await);
+        assert!(!mounted_tools(&plain_cached_args(&cache, &uri)).await);
+    }
+
+    // A key file that others could read cannot bind anything: the server mounts, uncached.
+    // Mutation: drop the mode check in `read_key` -> an entry is stored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_insecure_credential_key_leaves_an_authenticated_server_uncached() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let token = dir.path().join("token");
+        write_token(&required, "synthetic-one");
+        write_token(&token, "synthetic-one");
+        std::fs::create_dir(&cache).unwrap();
+        let key = cache.join("credential.key");
+        std::fs::write(&key, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (mut server, uri) = http_fixture(Some(&required), &[]).await;
+        let args = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&args).await);
+        assert_eq!(cached_catalogs(&cache), Vec::<PathBuf>::new());
+        server.kill().await.unwrap();
+        assert!(!mounted_tools(&args).await);
+    }
+
+    // A token command is run at mount to learn the current token, and again when the server
+    // starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_command_catalog_is_replayed_until_its_token_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        write_token(&required, "synthetic-one synthetic-two");
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "from pathlib import Path\nprint(Path(__file__).with_name('helper-token').read_text().strip())\n",
+        );
+        let source = dir.path().join("helper-token");
+        std::fs::write(&source, "synthetic-one").unwrap();
+        let (mut server, uri) = http_fixture(Some(&required), &[]).await;
+        let args: Vec<std::ffi::OsString> = [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri.as_str()),
+            OsStr::new("--bearer-token-command"),
+            helper.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        assert!(mounted_tools(&args).await);
+        assert_eq!(cached_catalogs(&cache).len(), 1);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&args).await, "the warm mount did not replay");
+        std::fs::write(&source, "synthetic-two").unwrap();
+        assert!(!mounted_tools(&args).await);
     }
 
     #[tokio::test]
     async fn a_deny_pattern_that_matches_nothing_is_reported() {
         let captured = Captured::start();
         let args = fixture_args(&["--deny-tool", "no_such_tool", "--deny-tool", "lookup"]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();

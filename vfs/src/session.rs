@@ -17,8 +17,8 @@ use crate::recovery::{self, Access, Attempt};
 use crate::supervisor::{Lease, Link, Phase, Snapshot, StartFailure, Supervisor};
 use crate::tool_filter::ToolFilter;
 use crate::{
-    DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, Refusal, ToolForm, Vfs, credential,
-    mcp, policy, report, tree,
+    DEFAULT_REQUEST_TIMEOUT, MAX_IDLE_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, Refusal,
+    ShareUsers, ToolForm, Vfs, credential, mcp, policy, report, tree,
 };
 
 /// The single-server default token, read from the mounting process's environment.
@@ -28,12 +28,22 @@ pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 /// Every default-token spelling, none of which a child process may inherit.
 pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
+const IDLE_FLAG: &str = "--idle-timeout";
 const TIMEOUT_FLAG: &str = "--request-timeout";
 /// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.5.0.
 const TIMEOUT_ALIAS: &str = "--tool-timeout";
 const DENY_FLAG: &str = "--deny-tool";
 /// Deprecated spelling of [`DENY_FLAG`] from the fork; same list, removed in v0.5.0.
 const DENY_ALIAS: &str = "--exclude-tool";
+const SHARE_USER_FLAG: &str = "--share-user";
+const SHARE_GROUP_FLAG: &str = "--share-group";
+
+/// The raw `--share-user` and `--share-group` values, resolved after parsing.
+#[derive(Default)]
+struct ShareOptions {
+    users: Vec<String>,
+    groups: Vec<String>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Spelling {
@@ -83,10 +93,15 @@ pub enum BearerRefusal {
     PlainHttp,
 }
 
+/// Whether `url` embeds credentials as userinfo.
+pub fn has_url_credentials(url: &url::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
 /// The mount's rule for sending a bearer token to `url`: not next to credentials embedded in the
 /// URL, and over plain `http://` only to a loopback host.
 pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
-    if !url.username().is_empty() || url.password().is_some() {
+    if has_url_credentials(url) {
         return Some(BearerRefusal::UrlCredentials);
     }
     let loopback = match url.host() {
@@ -105,6 +120,8 @@ pub struct Server {
     tool_filter: ToolFilter,
     token_env: Option<String>,
     request_timeout: Option<Duration>,
+    // Zero is an explicit "never", which a named server can use to override the mount default.
+    idle_timeout: Option<Duration>,
     token_command: Option<PathBuf>,
     #[cfg(unix)]
     token_file: Option<crate::token::TokenFile>,
@@ -120,6 +137,7 @@ impl Server {
         uri: &OsStr,
         mut options: &[OsString],
         mount_timeout: &mut Option<Duration>,
+        mount_idle: &mut Option<Duration>,
         deprecated: &mut Deprecated,
     ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
@@ -131,6 +149,7 @@ impl Server {
             tool_filter: ToolFilter::default(),
             token_env: None,
             request_timeout: None,
+            idle_timeout: None,
             token_command: None,
             #[cfg(unix)]
             token_file: None,
@@ -148,6 +167,18 @@ impl Server {
                         &mut *mount_timeout
                     };
                     options = take_request_timeout(options, timeout, deprecated)?;
+                }
+                [flag, ..] if flag == IDLE_FLAG => {
+                    let idle = if server.name.is_some() {
+                        ensure!(
+                            server.uri == "stdio://",
+                            "{IDLE_FLAG} is only valid for stdio servers"
+                        );
+                        &mut server.idle_timeout
+                    } else {
+                        &mut *mount_idle
+                    };
+                    options = take_idle_timeout(options, idle)?;
                 }
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
@@ -271,28 +302,40 @@ impl Server {
         Ok(server)
     }
 
-    /// Whether the server sends a credential: a bearer token (`token` is what
-    /// `bearer_token` resolved), HTTP Basic userinfo in the URL, which the HTTP client sends
-    /// on every request, or a query string, which may carry one.
-    fn sends_credential(&self, token: &Result<Option<Token>>) -> bool {
-        self.token_source_count() > 0
-            || !matches!(token, Ok(None))
-            || url::Url::parse(&self.uri).is_ok_and(|url| {
-                !url.username().is_empty() || url.password().is_some() || url.query().is_some()
-            })
-    }
-
-    // No cache directory (the library default), no readable working directory, or a
-    // server that sends a credential: the server mounts without a cache.
+    // No cache directory (the library default), no readable working directory, or a credential
+    // the cache cannot bind to: the server mounts without a cache. `token` is what
+    // `bearer_token` resolved. A bearer token on an http(s) server binds each entry to the
+    // token's keyed digest, on platforms that can keep the key file private. A token on a stdio
+    // server, an unreadable token, HTTP Basic userinfo in the URL and a query string, which may
+    // carry a credential, keep no cache.
     fn cache(&self, token: &Result<Option<Token>>) -> Option<Cache> {
-        if self.sends_credential(token) {
+        let dir = self.cache_dir.clone()?;
+        let bearer = self.token_source_count() > 0 || matches!(token, Ok(Some(_)));
+        let url_credential = url::Url::parse(&self.uri)
+            .is_ok_and(|url| has_url_credentials(&url) || url.query().is_some());
+        let unbindable = self.uri == "stdio://" || cfg!(not(unix));
+        if token.is_err() || url_credential || (bearer && unbindable) {
             return None;
         }
-        let dir = self.cache_dir.clone()?;
         let cwd = std::env::current_dir().ok()?;
+        let credential = if bearer {
+            match catalog_cache::DigestKey::open(&dir) {
+                Ok(key) => Some(Arc::new(key)),
+                Err(error) => {
+                    report(format_args!(
+                        "catalog cache: no cache for {}: {error:#}",
+                        self.name.as_deref().unwrap_or("MCP server")
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         Some(Cache {
             dir,
             key: catalog_cache::key(&self.uri, &self.command, Some(&cwd)),
+            credential,
         })
     }
 
@@ -354,6 +397,17 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
+    /// How long this server may sit unused before it is stopped. Only a stdio server the mount
+    /// started itself has one.
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+            .filter(|idle| !idle.is_zero() && self.uri == "stdio://")
+    }
+
+    fn default_idle_timeout(&mut self, idle: Option<Duration>) {
+        self.idle_timeout = self.idle_timeout.or(idle);
+    }
+
     fn bearer_token(&self) -> Result<Option<Token>> {
         self.bearer_token_with(env_value)
     }
@@ -396,6 +450,8 @@ type Token = zeroize::Zeroizing<String>;
 struct Cache {
     dir: PathBuf,
     key: catalog_cache::Key,
+    // The key that binds entries to the server's bearer token, for a server that sends one.
+    credential: Option<Arc<catalog_cache::DigestKey>>,
 }
 
 /// The default-token variables as they were at process start, each kept with its own name.
@@ -509,22 +565,80 @@ fn take_request_timeout<'a>(
     Ok(rest)
 }
 
+fn take_idle_timeout<'a>(
+    args: &'a [OsString],
+    idle: &mut Option<Duration>,
+) -> Result<&'a [OsString]> {
+    ensure!(idle.is_none(), "duplicate {IDLE_FLAG}");
+    let invalid = || {
+        format!(
+            "{IDLE_FLAG} requires seconds from 0 to {}",
+            MAX_IDLE_TIMEOUT.as_secs()
+        )
+    };
+    let [_, seconds, rest @ ..] = args else {
+        bail!(invalid());
+    };
+    *idle = Some(
+        seconds
+            .to_str()
+            .and_then(|seconds| seconds.parse::<f64>().ok())
+            .filter(|seconds| (0.0..=MAX_IDLE_TIMEOUT.as_secs_f64()).contains(seconds))
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .with_context(invalid)?,
+    );
+    Ok(rest)
+}
+
+fn is_mount_timeout(flag: &OsStr) -> bool {
+    timeout_flag(flag).is_some() || flag == IDLE_FLAG
+}
+
+// Whether `options` open with one or more timeout pairs that lead straight to `--server`.
+fn timeouts_before_server(mut options: &[OsString]) -> bool {
+    let mut pairs = 0;
+    while let [flag, seconds, rest @ ..] = options
+        && is_mount_timeout(flag)
+        && seconds != "--"
+        && seconds != "--resource"
+        && seconds != "--bearer-token-command"
+    {
+        options = rest;
+        pairs += 1;
+    }
+    pairs > 0 && matches!(options, [server, ..] if server == SERVER_FLAG)
+}
+
+struct LeadingOptions {
+    timeout: Option<Duration>,
+    idle: Option<Duration>,
+    policy: Option<PathBuf>,
+    policy_timeout: Option<Duration>,
+    cache_dir: Option<PathBuf>,
+    sharing: ShareOptions,
+}
+
 fn leading_options<'a>(
     mut args: &'a [OsString],
-    timeout: &mut Option<Duration>,
-    policy: &mut Option<PathBuf>,
-    policy_timeout: &mut Option<Duration>,
-    cache_dir: &mut Option<PathBuf>,
     deprecated: &mut Deprecated,
-) -> Result<&'a [OsString]> {
+) -> Result<(&'a [OsString], LeadingOptions)> {
+    let mut timeout = None;
+    let mut idle = None;
+    let mut policy = None;
+    let mut policy_timeout = None;
+    let mut cache_dir = None;
+    let mut sharing = ShareOptions::default();
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
     while !matches!(args, [_, flag, ..] if flag == SERVER_FLAG)
-        && !matches!(args, [_, flag, _, server, ..] if timeout_flag(flag).is_some() && server == SERVER_FLAG)
+        && !matches!(args, [_, rest @ ..] if timeouts_before_server(rest))
     {
         match args {
             [flag, ..] if timeout_flag(flag).is_some() => {
-                args = take_request_timeout(args, timeout, deprecated)?;
+                args = take_request_timeout(args, &mut timeout, deprecated)?;
+            }
+            [flag, ..] if flag == IDLE_FLAG => {
+                args = take_idle_timeout(args, &mut idle)?;
             }
             [flag, ..] if flag == "--policy-command" => {
                 ensure!(policy.is_none(), "duplicate --policy-command");
@@ -532,7 +646,7 @@ fn leading_options<'a>(
                     bail!("--policy-command requires a program");
                 };
                 ensure!(!program.is_empty(), "--policy-command requires a program");
-                *policy = Some(program.into());
+                policy = Some(program.into());
                 args = tail;
             }
             [flag, ..] if flag == "--cache-dir" => {
@@ -541,8 +655,26 @@ fn leading_options<'a>(
                     bail!("--cache-dir requires a directory");
                 };
                 ensure!(!value.is_empty(), "--cache-dir requires a directory");
-                *cache_dir = Some(PathBuf::from(value));
+                cache_dir = Some(PathBuf::from(value));
                 args = tail;
+            }
+            [flag, value, tail @ ..] if flag == SHARE_USER_FLAG || flag == SHARE_GROUP_FLAG => {
+                let list = if flag == SHARE_USER_FLAG {
+                    &mut sharing.users
+                } else {
+                    &mut sharing.groups
+                };
+                let name = value
+                    .to_str()
+                    .filter(|name| !name.is_empty())
+                    .with_context(|| {
+                        format!("{} requires a user name or uid", flag.to_string_lossy())
+                    })?;
+                list.push(name.into());
+                args = tail;
+            }
+            [flag, ..] if flag == SHARE_USER_FLAG || flag == SHARE_GROUP_FLAG => {
+                bail!("{} requires a user name or uid", flag.to_string_lossy())
             }
             [flag, ..] if flag == "--policy-timeout" => {
                 const INVALID_TIMEOUT: &str =
@@ -551,7 +683,7 @@ fn leading_options<'a>(
                 let [_, seconds, tail @ ..] = args else {
                     bail!(INVALID_TIMEOUT);
                 };
-                *policy_timeout = Some(
+                policy_timeout = Some(
                     seconds
                         .to_str()
                         .and_then(|seconds| seconds.parse::<f64>().ok())
@@ -565,13 +697,25 @@ fn leading_options<'a>(
             _ => break,
         }
     }
-    Ok(args)
+    Ok((
+        args,
+        LeadingOptions {
+            timeout,
+            idle,
+            policy,
+            policy_timeout,
+            cache_dir,
+            sharing,
+        },
+    ))
 }
 
 /// Parse shared mount arguments, including the mount-wide policy, and return the default
 /// deadline for resource and tool requests. A named server can override the deadline in its
 /// options before `--command`.
-pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
+pub fn parse_mount(
+    args: &[OsString],
+) -> Result<(&Path, Vec<Server>, Duration, Option<ShareUsers>)> {
     let mut deprecated = Deprecated::default();
     let parsed = parse_mount_options(args, &mut deprecated)?;
     deprecated.report();
@@ -581,19 +725,26 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
 fn parse_mount_options<'a>(
     args: &'a [OsString],
     deprecated: &mut Deprecated,
-) -> Result<(&'a Path, Vec<Server>, Duration)> {
-    let mut timeout = None;
-    let mut policy = None;
-    let mut policy_timeout = None;
-    let mut cache_dir = None;
-    let args = leading_options(
+) -> Result<(&'a Path, Vec<Server>, Duration, Option<ShareUsers>)> {
+    let (
         args,
-        &mut timeout,
-        &mut policy,
-        &mut policy_timeout,
-        &mut cache_dir,
-        deprecated,
-    )?;
+        LeadingOptions {
+            mut timeout,
+            mut idle,
+            policy,
+            policy_timeout,
+            cache_dir,
+            sharing,
+        },
+    ) = leading_options(args, deprecated)?;
+    let share = if sharing.users.is_empty() && sharing.groups.is_empty() {
+        None
+    } else {
+        Some(crate::share::parse_share_users(
+            &sharing.users,
+            &sharing.groups,
+        )?)
+    };
     ensure!(
         policy_timeout.is_none() || policy.is_some(),
         "--policy-timeout requires --policy-command"
@@ -607,18 +758,18 @@ fn parse_mount_options<'a>(
     let [first, options @ ..] = args else {
         bail!("expected MCP server options");
     };
-    let named_options = match options {
-        [flag, seconds, server, ..]
-            if timeout_flag(flag).is_some()
-                && seconds != "--"
-                && seconds != "--resource"
-                && seconds != "--bearer-token-command"
-                && server == SERVER_FLAG =>
+    let mut named_options = options;
+    if timeouts_before_server(options) {
+        while let [flag, ..] = named_options
+            && is_mount_timeout(flag)
         {
-            take_request_timeout(options, &mut timeout, deprecated)?
+            named_options = if flag == IDLE_FLAG {
+                take_idle_timeout(named_options, &mut idle)?
+            } else {
+                take_request_timeout(named_options, &mut timeout, deprecated)?
+            };
         }
-        _ => options,
-    };
+    }
     if let [flag, specs @ ..] = named_options
         && flag == SERVER_FLAG
     {
@@ -636,29 +787,34 @@ fn parse_mount_options<'a>(
                 uri,
                 options,
                 &mut timeout,
+                &mut idle,
                 deprecated,
             )?);
         }
         servers[0].policy_command = policy;
         for server in &mut servers {
             server.cache_dir = cache_dir.clone();
+            server.default_idle_timeout(idle);
         }
         return Ok((
             Path::new(first),
             servers,
             timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+            share,
         ));
     }
     let [mount, options @ ..] = options else {
         bail!("expected MCP server options");
     };
-    let mut server = Server::parse(None, first, options, &mut timeout, deprecated)?;
+    let mut server = Server::parse(None, first, options, &mut timeout, &mut idle, deprecated)?;
     server.policy_command = policy;
     server.cache_dir = cache_dir;
+    server.default_idle_timeout(idle);
     Ok((
         Path::new(mount),
         vec![server],
         timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+        share,
     ))
 }
 
@@ -703,6 +859,7 @@ impl std::error::Error for StartupCancelled {}
 struct Connector {
     server: Server,
     token_envs: Arc<[String]>,
+    cache: Option<Cache>,
 }
 
 impl Connector {
@@ -727,7 +884,56 @@ impl Connector {
         token.map(credential::Auth::Static)
     }
 
-    async fn open(&self) -> Result<mcp::Session> {
+    // The stored recording, if it was fetched with the credential this server would send now.
+    // A credential that cannot be read means no replay.
+    async fn replayable(&self, cache: &Cache) -> Option<mcp::Recording> {
+        let entry = catalog_cache::load(&cache.dir, &cache.key)?;
+        let current = match (&cache.credential, entry.credential) {
+            (None, None) => true,
+            (Some(key), Some(stored)) => match self.digest(key).await {
+                Ok(current) => current == stored,
+                Err(error) => {
+                    report(format_args!(
+                        "catalog cache: not replaying {}: {error:#}",
+                        self.label()
+                    ));
+                    false
+                }
+            },
+            _ => false,
+        };
+        current.then_some(entry.recording)
+    }
+
+    async fn digest(&self, key: &catalog_cache::DigestKey) -> Result<catalog_cache::Digest> {
+        let token = self.server.bearer_token()?;
+        self.auth(token.as_ref().map(|token| token.as_str()))
+            .context("the server has no bearer token")?
+            .digest(key)
+            .await
+    }
+
+    // Records what the requests of one session carry and are answered with, for a server whose
+    // cache entry is bound to a bearer token.
+    fn ledger(&self) -> Option<Arc<credential::Ledger>> {
+        let key = self.cache.as_ref()?.credential.clone()?;
+        Some(Arc::new(credential::Ledger::new(key)))
+    }
+
+    // Open a session outside a discovery: the first call after a replayed mount, or a restart. A
+    // 401 or 403 on the way drops the cached catalog, so a token the server revoked without
+    // changing it does not keep replaying. The ledger stays with the session, for the
+    // revalidation that follows.
+    async fn reopen(&self) -> Result<(mcp::Connected, Option<Arc<credential::Ledger>>)> {
+        let ledger = self.ledger();
+        let connected = self.open(ledger.clone()).await;
+        if let Some(cache) = &self.cache {
+            settle(cache, &self.label(), ledger.as_deref(), None);
+        }
+        Ok((connected?, ledger))
+    }
+
+    async fn open(&self, ledger: Option<Arc<credential::Ledger>>) -> Result<mcp::Connected> {
         let label = self.label();
         let connecting = || format!("connecting to {label}");
         #[cfg(unix)]
@@ -742,6 +948,8 @@ impl Connector {
             &self.server.command,
             auth,
             &self.token_envs,
+            ledger,
+            self.server.idle_timeout().is_some(),
         )
         .await
         .with_context(connecting)
@@ -839,14 +1047,27 @@ impl Revalidation {
         Ok(source.recording())
     }
 
+    // A server that sends a bearer token keeps the file bound to the token every request of
+    // `ledger` carried. A fetch that was refused, or that used more than one token, leaves the
+    // file as it is or drops it, as `bind` says.
     async fn run(
         self: &Arc<Self>,
         client: &mcp::Client,
+        ledger: Option<&credential::Ledger>,
         stopped: &Arc<AtomicBool>,
     ) -> Result<CatalogState> {
-        let recording = self.fetch(client).await?;
+        let fetched = self.fetch(client).await;
+        let credential = bind(
+            &self.cache,
+            &self.connector.label(),
+            ledger,
+            fetched.is_ok(),
+        );
+        let recording = fetched?;
         let fresh = recording.digest();
-        self.publish(recording, stopped).await?;
+        if let Some(credential) = credential {
+            self.publish(credential, recording, stopped).await?;
+        }
         Ok(if *self.mounted.lock().unwrap() == Some(fresh) {
             CatalogState::Current
         } else {
@@ -856,10 +1077,11 @@ impl Revalidation {
 
     // The file is replaced once, for every server that reads it: each of them first sets aside
     // what the catalog takes in its own projection, and all of it is given back if one cannot,
-    // the write fails or the session was stopped. A file that already holds the catalog is left
-    // alone, with the reservations as they are.
+    // the write fails or the session was stopped. A file that already holds the catalog under
+    // `credential` is left alone, with the reservations as they are.
     async fn publish(
         self: &Arc<Self>,
+        credential: Option<catalog_cache::Digest>,
         recording: mcp::Recording,
         stopped: &Arc<AtomicBool>,
     ) -> Result<()> {
@@ -869,11 +1091,12 @@ impl Revalidation {
         let stored = {
             let (dir, key) = (dir.clone(), key.clone());
             tokio::task::spawn_blocking(move || {
-                catalog_cache::load(&dir, &key).map(|stored| stored.digest())
+                catalog_cache::load(&dir, &key)
+                    .map(|stored| (stored.credential, stored.recording.digest()))
             })
             .await?
         };
-        if stored != Some(fresh) {
+        if stored != Some((credential, fresh)) {
             let mut growth = Vec::new();
             for reader in self.file.readers() {
                 growth.extend(reader.reserve(&recording).await?);
@@ -885,7 +1108,7 @@ impl Revalidation {
                 // A stopped session records nothing: its stop waits for the guard, and the next
                 // session's fetch is newer.
                 if !stopped.load(Ordering::Acquire) {
-                    catalog_cache::store(&dir, &key, &recording)?;
+                    catalog_cache::store(&dir, &key, credential, &recording)?;
                     growth.into_iter().for_each(tree::Growth::commit);
                 }
                 Ok::<_, anyhow::Error>(())
@@ -952,7 +1175,10 @@ pub(crate) struct Live {
     client: mcp::Client,
     cache: crate::cache::Cache,
     session: std::sync::Mutex<Option<mcp::Session>>,
+    guard: crate::stdio::IdleGuard,
     revalidation: Option<Arc<Revalidation>>,
+    // What this session's requests carried and were answered with, which binds a revalidation.
+    ledger: Option<Arc<credential::Ledger>>,
     catalog: watch::Sender<CatalogState>,
     background: std::sync::Mutex<Background>,
 }
@@ -960,9 +1186,11 @@ pub(crate) struct Live {
 impl Live {
     fn new(
         label: String,
-        session: mcp::Session,
+        connected: mcp::Connected,
         revalidation: Option<Arc<Revalidation>>,
+        ledger: Option<Arc<credential::Ledger>>,
     ) -> Arc<Self> {
+        let session = connected.session;
         Arc::new(Self {
             label,
             client: session.peer().clone(),
@@ -972,7 +1200,9 @@ impl Live {
                 tasks: mcp::watch_resources(&session),
             }),
             session: std::sync::Mutex::new(Some(session)),
+            guard: connected.guard,
             revalidation,
+            ledger,
             catalog: watch::Sender::new(CatalogState::Unchecked),
         })
     }
@@ -1057,7 +1287,10 @@ impl Link for Live {
                 return;
             }
             lease.catalog.send_replace(CatalogState::Revalidating);
-            let state = match revalidation.run(lease.client(), &stopped).await {
+            let state = match revalidation
+                .run(lease.client(), lease.ledger.as_deref(), &stopped)
+                .await
+            {
                 Ok(state) => state,
                 Err(error) => {
                     let text = format!("{error:#}");
@@ -1083,6 +1316,10 @@ impl Link for Live {
             CatalogState::Failed(error) => Some(format!("catalog revalidation failed: {error}")),
         }
     }
+
+    fn idle_hold(&self) -> Option<String> {
+        self.guard.held()
+    }
 }
 
 fn supervise(
@@ -1090,20 +1327,23 @@ fn supervise(
     initial: Result<Option<Arc<Live>>, String>,
     revalidation: Option<Arc<Revalidation>>,
 ) -> Arc<Supervisor<Live>> {
+    let idle = connector.server.idle_timeout();
     let connect = Arc::new(
         move || -> BoxFuture<'static, Result<Arc<Live>, StartFailure>> {
             let connector = Arc::clone(&connector);
             let revalidation = revalidation.clone();
             Box::pin(async move {
                 connector
-                    .open()
+                    .reopen()
                     .await
-                    .map(|session| Live::new(connector.label(), session, revalidation))
+                    .map(|(connected, ledger)| {
+                        Live::new(connector.label(), connected, revalidation, ledger)
+                    })
                     .map_err(|error| connector.failure(&error))
             })
         },
     );
-    Supervisor::new(connect, initial)
+    Supervisor::new(connect, initial, idle)
 }
 
 async fn start_server(
@@ -1119,7 +1359,11 @@ async fn start_server(
     let cache = server.cache(&server.bearer_token());
     let replay = cache.as_ref().map(|_| paths.for_replay());
     let template = cache.as_ref().map(|_| paths.restarted()).transpose()?;
-    let connector = Arc::new(Connector { server, token_envs });
+    let connector = Arc::new(Connector {
+        server,
+        token_envs,
+        cache: cache.clone(),
+    });
     let label = connector.label();
     let revalidation = {
         let (connector, cache, tools) = (Arc::clone(&connector), cache.clone(), tools.clone());
@@ -1130,7 +1374,7 @@ async fn start_server(
         }
     };
     if let (Some(cache), Some(paths)) = (&cache, replay)
-        && let Some(recording) = catalog_cache::load(&cache.dir, &cache.key)
+        && let Some(recording) = connector.replayable(cache).await
     {
         let replayed = paths.reservation();
         let mounted = recording.digest();
@@ -1165,26 +1409,32 @@ async fn start_server(
     }
     let live = paths.reservation();
     let retry_paths = (naming == NamingPolicy::Posix).then(|| paths.for_replay());
-    let (tree, initial, mounted) =
-        match connect_server(&connector, &mut cancelled, tools, paths).await {
-            Ok((tree, session, recording)) => {
-                store_recording(cache.as_ref(), &label, &recording);
-                let mounted = recording.digest();
-                (
-                    tree,
-                    Ok(Some(Live::new(label, session, None))),
-                    Some(mounted),
-                )
+    let ledger = connector.ledger();
+    let discovered = connect_server(&connector, &mut cancelled, tools, paths, ledger.clone()).await;
+    let (tree, initial, mounted) = match discovered {
+        Ok((tree, connected, recording)) => {
+            if let Some(cache) = &cache {
+                settle(cache, &label, ledger.as_deref(), Some(&recording));
             }
-            Err(error) => {
-                let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
-                if error.downcast_ref::<StartupCancelled>().is_none() {
-                    report(format_args!("{text}"));
-                }
-                live.release();
-                (tree::Tree::empty(bytes, naming)?, Err(text), None)
+            let mounted = recording.digest();
+            (
+                tree,
+                Ok(Some(Live::new(label, connected, None, None))),
+                Some(mounted),
+            )
+        }
+        Err(error) => {
+            if let Some(cache) = &cache {
+                settle(cache, &label, ledger.as_deref(), None);
             }
-        };
+            let text = redact_endpoint(format!("{error:#}"), &connector.server.uri);
+            if error.downcast_ref::<StartupCancelled>().is_none() {
+                report(format_args!("{text}"));
+            }
+            live.release();
+            (tree::Tree::empty(bytes, naming)?, Err(text), None)
+        }
+    };
     let revalidation = revalidation(mounted);
     let retry = retry_paths.filter(|_| initial.is_err()).map(|paths| Retry {
         connector: Arc::clone(&connector),
@@ -1200,9 +1450,50 @@ async fn start_server(
     })
 }
 
-fn store_recording(cache: Option<&Cache>, label: &str, recording: &mcp::Recording) {
-    if let Some(cache) = cache
-        && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, recording)
+// What a catalog fetched through `ledger` may be stored under: `Some(Some(digest))` for the one
+// bearer token every request carried, `Some(None)` for a server that sends none, and `None` for
+// nothing. A request the server refused with 401 or 403 drops the entry, whether or not the
+// fetch went on to succeed, and a fetch that used more than one token stores nothing.
+fn bind(
+    cache: &Cache,
+    label: &str,
+    ledger: Option<&credential::Ledger>,
+    fetched: bool,
+) -> Option<Option<catalog_cache::Digest>> {
+    match ledger.map(credential::Ledger::outcome) {
+        None => Some(None),
+        Some(credential::Outcome::Bound(digest)) => Some(Some(digest)),
+        Some(credential::Outcome::Refused) => {
+            report(format_args!(
+                "catalog cache: {label} refused its credential, dropping its cached catalog"
+            ));
+            if let Err(error) = catalog_cache::remove(&cache.dir, &cache.key) {
+                report(format_args!("catalog cache: {error:#}"));
+            }
+            None
+        }
+        Some(credential::Outcome::Unbound) => {
+            if fetched {
+                report(format_args!(
+                    "catalog cache: not storing the catalog of {label}: its requests did not all carry one bearer token"
+                ));
+            }
+            None
+        }
+    }
+}
+
+// Bring the cache entry in line with a discovery: a finished `recording` is stored under the
+// credential `bind` allows.
+fn settle(
+    cache: &Cache,
+    label: &str,
+    ledger: Option<&credential::Ledger>,
+    recording: Option<&mcp::Recording>,
+) {
+    if let Some(credential) = bind(cache, label, ledger, recording.is_some())
+        && let Some(recording) = recording
+        && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, credential, recording)
     {
         report(format_args!(
             "catalog cache: could not store the recording for {label}: {error:#}"
@@ -1221,7 +1512,9 @@ pub(crate) struct Retry {
 
 // A successful attempt installs the catalog it found and hands the connected session to the
 // supervisor, so the server is ready without a second connection. Only discovery runs again;
-// no tool call is ever sent twice.
+// no tool call is ever sent twice. As in a revalidation, a server that sends a bearer token
+// has the cache entry bound to the token its requests carried: a refused request drops the
+// entry, and a discovery that used more than one token stores nothing.
 async fn rediscover(
     retry: &Retry,
     server: usize,
@@ -1233,18 +1526,26 @@ async fn rediscover(
     let label = connector.label();
     let paths = retry.paths.for_replay();
     let reservation = paths.reservation();
-    let (tree, session, recording) = match connect_server(connector, cancelled, tools, paths).await
-    {
+    let ledger = connector.ledger();
+    let discovered = connect_server(connector, cancelled, tools, paths, ledger.clone()).await;
+    let (tree, connected, recording) = match discovered {
         Ok(found) => found,
         Err(error) => {
             reservation.release();
+            if let Some(cache) = &connector.cache {
+                settle(cache, &label, ledger.as_deref(), None);
+            }
             if error.downcast_ref::<StartupCancelled>().is_some() {
                 return Attempt::Cancelled;
             }
             return Attempt::Failed(redact_endpoint(format!("{error:#}"), &connector.server.uri));
         }
     };
-    let live = Live::new(label.clone(), session, None);
+    let credential = connector
+        .cache
+        .as_ref()
+        .and_then(|cache| bind(cache, &label, ledger.as_deref(), true));
+    let live = Live::new(label.clone(), connected, None, None);
     let Some(vfs) = vfs.upgrade() else {
         reservation.release();
         stop_link(&live).await;
@@ -1255,7 +1556,11 @@ async fn rediscover(
             if let Some(revalidation) = &retry.revalidation {
                 *revalidation.mounted.lock().unwrap() = Some(recording.digest());
                 // Shutdown waits for this attempt, so nothing stops the write part-way.
-                if let Err(error) = revalidation.publish(recording, &Arc::default()).await {
+                if let Some(credential) = credential
+                    && let Err(error) = revalidation
+                        .publish(credential, recording, &Arc::default())
+                        .await
+                {
                     report(format_args!(
                         "catalog cache: could not store the recording for {label}: {error:#}"
                     ));
@@ -1288,13 +1593,17 @@ async fn connect_server(
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
-) -> Result<(tree::Tree, mcp::Session, mcp::Recording)> {
+    ledger: Option<Arc<credential::Ledger>>,
+) -> Result<(tree::Tree, mcp::Connected, mcp::Recording)> {
     let label = connector.label();
     let server = &connector.server;
-    let service = tokio::select! {
+    let mcp::Connected {
+        session: service,
+        guard,
+    } = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
-        result = connector.open() => result,
+        result = connector.open(ledger) => result,
     }?;
     let source = mcp::Source::live(service.peer().clone())
         .with_context(|| format!("connecting to {label}"))?;
@@ -1317,7 +1626,13 @@ async fn connect_server(
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((tree, service, source.recording())),
+        Ok(tree) => {
+            let connected = mcp::Connected {
+                session: service,
+                guard,
+            };
+            Ok((tree, connected, source.recording()))
+        }
         Err(error) => {
             if let Err(close) = service.cancel().await {
                 report(format_args!("closing {label}: {close:#}"));
@@ -1551,15 +1866,19 @@ pub(crate) fn render_status<'a>(
 ) -> Vec<u8> {
     let mut out = String::new();
     for (name, snapshot) in servers {
-        let (state, detail) = match (snapshot.phase, snapshot.failure.as_deref()) {
-            (Phase::Running, _) => ("ready", snapshot.note.clone().unwrap_or_default()),
+        let (state, detail) = match (snapshot.phase, snapshot.failure) {
+            (Phase::Running, _) => {
+                let hold = snapshot.hold.map(|hold| format!("idle-blocked: {hold}"));
+                let notes: Vec<_> = snapshot.note.into_iter().chain(hold).collect();
+                ("ready", notes.join("; "))
+            }
             (Phase::Starting, _) => ("starting", String::new()),
             (Phase::Stopping, _) => ("stopping", String::new()),
             (Phase::Stopped, Some(detail)) => (
                 "failed",
                 match snapshot.retry {
                     Some(retry) => format!("{detail} (next retry {})", rfc3339(retry)),
-                    None => detail.to_owned(),
+                    None => detail,
                 },
             ),
             (Phase::Stopped, None) => ("cold", String::new()),
@@ -1635,6 +1954,7 @@ mod tests {
             failure: Some("x\ty\nz".into()),
             note: None,
             retry: None,
+            hold: None,
         };
         assert_eq!(
             String::from_utf8(render_status([(Some("a\tb\nc"), snapshot)])).unwrap(),
@@ -1676,7 +1996,7 @@ mod tests {
             "file://b",
         ]
         .map(OsString::from);
-        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         let [local, remote] = servers.as_slice() else {
             panic!("expected two servers");
@@ -1708,7 +2028,7 @@ mod tests {
             "--read-only-tools",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let filter = &servers[0].tool_filter;
         assert_eq!(filter.allow, ["list_*", "get_*"]);
         assert_eq!(filter.deny, ["*_private", "bad/?"]);
@@ -1723,7 +2043,7 @@ mod tests {
             .chain(command)
             .map(OsString::from)
             .collect::<Vec<_>>();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let server = &servers[0];
         assert_eq!(server.tool_filter.deny, ["write_*"]);
         assert!(server.tool_filter.allow.is_empty());
@@ -1753,7 +2073,7 @@ mod tests {
             "list_*",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let [local, remote] = servers.as_slice() else {
             panic!("expected two servers");
         };
@@ -1831,7 +2151,7 @@ mod tests {
             "MCP_TEST_TOKEN",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(
             servers[0].token_command.as_deref(),
             Some(Path::new("/helper with spaces"))
@@ -1876,7 +2196,7 @@ mod tests {
             "fixture",
         ]
         .map(OsString::from);
-        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
@@ -1910,7 +2230,7 @@ mod tests {
                 .chain(["/mnt", "--server", "a", "https://example.test"])
                 .map(OsString::from)
                 .collect();
-            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
             assert_eq!(mount, Path::new("/mnt"));
             assert_eq!(timeout, Duration::from_millis(500));
             assert_eq!(
@@ -1972,7 +2292,7 @@ mod tests {
                     .chain(mount_args.iter().copied())
                     .map(OsString::from)
                     .collect();
-                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
                 assert_eq!(mount, Path::new("/mnt"));
                 assert_eq!(timeout, Duration::from_millis(500));
                 assert_eq!(command_policy(&servers).unwrap().timeout(), expected);
@@ -1982,7 +2302,7 @@ mod tests {
 
     #[test]
     fn a_url_with_userinfo_keeps_no_catalog_cache() {
-        // Mutation: drop the userinfo or query check in `sends_credential` -> this test fails.
+        // Mutation: drop the userinfo or query check in `Server::cache` -> this test fails.
         for (uri, cached) in [
             ("https://user:secret@example.test/mcp", false),
             ("https://user@example.test/mcp", false),
@@ -1990,9 +2310,41 @@ mod tests {
             ("https://example.test/mcp", true),
         ] {
             let args = ["--cache-dir", "/tmp/oxmcp-cache", uri, "/mnt"];
-            let (_, servers, _) = parse_mount(&args.map(OsString::from)).unwrap();
+            let (_, servers, _, _) = parse_mount(&args.map(OsString::from)).unwrap();
             assert_eq!(servers[0].cache(&Ok(None)).is_some(), cached, "{uri}");
         }
+    }
+
+    // Mutation: drop the `bearer && stdio` or the `token.is_err()` exclusion in `Server::cache`
+    // -> that row goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_bearer_token_binds_an_http_cache_and_other_credentials_keep_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let token = || Ok(Some(Token::new("synthetic-token".into())));
+        let server = |uri: &str, extra: &[&str]| {
+            let mut args = vec!["--cache-dir", cache.to_str().unwrap(), uri, "/mnt"];
+            args.extend_from_slice(extra);
+            let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+            parse_mount(&args).unwrap().1.remove(0)
+        };
+        let http = server("https://example.test/mcp", &[]);
+        assert!(http.cache(&Ok(None)).unwrap().credential.is_none());
+        assert!(http.cache(&token()).unwrap().credential.is_some());
+        assert!(http.cache(&Err(anyhow::anyhow!("unreadable"))).is_none());
+        let file = server(
+            "https://example.test/mcp",
+            &["--bearer-token-file", "/run/token"],
+        );
+        assert!(file.cache(&Ok(None)).unwrap().credential.is_some());
+        let userinfo = server("https://user:secret@example.test/mcp", &[]);
+        assert!(userinfo.cache(&token()).is_none());
+        let mut stdio = server("stdio://", &["--", "fixture"]);
+        assert!(stdio.cache(&Ok(None)).is_some());
+        stdio.token_env = Some("SYNTHETIC_TOKEN".into());
+        assert!(stdio.cache(&Ok(None)).is_none());
+        assert!(stdio.cache(&token()).is_none());
     }
 
     #[test]
@@ -2010,7 +2362,7 @@ mod tests {
             "b",
             "https://example.test",
         ];
-        let (_, servers, _) = parse_mount(&named.map(OsString::from)).unwrap();
+        let (_, servers, _, _) = parse_mount(&named.map(OsString::from)).unwrap();
         assert_eq!(
             servers
                 .iter()
@@ -2026,7 +2378,7 @@ mod tests {
             "--",
             "fixture",
         ];
-        let (_, servers, _) = parse_mount(&single.map(OsString::from)).unwrap();
+        let (_, servers, _, _) = parse_mount(&single.map(OsString::from)).unwrap();
         assert_eq!(
             servers[0].cache_dir,
             Some(PathBuf::from("/tmp/oxmcp-cache"))
@@ -2127,7 +2479,7 @@ mod tests {
             ],
         ] {
             let args: Vec<_> = args.iter().map(OsString::from).collect();
-            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
             assert_eq!(mount, Path::new("--request-timeout"));
             assert_eq!(servers[0].command, ["python3", "server.py"]);
             assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
@@ -2147,7 +2499,7 @@ mod tests {
                     .chain(["--server", "a", "https://example.test"])
                     .map(OsString::from)
                     .collect();
-                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
                 assert_eq!(mount, Path::new(mountpoint));
                 assert_eq!(timeout, expected);
                 assert!(command_policy(&servers).is_none());
@@ -2164,7 +2516,7 @@ mod tests {
             "--server",
         ]
         .map(OsString::from);
-        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
         assert_eq!(mount, Path::new("--request-timeout"));
         assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
         assert!(servers[0].name.is_none());
@@ -2187,7 +2539,7 @@ mod tests {
             "42",
         ]
         .map(OsString::from);
-        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
         assert_eq!(mount, Path::new("/mount"));
         assert_eq!(timeout, Duration::from_millis(125));
         assert_eq!(servers[0].command, ["program", "--request-timeout", "42"]);
@@ -2240,7 +2592,7 @@ mod tests {
             "30",
         ]
         .map(OsString::from);
-        let (_, servers, default) = parse_mount(&args).unwrap();
+        let (_, servers, default, _) = parse_mount(&args).unwrap();
         assert_eq!(default, Duration::from_millis(2500));
         assert_eq!(
             servers[0].request_timeout(default),
@@ -2287,6 +2639,168 @@ mod tests {
     }
 
     #[test]
+    fn idle_timeout_defaults_every_stdio_server_and_a_named_one_overrides_it() {
+        let args = [
+            "--idle-timeout",
+            "600",
+            "/mount",
+            "--server",
+            "default",
+            "stdio://",
+            "--command",
+            "program",
+            "--idle-timeout",
+            "9",
+            "--server",
+            "never",
+            "stdio://",
+            "--idle-timeout",
+            "0",
+            "--command",
+            "program",
+            "--server",
+            "short",
+            "stdio://",
+            "--idle-timeout",
+            "0.5",
+            "--command",
+            "program",
+            "--server",
+            "remote",
+            "https://example.com",
+        ]
+        .map(OsString::from);
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        assert_eq!(
+            servers.iter().map(Server::idle_timeout).collect::<Vec<_>>(),
+            [
+                Some(Duration::from_secs(600)),
+                None,
+                Some(Duration::from_millis(500)),
+                None
+            ]
+        );
+        assert_eq!(servers[0].command, ["program", "--idle-timeout", "9"]);
+    }
+
+    #[test]
+    fn idle_timeout_follows_the_mountpoint_in_both_mount_forms() {
+        let named = [
+            "/mount",
+            "--idle-timeout",
+            "5",
+            "--server",
+            "local",
+            "stdio://",
+            "--command",
+            "program",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            parse_mount(&named).unwrap().1[0].idle_timeout(),
+            Some(Duration::from_secs(5))
+        );
+        let single =
+            ["stdio://", "/mount", "--idle-timeout", "7", "--", "program"].map(OsString::from);
+        assert_eq!(
+            parse_mount(&single).unwrap().1[0].idle_timeout(),
+            Some(Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn both_timeouts_may_follow_the_mountpoint_in_either_order() {
+        for (first, second) in [
+            (["--request-timeout", "30"], ["--idle-timeout", "600"]),
+            (["--idle-timeout", "600"], ["--request-timeout", "30"]),
+        ] {
+            let args: Vec<_> = ["/mount"]
+                .into_iter()
+                .chain(first)
+                .chain(second)
+                .chain(["--server", "local", "stdio://", "--command", "program"])
+                .map(OsString::from)
+                .collect();
+            let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
+            assert_eq!(mount, Path::new("/mount"));
+            assert_eq!(timeout, Duration::from_secs(30));
+            assert_eq!(servers[0].idle_timeout(), Some(Duration::from_secs(600)));
+            assert_eq!(servers[0].command, ["program"]);
+        }
+        let leading = [
+            "--idle-timeout",
+            "600",
+            "--request-timeout",
+            "30",
+            "/mount",
+            "--server",
+            "local",
+            "stdio://",
+            "--command",
+            "program",
+        ]
+        .map(OsString::from);
+        let (mount, servers, timeout, _) = parse_mount(&leading).unwrap();
+        assert_eq!(mount, Path::new("/mount"));
+        assert_eq!(timeout, Duration::from_secs(30));
+        assert_eq!(servers[0].idle_timeout(), Some(Duration::from_secs(600)));
+        let duplicate = [
+            "/mount",
+            "--idle-timeout",
+            "1",
+            "--idle-timeout",
+            "2",
+            "--server",
+            "local",
+            "stdio://",
+            "--command",
+            "program",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            parse_mount(&duplicate).err().unwrap().to_string(),
+            "duplicate --idle-timeout"
+        );
+    }
+
+    #[test]
+    fn idle_timeout_rejects_bad_values_and_a_named_http_server() {
+        let flag = "--idle-timeout";
+        for (options, expected) in [
+            (&[flag][..], "requires seconds from 0 to 86400"),
+            (&[flag, "-1"], "requires seconds from 0 to 86400"),
+            (&[flag, "NaN"], "requires seconds from 0 to 86400"),
+            (&[flag, "inf"], "requires seconds from 0 to 86400"),
+            (&[flag, "86401"], "requires seconds from 0 to 86400"),
+            (&[flag, "foo"], "requires seconds from 0 to 86400"),
+            (&[flag, "1", flag, "2"], "duplicate --idle-timeout"),
+        ] {
+            let args: Vec<_> = ["/mount", "--server", "local", "stdio://"]
+                .iter()
+                .chain(options)
+                .chain(&["--command", "program"])
+                .map(OsString::from)
+                .collect();
+            let error = parse_mount(&args).err().unwrap();
+            assert!(error.to_string().contains(expected), "{args:?}: {error}");
+        }
+        let args = [
+            "/mount",
+            "--server",
+            "remote",
+            "https://example.com",
+            flag,
+            "5",
+        ]
+        .map(OsString::from);
+        let error = parse_mount(&args).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "--idle-timeout is only valid for stdio servers"
+        );
+    }
+
+    #[test]
     fn named_mount_rejects_duplicate_names() {
         let args = [
             "/mount",
@@ -2330,12 +2844,13 @@ mod tests {
             "B_TOKEN",
         ]
         .map(OsString::from);
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let policy = command_policy(&servers).unwrap();
         let token_envs = token_environment(&servers);
         let connector = Connector {
             server: servers.remove(0),
             token_envs,
+            cache: None,
         };
         let Some(credential::Auth::Command(helper)) = connector.auth(None) else {
             panic!("expected a credential helper");
@@ -2384,7 +2899,7 @@ mod tests {
                 name,
             ]
             .map(OsString::from);
-            let (_, servers, _) = parse_mount(&args).unwrap();
+            let (_, servers, _, _) = parse_mount(&args).unwrap();
             let token = servers[0].bearer_token_with(snapshot).unwrap();
             assert_eq!(
                 token.as_ref().map(|token| token.as_str()),
@@ -2398,7 +2913,7 @@ mod tests {
     fn the_deprecated_default_token_name_is_reported_once_per_server() {
         let captured = crate::Captured::start();
         let args = ["https://example.invalid", "/mnt"].map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let legacy = |name: &str| (name == LEGACY_TOKEN_ENV).then(|| "old".to_owned());
         for _ in 0..3 {
             let token = servers[0].bearer_token_with(legacy).unwrap();
@@ -2421,7 +2936,7 @@ mod tests {
     /// The state the timeout spelling must not change: mountpoint, per-server deadlines, default.
     fn timeout_state(args: &[&str]) -> (PathBuf, Vec<Option<Duration>>, Duration) {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let (mount, servers, default) = parse_mount(&args).unwrap();
+        let (mount, servers, default, _) = parse_mount(&args).unwrap();
         (
             mount.to_path_buf(),
             servers
@@ -2482,7 +2997,7 @@ mod tests {
         ]
         .map(OsString::from)
         .into();
-        let (mount, servers, default) = parse_mount(&args).unwrap();
+        let (mount, servers, default, _) = parse_mount(&args).unwrap();
         assert_eq!(mount, Path::new("/m"));
         assert_eq!(servers.len(), 2);
         for server in &servers {
@@ -2497,7 +3012,8 @@ mod tests {
     #[test]
     fn request_timeout_rejects_zero_negative_nan_and_more_than_an_hour() {
         let parse = |seconds: &str| {
-            parse_mount(&mount_args(&["--request-timeout", seconds])).map(|(_, servers, _)| servers)
+            parse_mount(&mount_args(&["--request-timeout", seconds]))
+                .map(|(_, servers, _, _)| servers)
         };
         // Mutation: converting before comparing (the old order) makes this RED BY ASSERTION.
         for bad in [
@@ -2565,7 +3081,7 @@ mod tests {
             "--exclude-tool",
             "w",
         ]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(servers[0].tool_filter.deny, ["x", "y", "w"]);
         assert_eq!(servers[0].tool_filter.allow, ["z"]);
         let error = parse_mount(&mount_args(&["--exclude-tool"])).err().unwrap();
@@ -2683,7 +3199,7 @@ mod tests {
             .chain(extra.iter().copied())
             .map(Into::into)
             .collect();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let Mounted { sessions, .. } = start_servers(
             servers,
             NamingPolicy::Posix,
@@ -2846,7 +3362,7 @@ mod tests {
             "B_TOKEN",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(
             servers[0].token_file.as_ref().map(|file| file.path()),
             Some(Path::new("/run/a.token"))
@@ -2915,7 +3431,7 @@ mod tests {
             script.into_os_string(),
             OsString::from("--fail-tools-page-2"),
         ];
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let server = servers.pop().unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let bytes = paths.bytes.clone();
@@ -2952,7 +3468,7 @@ mod tests {
             script.into_os_string(),
             OsString::from("--fail-tools-page-2"),
         ];
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let server = servers.pop().unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let bytes = paths.bytes.clone();
@@ -2979,7 +3495,7 @@ mod tests {
         }
     }
 
-    // Mutation: write the recording with `store_recording` in `rediscover` -> this goes RED.
+    // Mutation: write the recording with `settle` in `rediscover`, not `publish` -> this goes RED.
     #[tokio::test]
     async fn a_retried_server_sets_aside_the_share_of_every_server_that_reads_its_cache_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -3009,7 +3525,7 @@ mod tests {
         }
         let tools = ToolForm::bash("oxmcp-tool");
         let (_cancel, cancelled) = watch::channel(());
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let mut retries = Vec::new();
         for (server, paths) in servers
             .into_iter()
@@ -3020,7 +3536,7 @@ mod tests {
                 .unwrap();
             retries.push(started.retry.expect("a failed server has a retry"));
         }
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let options = crate::MountOptions::posix("oxmcp-tool");
         let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
         std::fs::remove_file(&marker).unwrap();
@@ -3055,7 +3571,7 @@ mod tests {
         let (_cancel, cancelled) = watch::channel(());
         let tools = ToolForm::bash("oxmcp-tool");
         let start = |limit: usize| {
-            let (_, mut servers, _) = parse_mount(&args).unwrap();
+            let (_, mut servers, _, _) = parse_mount(&args).unwrap();
             let mut paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
             paths.bytes = CatalogBudget::with_limit(limit);
             (servers.pop().unwrap(), paths)
@@ -3102,7 +3618,7 @@ mod tests {
         let (cancel, cancelled) = watch::channel(());
         cancel.send_replace(());
         let captured = crate::Captured::start();
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let started = start_server(
             servers.pop().unwrap(),
@@ -3125,7 +3641,7 @@ mod tests {
             .into();
         let (_cancel, cancelled) = watch::channel(());
         let captured = crate::Captured::start();
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let started = start_server(
             servers.pop().unwrap(),
@@ -3144,7 +3660,7 @@ mod tests {
     fn fixture_revalidation(dir: &Path, template: tree::Paths) -> Arc<Revalidation> {
         let marker = dir.join("fail");
         let args = crate::tests::cached_fixture_args(dir, &marker, "");
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let server = servers.pop().unwrap();
         let cache = server
             .cache(&server.bearer_token())
@@ -3153,6 +3669,7 @@ mod tests {
             Arc::new(Connector {
                 server,
                 token_envs: Arc::from([]),
+                cache: Some(cache.clone()),
             }),
             cache,
             None,
@@ -3173,7 +3690,7 @@ mod tests {
     async fn a_catalog_the_mount_could_not_finish_building_is_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let probe = fixture_revalidation(dir.path(), one_server());
-        let session = probe.connector.open().await.unwrap();
+        let session = probe.connector.open(None).await.unwrap().session;
 
         // What building the tree takes from the pool, and what finishing it takes after that.
         let paths = one_server().restarted().unwrap();
@@ -3197,7 +3714,7 @@ mod tests {
         let short =
             fixture_revalidation(dir.path(), one_server().tightened((built + finished) / 2));
         let error = short
-            .run(session.peer(), &Arc::default())
+            .run(session.peer(), None, &Arc::default())
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("byte limit"), "{error:#}");
@@ -3205,7 +3722,10 @@ mod tests {
 
         let exact = fixture_revalidation(dir.path(), one_server().tightened(finished));
         assert_eq!(
-            exact.run(session.peer(), &Arc::default()).await.unwrap(),
+            exact
+                .run(session.peer(), None, &Arc::default())
+                .await
+                .unwrap(),
             CatalogState::Changed
         );
         assert!(recorded(&exact));
@@ -3228,7 +3748,7 @@ mod tests {
             .collect();
         let dir = |index: usize| dirs[index.min(dirs.len() - 1)].path();
         let probe = fixture_revalidation(dir(0), one_server());
-        let session = probe.connector.open().await.unwrap();
+        let session = probe.connector.open(None).await.unwrap().session;
         let recording = probe.fetch(session.peer()).await.unwrap();
 
         // Measured on a mount of its own, so that the real one starts untouched.
@@ -3269,12 +3789,15 @@ mod tests {
         let pair = pair(false, |bytes, nodes| (bytes + bytes / 2, nodes * 4)).await;
         let stopped = Arc::default();
 
-        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        pair.first
+            .run(pair.session.peer(), None, &stopped)
+            .await
+            .unwrap();
         assert!(recorded(&pair.first));
         assert_eq!(pair.first.template.taken(), Some(pair.cost));
         let error = pair
             .second
-            .run(pair.session.peer(), &stopped)
+            .run(pair.session.peer(), None, &stopped)
             .await
             .unwrap_err();
         assert!(
@@ -3308,28 +3831,33 @@ mod tests {
             "pages": []
         }))
         .unwrap();
-        catalog_cache::store(&first.cache.dir, &first.cache.key, &previous).unwrap();
+        catalog_cache::store(&first.cache.dir, &first.cache.key, None, &previous).unwrap();
         assert_ne!(
             catalog_cache::load(&first.cache.dir, &first.cache.key)
                 .unwrap()
+                .recording
                 .digest(),
             mounted
         );
         let stopped = Arc::default();
         assert_eq!(
-            first.run(pair.session.peer(), &stopped).await.unwrap(),
+            first
+                .run(pair.session.peer(), None, &stopped)
+                .await
+                .unwrap(),
             CatalogState::Current
         );
         assert_eq!(
             catalog_cache::load(&first.cache.dir, &first.cache.key)
                 .unwrap()
+                .recording
                 .digest(),
             mounted
         );
         assert_eq!(first.template.taken(), Some(pair.cost));
         let error = pair
             .second
-            .run(pair.session.peer(), &stopped)
+            .run(pair.session.peer(), None, &stopped)
             .await
             .unwrap_err();
         assert!(
@@ -3344,7 +3872,7 @@ mod tests {
         let pair = pair(false, |bytes, nodes| (bytes * 4, nodes - 1)).await;
         let error = pair
             .first
-            .run(pair.session.peer(), &Arc::default())
+            .run(pair.session.peer(), None, &Arc::default())
             .await
             .unwrap_err();
         assert!(
@@ -3364,14 +3892,14 @@ mod tests {
             fixture_revalidation(file.path(), pair.first.template.restarted().unwrap());
         assert!(
             unwritable
-                .run(pair.session.peer(), &Arc::default())
+                .run(pair.session.peer(), None, &Arc::default())
                 .await
                 .is_err()
         );
         assert_eq!(pair.first.template.taken(), None);
 
         pair.second
-            .run(pair.session.peer(), &Arc::default())
+            .run(pair.session.peer(), None, &Arc::default())
             .await
             .unwrap();
         assert!(recorded(&pair.second));
@@ -3384,7 +3912,7 @@ mod tests {
         assert_eq!(pair.first.cache.key, pair.second.cache.key);
 
         pair.first
-            .run(pair.session.peer(), &Arc::default())
+            .run(pair.session.peer(), None, &Arc::default())
             .await
             .unwrap();
         assert!(recorded(&pair.first));
@@ -3400,7 +3928,7 @@ mod tests {
 
         let error = pair
             .first
-            .run(pair.session.peer(), &Arc::default())
+            .run(pair.session.peer(), None, &Arc::default())
             .await
             .unwrap_err();
         assert!(
@@ -3418,11 +3946,17 @@ mod tests {
     async fn a_file_that_already_holds_the_fetched_catalog_leaves_the_reservations_alone() {
         let pair = pair(false, |bytes, nodes| (bytes * 4, nodes * 4)).await;
         let stopped = Arc::default();
-        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        pair.first
+            .run(pair.session.peer(), None, &stopped)
+            .await
+            .unwrap();
         // A smaller figure, as a rerun with other paging could produce.
         pair.first.template.reserve_growth(1, 1).unwrap().commit();
 
-        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        pair.first
+            .run(pair.session.peer(), None, &stopped)
+            .await
+            .unwrap();
         assert_eq!(pair.first.template.taken(), Some((1, 1)));
         pair.session.cancel().await.unwrap();
     }
@@ -3432,12 +3966,18 @@ mod tests {
         let pair = pair(false, |bytes, nodes| (bytes * 4, nodes * 4)).await;
         let stopped = Arc::new(AtomicBool::new(true));
 
-        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        pair.first
+            .run(pair.session.peer(), None, &stopped)
+            .await
+            .unwrap();
         assert!(!recorded(&pair.first));
         assert_eq!(pair.first.template.taken(), None);
 
         stopped.store(false, Ordering::Release);
-        pair.first.run(pair.session.peer(), &stopped).await.unwrap();
+        pair.first
+            .run(pair.session.peer(), None, &stopped)
+            .await
+            .unwrap();
         assert!(recorded(&pair.first));
         pair.session.cancel().await.unwrap();
     }
@@ -3446,8 +3986,13 @@ mod tests {
     async fn a_stop_waits_for_a_cache_write_already_begun() {
         let dir = tempfile::tempdir().unwrap();
         let revalidation = fixture_revalidation(dir.path(), one_server());
-        let session = revalidation.connector.open().await.unwrap();
-        let live = Live::new("fixture".into(), session, Some(Arc::clone(&revalidation)));
+        let session = revalidation.connector.open(None).await.unwrap();
+        let live = Live::new(
+            "fixture".into(),
+            session,
+            Some(Arc::clone(&revalidation)),
+            None,
+        );
 
         let writing = revalidation.file.publishing.lock().await;
         let mut stop = live.stop();

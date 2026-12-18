@@ -9,7 +9,7 @@ use oxmcp_ioctl::lookup::{
     WAIT_HOLD,
 };
 use oxmcp_ioctl::{ByteBudget, ProtocolError};
-use oxmcp_vfs::{Vfs, View};
+use oxmcp_vfs::{ShareUsers, Vfs, View};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub const DIRECTORY_ID: u64 = 1 << 62;
@@ -25,6 +25,7 @@ struct State {
 }
 
 struct Session {
+    uid: Option<u32>,
     name: OpenName,
     ino: u64,
     state: Mutex<State>,
@@ -51,10 +52,12 @@ pub struct Calls {
     table: Mutex<Table>,
     budget: ByteBudget,
     slots: Arc<Semaphore>,
+    share_users: Option<ShareUsers>,
+    owner_uid: u32,
 }
 
 impl Calls {
-    pub fn new() -> Self {
+    pub fn new(share_users: Option<ShareUsers>, owner_uid: u32) -> Self {
         Self {
             table: Mutex::new(Table {
                 sessions: HashMap::new(),
@@ -63,7 +66,22 @@ impl Calls {
             }),
             budget: ByteBudget::with_byte_limit(BUFFER_LIMIT),
             slots: Arc::new(Semaphore::new(MAX_RUNNING)),
+            share_users,
+            owner_uid,
         }
+    }
+
+    pub fn authorize(&self, auth: &nfs3_server::nfs3_types::rpc::auth_unix) -> bool {
+        auth.uid == self.owner_uid
+            || auth.uid == 0
+            || self
+                .share_users
+                .as_ref()
+                .is_some_and(|share| share.authorize(auth.uid, auth.gid, &auth.gids))
+    }
+
+    pub fn sharing(&self) -> bool {
+        self.share_users.is_some()
     }
 
     pub fn open(&self, name: OpenName, ino: u64) -> Result<u64, nfsstat3> {
@@ -71,10 +89,11 @@ impl Calls {
         if table.closing {
             return Err(NFS3ERR_IO);
         }
+        let uid = super::nfs::request_uid();
         if let Some((&id, _)) = table
             .sessions
             .iter()
-            .find(|(_, session)| session.name == name)
+            .find(|(_, session)| session.uid == uid && session.name == name)
         {
             return Ok(id);
         }
@@ -86,6 +105,7 @@ impl Calls {
         table.sessions.insert(
             id,
             Arc::new(Session {
+                uid,
                 name,
                 ino,
                 state: Mutex::new(State {
@@ -111,6 +131,13 @@ impl Calls {
             .get(&id)
             .cloned()
             .ok_or(NFS3ERR_STALE)
+            .and_then(|session| {
+                if session.uid == super::nfs::request_uid() {
+                    Ok(session)
+                } else {
+                    Err(NFS3ERR_ACCES)
+                }
+            })
     }
 
     pub fn check_dir(&self, id: u64) -> Result<(), nfsstat3> {
@@ -127,6 +154,11 @@ impl Calls {
         let mut table = self.table.lock().unwrap();
         if id <= ACK_ID || id >= table.next_id || Self::is_result(id) {
             return Err(NFS3ERR_STALE);
+        }
+        if let Some(session) = table.sessions.get(&id)
+            && session.uid != super::nfs::request_uid()
+        {
+            return Err(NFS3ERR_ACCES);
         }
         if let Some(session) = table.sessions.remove(&id) {
             session.close(&mut session.state.lock().unwrap());
@@ -186,10 +218,14 @@ impl Calls {
                 let vfs = vfs.clone();
                 let view = view.clone();
                 let budget = self.budget.clone();
+                let origin = Origin {
+                    caller: super::nfs::request_caller(),
+                    extended,
+                };
                 tokio::spawn(async move {
                     let _slot = slot;
                     let packet =
-                        invoke(vfs, view, session.ino, input, budget, cancelled, extended).await;
+                        invoke(vfs, view, session.ino, input, budget, cancelled, origin).await;
                     let mut state = session.state.lock().unwrap();
                     state.cancel.take();
                     if !state.closed {
@@ -271,6 +307,11 @@ impl Calls {
     }
 }
 
+struct Origin {
+    caller: Option<oxmcp_vfs::Caller>,
+    extended: bool,
+}
+
 async fn invoke(
     vfs: Arc<Vfs>,
     view: Arc<View>,
@@ -278,7 +319,7 @@ async fn invoke(
     input: Arguments,
     budget: ByteBudget,
     mut cancelled: oneshot::Receiver<()>,
-    extended: bool,
+    origin: Origin,
 ) -> Packet {
     let parse_budget = budget.clone();
     let ParsedArguments {
@@ -306,12 +347,13 @@ async fn invoke(
             cancelled,
             reservation,
             OutputBuffer::new(budget),
+            origin.caller,
         )
         .await;
     vfs.release(ino, fh);
     result.map_or_else(
         |_| Packet::error(UNAVAILABLE),
-        |(writer, status)| writer.finish(status, extended),
+        |(writer, status)| writer.finish(status, origin.extended),
     )
 }
 
@@ -330,7 +372,7 @@ mod tests {
 
     #[test]
     fn close_acknowledges_only_issued_session_ids() {
-        let calls = Calls::new();
+        let calls = Calls::new(None, 501);
         let first = ACK_ID + 1;
         assert!(matches!(calls.close(first), Err(NFS3ERR_STALE)));
         let id = calls.open(OpenName { tool: 2, nonce: 0 }, 3).unwrap();
