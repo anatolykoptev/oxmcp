@@ -561,7 +561,7 @@ fn take_idle_timeout<'a>(
     Ok(rest)
 }
 
-/// Whether `options` open with one or more timeout pairs that lead straight to `--server`.
+// Whether `options` open with one or more timeout pairs that lead straight to `--server`.
 fn timeouts_before_server(mut options: &[OsString]) -> bool {
     let mut pairs = 0;
     while let [flag, seconds, rest @ ..] = options
@@ -588,7 +588,7 @@ fn leading_options<'a>(
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
     while !matches!(args, [_, flag, ..] if flag == SERVER_FLAG)
-        && !matches!(args, [_, flag, _, server, ..] if (timeout_flag(flag).is_some() || flag == IDLE_FLAG) && server == SERVER_FLAG)
+        && !matches!(args, [_, rest @ ..] if timeouts_before_server(rest))
     {
         match args {
             [flag, ..] if timeout_flag(flag).is_some() => {
@@ -2307,6 +2307,23 @@ mod tests {
             assert_eq!(servers[0].idle_timeout(), Some(Duration::from_secs(600)));
             assert_eq!(servers[0].command, ["program"]);
         }
+        let leading = [
+            "--idle-timeout",
+            "600",
+            "--request-timeout",
+            "30",
+            "/mount",
+            "--server",
+            "local",
+            "stdio://",
+            "--command",
+            "program",
+        ]
+        .map(OsString::from);
+        let (mount, servers, timeout) = parse_mount(&leading).unwrap();
+        assert_eq!(mount, Path::new("/mount"));
+        assert_eq!(timeout, Duration::from_secs(30));
+        assert_eq!(servers[0].idle_timeout(), Some(Duration::from_secs(600)));
         let duplicate = [
             "/mount",
             "--idle-timeout",

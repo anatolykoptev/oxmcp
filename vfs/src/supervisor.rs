@@ -541,6 +541,8 @@ impl<L: Link> Supervisor<L> {
                     // The reaper owns the link it took, so shutdown waits for that stop and
                     // reports how it ended.
                     let idle_stopped = match idle_stop {
+                        // The sender lives in the reaper task, which ends only with the
+                        // supervisor, so a closed channel here has no stop result to report.
                         Some(mut idle_stop) => idle_stop
                             .wait_for(Option::is_some)
                             .await

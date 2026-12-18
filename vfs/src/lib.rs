@@ -1681,6 +1681,17 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_proc_stat_gives_the_state_after_the_last_command_name_parenthesis() {
+        let state = |stat: &str| proc_state(Ok(stat.to_owned()), 7);
+        assert_eq!(state("7 (a) b) Z 1 2").as_deref(), Some("Z 1 2"));
+        assert_eq!(
+            proc_state(Err(std::io::ErrorKind::NotFound.into()), 7),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[should_panic(expected = "reading /proc/7/stat: permission denied")]
     fn a_proc_read_that_fails_is_not_a_missing_process() {
         proc_state(Err(std::io::ErrorKind::PermissionDenied.into()), 7);
@@ -1818,6 +1829,34 @@ mod tests {
     #[tokio::test]
     async fn closing_a_server_without_an_idle_stop_leaves_its_grandchildren_on_linux() {
         let pid = close_a_server_with_a_grandchild(false).await;
+        assert!(running(pid));
+        // SAFETY: the PID is the sleep this test started and still holds.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        gone(pid).await;
+    }
+
+    // Mutation: pass `true` to `StdioTransport::spawn` from `Connector::open`, or read the raw
+    // `idle_timeout` field there -> unmounting kills the grandchild although the timeout is 0.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unmounting_with_a_zero_idle_timeout_leaves_the_servers_children_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+        let mut args: Vec<std::ffi::OsString> = ["--idle-timeout", "0"].map(Into::into).into();
+        args.extend(cached_fixture_args(
+            dir.path(),
+            &dir.path().join("fail"),
+            &extra,
+        ));
+
+        let (_vfs, sessions) = mount(&args).await;
+        let pid = child_pid(&exited);
+        sessions.shutdown().await.unwrap();
+
         assert!(running(pid));
         // SAFETY: the PID is the sleep this test started and still holds.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
