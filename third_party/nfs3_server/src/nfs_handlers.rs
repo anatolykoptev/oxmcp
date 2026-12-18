@@ -334,8 +334,8 @@ where
     let mut access = args.access;
     let id = fh_to_id!(context, &handle);
     let attr = context.vfs.getattr(&id).await;
-    if matches!(attr, Err(nfsstat3::NFS3ERR_STALE)) {
-        return ACCESS3res::Err((nfsstat3::NFS3ERR_STALE, ACCESS3resfail::default()));
+    if let Err(stat @ (nfsstat3::NFS3ERR_STALE | nfsstat3::NFS3ERR_ACCES)) = attr {
+        return ACCESS3res::Err((stat, ACCESS3resfail::default()));
     }
     let obj_attributes = post_attr!(attr, ACCESS3resfail::default());
 

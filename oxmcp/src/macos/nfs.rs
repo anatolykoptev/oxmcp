@@ -320,7 +320,7 @@ impl Adapter {
         Ok(Self {
             vfs,
             ids,
-            calls: Calls::new(share_users),
+            calls: Calls::new(share_users, uid),
             uid,
             gid,
             mounted: nfs_time(SystemTime::now()),
@@ -1091,23 +1091,107 @@ mod tests {
         (call, result, bytes)
     }
 
+    fn user_uid(name: &str) -> u32 {
+        let output = std::process::Command::new("/usr/bin/id")
+            .args(["-u", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// MOUNT and ACCESS go through the real dispatcher: a call session that MOUNT opens belongs
+    /// to the caller, and ACCESS refuses another user's session instead of granting rights.
+    #[tokio::test]
+    async fn mount_and_access_apply_the_callers_identity() {
+        use nfs3_server::nfs3_types::mount;
+        use nfs3_server::nfs3_types::nfs3::{
+            self, ACCESS3_READ, ACCESS3args, ACCESS3res, NFS_PROGRAM, nfs_fh3,
+        };
+        use nfs3_server::nfs3_types::xdr_codec::Unpack;
+        use nfs3_server::stream::NfsStreamServer;
+
+        let first = user_uid("daemon");
+        let second = user_uid("nobody");
+        let (adapter, sessions) = adapter_with_share(&[
+            "--share-user",
+            &first.to_string(),
+            "--share-user",
+            &second.to_string(),
+        ])
+        .await;
+        let server = adapter.lookup_id(ROOT, b"fixture").await.unwrap();
+        let tools = adapter.lookup_id(server, b"tools").await.unwrap();
+        let tool = adapter.lookup_id(tools, b"do_stuff").await.unwrap();
+        let name = OpenName { tool, nonce: 1 }.encode();
+        let (mut client, stream) = tokio::io::duplex(1 << 20);
+        let served = adapter.clone();
+        let nfs_server = tokio::spawn(async move {
+            let _ = NfsStreamServer::read_only(NfsAdapter(served))
+                .serve(stream)
+                .await;
+        });
+
+        let mnt = (
+            mount::PROGRAM,
+            mount::VERSION,
+            mount::MOUNT_PROGRAM::MOUNTPROC3_MNT as u32,
+        );
+        let path = format!("/{DIRECTORY}/{name}");
+        let reply = rpc_as(
+            &mut client,
+            1,
+            mnt,
+            &Opaque::borrowed(path.as_bytes()),
+            first,
+        )
+        .await;
+        let mount::mountres3::Ok(mounted) =
+            mount::mountres3::unpack(&mut reply.as_slice()).unwrap().0
+        else {
+            panic!("mount refused");
+        };
+        let call = nfs_fh3 {
+            data: mounted.fhandle.0,
+        };
+
+        let args = ACCESS3args {
+            object: call,
+            access: ACCESS3_READ,
+        };
+        let program = (
+            nfs3::PROGRAM,
+            nfs3::VERSION,
+            NFS_PROGRAM::NFSPROC3_ACCESS as u32,
+        );
+        let reply = rpc_as(&mut client, 2, program, &args, first).await;
+        let (ACCESS3res::Ok(granted), _) = ACCESS3res::unpack(&mut reply.as_slice()).unwrap()
+        else {
+            panic!("the user that mounted the call was refused");
+        };
+        assert_eq!(granted.access, ACCESS3_READ);
+        let reply = rpc_as(&mut client, 3, program, &args, second).await;
+        let (ACCESS3res::Err((status, _)), _) = ACCESS3res::unpack(&mut reply.as_slice()).unwrap()
+        else {
+            panic!("another user's call was granted access");
+        };
+        assert_eq!(status, nfsstat3::NFS3ERR_ACCES);
+
+        nfs_server.abort();
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn mount_sharing_controls_access_and_tool_policy_identity() {
         use nfs3_server::vfs::NfsReadFileSystem;
         use std::os::unix::fs::PermissionsExt;
 
-        let uid = |name: &str| -> u32 {
-            let output = std::process::Command::new("/usr/bin/id")
-                .args(["-u", name])
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap()
-        };
+        let uid = user_uid;
         // SAFETY: geteuid takes no arguments.
         let owner = unsafe { libc::geteuid() };
         let first = uid("daemon");

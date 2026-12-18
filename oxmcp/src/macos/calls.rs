@@ -57,9 +57,7 @@ pub struct Calls {
 }
 
 impl Calls {
-    pub fn new(share_users: Option<ShareUsers>) -> Self {
-        // SAFETY: geteuid takes no arguments.
-        let owner_uid = unsafe { libc::geteuid() };
+    pub fn new(share_users: Option<ShareUsers>, owner_uid: u32) -> Self {
         Self {
             table: Mutex::new(Table {
                 sessions: HashMap::new(),
@@ -74,10 +72,12 @@ impl Calls {
     }
 
     pub fn authorize(&self, auth: &nfs3_server::nfs3_types::rpc::auth_unix) -> bool {
-        match &self.share_users {
-            Some(share) => share.authorize(auth.uid, auth.gid, &auth.gids),
-            None => auth.uid == self.owner_uid || auth.uid == 0,
-        }
+        auth.uid == self.owner_uid
+            || auth.uid == 0
+            || self
+                .share_users
+                .as_ref()
+                .is_some_and(|share| share.authorize(auth.uid, auth.gid, &auth.gids))
     }
 
     pub fn sharing(&self) -> bool {
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn close_acknowledges_only_issued_session_ids() {
-        let calls = Calls::new(None);
+        let calls = Calls::new(None, 501);
         let first = ACK_ID + 1;
         assert!(matches!(calls.close(first), Err(NFS3ERR_STALE)));
         let id = calls.open(OpenName { tool: 2, nonce: 0 }, 3).unwrap();

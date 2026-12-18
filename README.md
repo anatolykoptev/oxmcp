@@ -226,7 +226,7 @@ On macOS, repeat `--share-user USER` or `--share-group GROUP` immediately after 
 
 - **Read-only volume, filtered tools.** Nothing can be written through the mount. A tool can still change data on its server, so narrow the calls with `--allow-tool`, `--deny-tool` or `--policy-command`. `--read-only-tools` trusts the `readOnlyHint` that the server sets.
 - **Tokens need not touch the environment.** OxMCP sends a bearer token only over `https://` or to a loopback host. With `--bearer-token-file` or `--bearer-token-command` no environment variable holds it.
-- **Local mounts are yours alone.** FUSE does not set `allow_other`. The macOS NFS server listens on a private Unix socket in a `0700` directory and accepts only your UID or root. With virtio-fs, any process in the guest that can run the tools acts with the backend's credentials.
+- **Local mounts are yours alone by default.** FUSE does not set `allow_other`. The macOS NFS server listens on a private Unix socket in a `0700` directory and accepts only your UID or root, unless you add `--share-user` or `--share-group` ([macOS sharing](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#mounting)). With virtio-fs, any process in the guest that can run the tools acts with the backend's credentials.
 - **A mounted server is trusted.** A `stdio://` server runs with your user's privileges, and its descriptions and results reach your shell and agent unchanged.
 
 [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md) lists what is and is not confined.

@@ -6,7 +6,8 @@ use anyhow::bail;
 use anyhow::{Context, Result};
 
 /// The local users and groups a mount shares with, resolved at startup from
-/// `--share-user` and `--share-group`. The owner's uid is always included.
+/// `--share-user` and `--share-group`. They add to the mounting user and root,
+/// whom the adapter admits on its own.
 #[derive(Clone, Debug)]
 pub struct ShareUsers {
     users: BTreeSet<u32>,
@@ -21,10 +22,9 @@ pub struct Caller {
 }
 
 impl ShareUsers {
-    /// Whether `uid` is the owner, a shared user, root, or in a shared group.
+    /// Whether `uid` is a shared user or in a shared group.
     pub fn authorize(&self, uid: u32, gid: u32, gids: &[u32]) -> bool {
-        uid == 0
-            || self.users.contains(&uid)
+        self.users.contains(&uid)
             || self.groups.contains(&gid)
             || gids.iter().any(|gid| self.groups.contains(gid))
     }
@@ -32,13 +32,9 @@ impl ShareUsers {
 
 /// Resolve the mount-wide `--share-user` and `--share-group` lists.
 pub fn parse_share_users(users: &[String], groups: &[String]) -> Result<ShareUsers> {
-    let owner_uid = mount_owner_uid();
-    let mut allowed = resolve_users(users)?;
-    let groups = resolve_groups(groups)?;
-    allowed.insert(owner_uid);
     Ok(ShareUsers {
-        users: allowed,
-        groups,
+        users: resolve_users(users)?,
+        groups: resolve_groups(groups)?,
     })
 }
 
@@ -95,32 +91,20 @@ pub fn user_name(_uid: u32) -> Option<String> {
     None
 }
 
-#[cfg(unix)]
-fn mount_owner_uid() -> u32 {
-    nix::unistd::geteuid().as_raw()
-}
-
-#[cfg(not(unix))]
-fn mount_owner_uid() -> u32 {
-    0
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
-    fn shared_users_include_the_owner_and_exclude_others() {
-        let owner = mount_owner_uid();
+    fn shared_users_admit_only_those_listed() {
         let other = nix::unistd::User::from_name("daemon")
             .unwrap()
             .unwrap()
             .uid
             .as_raw();
         let share = parse_share_users(&[other.to_string()], &[]).unwrap();
-        assert!(share.authorize(owner, u32::MAX, &[]));
         assert!(share.authorize(other, u32::MAX, &[]));
-        assert!(!share.authorize(owner.saturating_add(1), u32::MAX, &[]));
+        assert!(!share.authorize(other.saturating_add(1), u32::MAX, &[]));
     }
 
     #[test]
