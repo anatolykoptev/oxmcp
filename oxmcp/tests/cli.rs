@@ -371,15 +371,38 @@ for _ in msgs:
 mod cleanup;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn relay_failure_retains_the_cause_and_any_termination_error() {
-    let failure = || anyhow::anyhow!("relay failed");
-    assert_eq!(
-        cleanup::relay_error(failure(), Ok(())).to_string(),
-        "relay failed"
-    );
-    let combined =
-        cleanup::relay_error(failure(), Err(std::io::Error::other("termination failed")));
-    assert_eq!(combined.root_cause().to_string(), "relay failed");
-    assert!(format!("{combined:#}").contains("termination failed"));
+#[tokio::test(flavor = "current_thread")]
+async fn relay_failure_retains_the_cause_and_any_termination_error() {
+    for closed in [false, true] {
+        for failed in [false, true] {
+            let relay = async {
+                if closed {
+                    tokio::task::yield_now().await;
+                }
+                anyhow::bail!("relay failed")
+            };
+            let mut killed = false;
+            let kill = async {
+                killed = true;
+                if failed {
+                    return Err(std::io::Error::other("termination failed"));
+                }
+                Ok(())
+            };
+            let error = cleanup::drain(
+                relay,
+                async {
+                    if !closed {
+                        std::future::pending::<()>().await
+                    }
+                },
+                kill,
+            )
+            .await
+            .unwrap_err();
+            assert!(killed);
+            assert_eq!(error.root_cause().to_string(), "relay failed");
+            assert_eq!(format!("{error:#}").contains("termination failed"), failed);
+        }
+    }
 }

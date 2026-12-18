@@ -2,7 +2,7 @@
 mod cleanup;
 
 use anyhow::{Context, Result, bail, ensure};
-use oxmcp_vfs::{SHUTDOWN_GRACE, matches_response_id};
+use oxmcp_vfs::matches_response_id;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -242,24 +242,10 @@ async fn relay(mut command: Command, digest: &str, reminder: &str) -> Result<Exi
         }
         Ok::<_, anyhow::Error>(())
     };
-    tokio::pin!(relay);
-    // One deadline covers draining queued requests, replies and process exit.
-    let drained = tokio::select! {
-        _ = eof => false,
-        result = &mut relay => {
-            if let Err(error) = result {
-                return Err(cleanup::relay_error(error, child.kill().await));
-            }
-            true
-        }
+    let Some(deadline) = cleanup::drain(relay, eof, child.kill()).await? else {
+        return Ok(ExitCode::FAILURE);
     };
-    let finish = async {
-        if !drained && let Err(error) = relay.await {
-            return Err(cleanup::relay_error(error, child.kill().await));
-        }
-        Ok::<_, anyhow::Error>(child.wait().await?)
-    };
-    let Ok(status) = tokio::time::timeout(SHUTDOWN_GRACE, finish).await else {
+    let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await else {
         child.kill().await?;
         return Ok(ExitCode::FAILURE);
     };
