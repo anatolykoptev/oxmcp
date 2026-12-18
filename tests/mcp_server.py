@@ -63,6 +63,19 @@ RESULTS = {
         ],
     },
     "large": {"content": [{"type": "text", "text": "x" * 65536}]},
+    "error_text": {
+        "isError": True,
+        "content": [{"type": "text", "text": "boom\nsecond"}],
+    },
+    "image_large": {
+        "content": [
+            {
+                "type": "image",
+                "data": base64.b64encode(bytes(range(256)) * 16).decode(),
+                "mimeType": "image/png",
+            }
+        ],
+    },
 }
 CAPS = {
     "resources": {},
@@ -105,11 +118,12 @@ def skill(uri, files):
 def dispatch(method, params):
     if "--empty-lists" in sys.argv and method in {"resources/list", "tools/list", "skills/list"}:
         return {**CACHE, method.split("/")[0]: []}
+    guide = {"instructions": flag_value("--instructions")} if "--instructions" in sys.argv else {}
     if method == "server/discover":
         if "--legacy" in sys.argv:
             raise KeyError(method)
         versions = flag_value("--discover-supports").split(",") if "--discover-supports" in sys.argv else ["2026-07-28"]
-        return {**CACHE, "supportedVersions": versions, "capabilities": CAPS}
+        return {**CACHE, "supportedVersions": versions, "capabilities": CAPS, **guide}
     if method == "initialize":
         version = "2025-11-25"
         if "--protocol-ceiling" in sys.argv:
@@ -119,6 +133,7 @@ def dispatch(method, params):
             "protocolVersion": version,
             "capabilities": CAPS,
             "serverInfo": {"name": "fixture", "version": "1"},
+            **guide,
         }
     if method == "resources/list":
         if not params.get("cursor"):
@@ -205,6 +220,8 @@ def dispatch(method, params):
             if not params.get("cursor")
             else ["bad/tool", "lookup", "fail", "rpc_error", "result_format"]
         )
+        if "--guide-collision" in sys.argv:
+            names.append("oxmcp_guide")
         if FIXTURE_NAME and params.get("cursor"):
             names.append(f"{FIXTURE_NAME}_only")
         result = {

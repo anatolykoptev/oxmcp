@@ -146,6 +146,7 @@ impl Calls {
             return self.wait(&session).await.map(|()| ACK_ID);
         }
 
+        let extended = matches!(command, Command::RunExt(_));
         let mut state = session.state.lock().unwrap();
         if state.closed {
             return Err(NFS3ERR_STALE);
@@ -158,7 +159,7 @@ impl Calls {
                     .map_err(protocol_error)?;
                 Ok(ACK_ID)
             }
-            Command::Run(chunks) => {
+            Command::Run(chunks) | Command::RunExt(chunks) => {
                 // Skip slot allocation for a retransmission of an already sealed call.
                 if state.cancel.is_some() || state.call.packet().is_some() {
                     state
@@ -187,7 +188,8 @@ impl Calls {
                 let budget = self.budget.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let packet = invoke(vfs, view, session.ino, input, budget, cancelled).await;
+                    let packet =
+                        invoke(vfs, view, session.ino, input, budget, cancelled, extended).await;
                     let mut state = session.state.lock().unwrap();
                     state.cancel.take();
                     if !state.closed {
@@ -276,6 +278,7 @@ async fn invoke(
     input: Arguments,
     budget: ByteBudget,
     mut cancelled: oneshot::Receiver<()>,
+    extended: bool,
 ) -> Packet {
     let parse_budget = budget.clone();
     let ParsedArguments {
@@ -308,7 +311,7 @@ async fn invoke(
     vfs.release(ino, fh);
     result.map_or_else(
         |_| Packet::error(UNAVAILABLE),
-        |(writer, status)| writer.finish(status),
+        |(writer, status)| writer.finish(status, extended),
     )
 }
 

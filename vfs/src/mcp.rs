@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -82,6 +82,43 @@ struct Page {
 pub(crate) struct Recording {
     capabilities: Capabilities,
     pages: Vec<Page>,
+}
+
+/// The identity of a recording's contents.
+pub(crate) type RecordingDigest = [u8; 32];
+
+impl Recording {
+    /// Equal for recordings with the same entries, whatever order concurrent listings
+    /// recorded their pages in and however the server cut them into pages: the pagination
+    /// cursors are transport, not catalog.
+    pub(crate) fn digest(&self) -> RecordingDigest {
+        let mut pages: Vec<_> = self
+            .pages
+            .iter()
+            .map(|page| {
+                let entries: Vec<&Value> = page
+                    .answers
+                    .iter()
+                    .flat_map(|answer| match answer.as_object() {
+                        Some(fields) => fields
+                            .iter()
+                            .filter(|(name, _)| *name != "nextCursor")
+                            .flat_map(|(_, field)| match field {
+                                Value::Array(items) => items.iter().collect(),
+                                other => vec![other],
+                            })
+                            .collect(),
+                        None => vec![answer],
+                    })
+                    .collect();
+                (&page.method, &page.directory, entries)
+            })
+            .collect();
+        pages.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let bytes = serde_json::to_vec(&(&self.capabilities, pages))
+            .expect("a recording of JSON values serializes");
+        Sha256::digest(bytes).into()
+    }
 }
 
 /// Where a catalog's answers come from: a live session recording each answer
@@ -222,35 +259,41 @@ impl ClientHandler for Cache {
     }
 }
 
-/// Follow resource changes without walking the catalog or delaying file reads.
-pub(crate) fn watch_resources(service: &Session) {
+/// Follow resource changes without walking the catalog or delaying file reads. The returned
+/// handles end the watchers, which otherwise run until the transport closes.
+pub(crate) fn watch_resources(service: &Session) -> Vec<AbortHandle> {
     let client = service.peer();
     let Some(info) = client.peer_info() else {
-        return;
+        return Vec::new();
     };
     let Some(resources) = &info.capabilities.resources else {
-        return;
+        return Vec::new();
     };
     let client = client.clone();
     let cache = service.service().clone();
+    let mut watchers = Vec::new();
     if info.protocol_version == ProtocolVersion::V_2026_07_28 {
         if resources.list_changed == Some(true) {
             let (keepalive, stop) = oneshot::channel();
             let client = client.clone();
             let cache = cache.clone();
-            tokio::spawn(async move {
-                let _keepalive = keepalive;
-                watch_stream(client, cache, None, stop).await;
-            });
+            watchers.push(
+                tokio::spawn(async move {
+                    let _keepalive = keepalive;
+                    watch_stream(client, cache, None, stop).await;
+                })
+                .abort_handle(),
+            );
         }
         if resources.subscribe == Some(true) {
             let reads = cache.track_reads();
-            tokio::spawn(watch_modern(client, cache, reads));
+            watchers.push(tokio::spawn(watch_modern(client, cache, reads)).abort_handle());
         }
     } else if resources.subscribe == Some(true) {
         let reads = cache.track_reads();
-        tokio::spawn(watch_legacy(client, cache, reads));
+        watchers.push(tokio::spawn(watch_legacy(client, cache, reads)).abort_handle());
     }
+    watchers
 }
 
 async fn recent_reads(client: &Client, reads: &mut ReadInterests) -> Option<VecDeque<Arc<str>>> {
@@ -514,17 +557,34 @@ pub(crate) async fn connect(
     // (stream broke after dispatch) is failed, never replayed: a side-effecting tool call must not
     // run twice. vfs/tests/session_recovery.rs proves both.
     config.reinit_on_expired_session = true;
-    let transport = StreamableHttpClientTransport::with_client(
-        crate::http::BoundedHttpClient::new(token_source)?,
-        config,
-    );
+    let client = crate::http::BoundedHttpClient::new(token_source)?;
+    let refused = client.refusal();
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     // The HTTP worker switches to legacy stream and session handling even when
     // initialize is rejected. Another discover cannot reset that worker state.
-    let session = connect_with_lifecycle(transport, false).await?;
+    let session = connect_with_lifecycle(transport, false)
+        .await
+        .map_err(|error| {
+            if refused.load(std::sync::atomic::Ordering::Relaxed) {
+                error.context(ConnectionRefused)
+            } else {
+                error
+            }
+        })?;
     Ok(Connected {
         session,
         guard: crate::stdio::IdleGuard::default(),
     })
+}
+
+/// A connect that failed because nothing listens at the server's address.
+#[derive(Debug)]
+pub(crate) struct ConnectionRefused;
+
+impl std::fmt::Display for ConnectionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connection refused")
+    }
 }
 
 async fn connect_with_lifecycle<T: Transport<RoleClient> + 'static>(
@@ -722,6 +782,25 @@ impl<T> Drop for StartupTransport<T> {
                 std::mem::take(&mut self.replies),
             ));
         }
+    }
+}
+
+/// True for 64 lowercase hexadecimal characters.
+pub fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// Match a response ID using the same compatibility rule as the MCP transport.
+pub fn matches_response_id(expected: &Value, received: &Value) -> bool {
+    match (
+        serde_json::from_value(expected.clone()),
+        serde_json::from_value(received.clone()),
+    ) {
+        (Ok(a), Ok(b)) => matches_request_id(&a, &b),
+        _ => false,
     }
 }
 
@@ -1085,13 +1164,7 @@ impl<'a> SkillManifests<'a> {
                             .strip_prefix("sha256:")
                             .context("missing sha256 digest")?;
                         let size = file["size"].as_u64().context("missing skill file size")?;
-                        ensure!(
-                            hash.len() == 64
-                                && hash
-                                    .bytes()
-                                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-                            "invalid skill digest"
-                        );
+                        ensure!(is_sha256_hex(hash), "invalid skill digest");
                         result.register(
                             file_uri,
                             windows_root,
@@ -1535,7 +1608,7 @@ pub(crate) async fn call<W: Write + Send + 'static>(
         {
             serde_json::to_writer(&mut writer, &text.text).map(|()| ToolStatus::Text)
         } else {
-            serde_json::to_writer(&mut writer, &result.content).map(|()| ToolStatus::Json)
+            serde_json::to_writer(&mut writer, &result.content).map(|()| ToolStatus::Content)
         };
         (writer, status)
     })
@@ -1693,7 +1766,7 @@ mod tests {
                 call(client, "tool", Map::new(), deadline, None, None, Vec::new())
                     .await
                     .unwrap();
-            assert_eq!(status.unwrap(), ToolStatus::Json);
+            assert_eq!(status.unwrap(), ToolStatus::Content);
             assert_eq!(bytes, b"[]");
         }
         let meta = call_tool(client, "tool", Map::new(), deadline, None, None)
@@ -1706,6 +1779,47 @@ mod tests {
             call_tool(client, "tool", Map::new(), deadline, None, None).await,
             Err(ServiceError::UnexpectedResponse)
         ));
+        service.cancel().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_and_structured_arrays_with_equal_bytes_have_different_statuses() {
+        let (client, mut server) = startup_pair();
+        let block = json!({"type": "image", "mimeType": "image/png", "data": "AQI="});
+        let server = {
+            let block = block.clone();
+            tokio::spawn(async move {
+                let id = expect_request(&mut server, "server/discover").await;
+                reply(&mut server, id, discover_reply()).await;
+                for result in [
+                    json!({"content": [block]}),
+                    json!({"content": [], "structuredContent": [block]}),
+                    json!({"content": [{"type": "text", "text": "t"}], "isError": true}),
+                ] {
+                    let id = expect_request(&mut server, "tools/call").await;
+                    reply(&mut server, id, json!({"result": result})).await;
+                }
+                expect_disconnect(&mut server).await;
+            })
+        };
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        let client = service.peer();
+        let deadline = crate::DEFAULT_REQUEST_TIMEOUT;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (bytes, status) =
+                call(client, "tool", Map::new(), deadline, None, None, Vec::new())
+                    .await
+                    .unwrap();
+            seen.push((bytes, status.unwrap()));
+        }
+        for (index, status) in [(0, ToolStatus::Content), (1, ToolStatus::Json)] {
+            let printed: Value = serde_json::from_slice(&seen[index].0).unwrap();
+            assert_eq!(printed, json!([block]));
+            assert_eq!(seen[index].1, status);
+        }
+        assert_eq!(seen[2].1, ToolStatus::Error);
         service.cancel().await.unwrap();
         server.await.unwrap();
     }
