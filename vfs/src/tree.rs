@@ -813,16 +813,21 @@ pub(crate) struct Node {
     pub(crate) nlink: u32,
     pub(crate) server: usize,
     pub(crate) entry: Entry,
+    // In listing order: the first `sorted` are in name order, the rest are what grafts added.
     pub(crate) children: Vec<(String, u64)>,
+    sorted: u32,
 }
 
 impl Node {
     pub(crate) fn child(&self, name: &str) -> Option<u64> {
-        let index = self
-            .children
-            .binary_search_by(|(key, _)| key.as_str().cmp(name))
-            .ok()?;
-        Some(self.children[index].1)
+        let (sorted, added) = self.children.split_at(self.sorted as usize);
+        match sorted.binary_search_by(|(key, _)| key.as_str().cmp(name)) {
+            Ok(index) => Some(sorted[index].1),
+            Err(_) => added
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, ino)| *ino),
+        }
     }
 
     fn is_directory(&self) -> bool {
@@ -832,6 +837,7 @@ impl Node {
     fn sort_children(&mut self) {
         self.children
             .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        self.sorted = self.children.len() as u32;
     }
 }
 
@@ -1042,6 +1048,7 @@ impl Tree {
                 server: 0,
                 entry: Entry::default(),
                 children: Vec::new(),
+                sorted: 0,
             }],
             bytes,
             naming,
@@ -1068,6 +1075,7 @@ impl Tree {
             server: 0,
             entry,
             children: Vec::new(),
+            sorted: 0,
         });
         Ok(ino)
     }
@@ -1147,6 +1155,7 @@ impl Tree {
             entry,
             nlink: 1,
             children: Vec::new(),
+            sorted: 0,
         });
         Ok(ino)
     }
@@ -1339,7 +1348,6 @@ impl Tree {
                 let directory = &mut tree.nodes[(root - ROOT) as usize];
                 directory.nlink += node.nlink - 2;
                 directory.children.extend(node.children);
-                directory.sort_children();
                 continue;
             }
             node.parent = renumber(node.parent);
@@ -1354,14 +1362,15 @@ impl Tree {
                 };
                 let alias = match tree.nodes[0].child(namespace) {
                     Some(alias) => alias,
-                    None => {
-                        let alias = tree.add_node(ROOT, namespace.into(), Entry::default())?;
-                        tree.nodes[0].sort_children();
-                        alias
-                    }
+                    None => tree.add_node(ROOT, namespace.into(), Entry::default())?,
                 };
                 tree.alias_into(alias, origin, namespace, &label)?;
             }
+        }
+        // Readers hold offsets into the listings that were mounted, so those only grow at the
+        // end. A directory the graft made has no reader yet.
+        for node in &mut tree.nodes[self.nodes.len()..] {
+            node.sort_children();
         }
         if let (
             Some(search),
@@ -1405,7 +1414,6 @@ impl Tree {
                     }
                 }
             }
-            self.nodes[(parent - ROOT) as usize].sort_children();
         }
         Ok(())
     }
@@ -1902,9 +1910,24 @@ mod tests {
             lookup("resources/notes/b/only"),
             lookup("b/resources/notes/b/only")
         );
-        // Every name is found by a binary search, so every directory stays sorted.
-        for node in &new.nodes {
-            assert!(node.children.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        // A client that is part-way through a listing holds an offset into it: what was listed
+        // stays where it was, the new names follow, and every name is still found by lookup.
+        let mut appended = 0;
+        for (ino, node) in old.nodes.iter().enumerate() {
+            let grown = new.node(ino as u64 + ROOT).unwrap();
+            assert_eq!(
+                grown.children[..node.children.len()],
+                node.children[..],
+                "inode {ino}"
+            );
+            appended += grown.children.len() - node.children.len();
+        }
+        assert!(appended > 0);
+        for (ino, node) in new.nodes.iter().enumerate() {
+            for (name, child) in &node.children {
+                assert_eq!(node.child(name), Some(*child), "{name} in inode {ino}");
+            }
+            assert_eq!(node.child("~absent"), None, "inode {ino}");
         }
         let subdirectories = |tree: &Tree, ino| {
             tree.node(ino)
@@ -1960,7 +1983,11 @@ mod tests {
             .iter()
             .map(|(n, _)| n.as_str())
             .collect();
-        assert_eq!(names, ["resources", "search", "status", "tools"]);
+        assert_eq!(names, ["search", "status", "resources", "tools"]);
+        let root = new.node(ROOT).unwrap();
+        for (name, ino) in &root.children {
+            assert_eq!(root.child(name), Some(*ino), "{name}");
+        }
         assert_eq!(inode_at(&new, "status"), inode_at(&old, "status"));
         assert_eq!(inode_at(&new, "search"), inode_at(&old, "search"));
         assert_eq!(new.node(ROOT).unwrap().nlink, 4);

@@ -839,16 +839,30 @@ impl Revalidation {
         Ok(source.recording())
     }
 
-    // The file is replaced once, for every server that reads it: each of them first sets aside
-    // what the catalog takes in its own projection, and all of it is given back if one cannot,
-    // the write fails or the session was stopped. A file that already holds the fetched catalog
-    // is left alone, with the reservations as they are.
     async fn run(
         self: &Arc<Self>,
         client: &mcp::Client,
         stopped: &Arc<AtomicBool>,
     ) -> Result<CatalogState> {
         let recording = self.fetch(client).await?;
+        let fresh = recording.digest();
+        self.publish(recording, stopped).await?;
+        Ok(if *self.mounted.lock().unwrap() == Some(fresh) {
+            CatalogState::Current
+        } else {
+            CatalogState::Changed
+        })
+    }
+
+    // The file is replaced once, for every server that reads it: each of them first sets aside
+    // what the catalog takes in its own projection, and all of it is given back if one cannot,
+    // the write fails or the session was stopped. A file that already holds the catalog is left
+    // alone, with the reservations as they are.
+    async fn publish(
+        self: &Arc<Self>,
+        recording: mcp::Recording,
+        stopped: &Arc<AtomicBool>,
+    ) -> Result<()> {
         let fresh = recording.digest();
         let guard = Arc::clone(&self.file.publishing).lock_owned().await;
         let (dir, key) = (self.cache.dir.clone(), self.cache.key.clone());
@@ -878,11 +892,7 @@ impl Revalidation {
             })
             .await??;
         }
-        Ok(if *self.mounted.lock().unwrap() == Some(fresh) {
-            CatalogState::Current
-        } else {
-            CatalogState::Changed
-        })
+        Ok(())
     }
 }
 
@@ -1179,7 +1189,6 @@ async fn start_server(
     let retry = retry_paths.filter(|_| initial.is_err()).map(|paths| Retry {
         connector: Arc::clone(&connector),
         paths,
-        cache,
         revalidation: revalidation.clone(),
         access: Arc::default(),
     });
@@ -1206,7 +1215,6 @@ fn store_recording(cache: Option<&Cache>, label: &str, recording: &mcp::Recordin
 pub(crate) struct Retry {
     connector: Arc<Connector>,
     paths: tree::Paths,
-    cache: Option<Cache>,
     revalidation: Option<Arc<Revalidation>>,
     pub(crate) access: Arc<Access>,
 }
@@ -1246,8 +1254,13 @@ async fn rediscover(
         Ok(()) => {
             if let Some(revalidation) = &retry.revalidation {
                 *revalidation.mounted.lock().unwrap() = Some(recording.digest());
+                // Shutdown waits for this attempt, so nothing stops the write part-way.
+                if let Err(error) = revalidation.publish(recording, &Arc::default()).await {
+                    report(format_args!(
+                        "catalog cache: could not store the recording for {label}: {error:#}"
+                    ));
+                }
             }
-            store_recording(retry.cache.as_ref(), &label, &recording);
             report(format_args!("{label}: discovery succeeded after a retry"));
             Attempt::Done
         }
@@ -2964,6 +2977,72 @@ mod tests {
             assert_eq!(bytes.remaining(), bytes_left);
             assert_eq!(retry.paths.reservation().remaining_nodes(), nodes_left);
         }
+    }
+
+    // Mutation: write the recording with `store_recording` in `rediscover` -> this goes RED.
+    #[tokio::test]
+    async fn a_retried_server_sets_aside_the_share_of_every_server_that_reads_its_cache_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("fail");
+        std::fs::write(&marker, b"").unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let script = "if [ -e \"$1\" ]; then exit 1; fi; exec python3 \"$2\" --modern";
+        let mut args: Vec<OsString> = [OsStr::new("--cache-dir"), dir.path().as_os_str()]
+            .map(Into::into)
+            .into();
+        args.push("/mount".into());
+        for name in ["a", "b"] {
+            args.extend(
+                [
+                    "--server",
+                    name,
+                    "stdio://",
+                    "--command",
+                    "sh",
+                    "-c",
+                    script,
+                    "sh",
+                ]
+                .map(OsString::from),
+            );
+            args.extend([marker.as_os_str(), fixture.as_os_str()].map(OsString::from));
+        }
+        let tools = ToolForm::bash("oxmcp-tool");
+        let (_cancel, cancelled) = watch::channel(());
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let mut retries = Vec::new();
+        for (server, paths) in servers
+            .into_iter()
+            .zip(tree::Paths::for_mount(2, true).unwrap())
+        {
+            let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+                .await
+                .unwrap();
+            retries.push(started.retry.expect("a failed server has a retry"));
+        }
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let options = crate::MountOptions::posix("oxmcp-tool");
+        let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        std::fs::remove_file(&marker).unwrap();
+
+        let mut cancelled = cancelled.clone();
+        let attempt = rediscover(
+            &retries[0],
+            0,
+            &Arc::downgrade(&vfs),
+            &tools,
+            &mut cancelled,
+        )
+        .await;
+        assert!(matches!(attempt, Attempt::Done));
+        let first = retries[0].revalidation.as_ref().unwrap();
+        assert!(recorded(first));
+        let share = retries[0]
+            .paths
+            .taken()
+            .expect("the retried server's share");
+        assert_eq!(retries[1].paths.taken(), Some(share));
+        sessions.shutdown().await.unwrap();
     }
 
     // Mutation: drop the `replayed.release()` call in `start_server` -> this goes RED.

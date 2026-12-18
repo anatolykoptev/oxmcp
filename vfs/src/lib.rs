@@ -1337,15 +1337,67 @@ mod tests {
         .collect()
     }
 
-    async fn next_view(changes: &mut watch::Receiver<Arc<View>>, number: u64) -> Arc<View> {
-        tokio::time::timeout(
+    // Starts the HTTP fixture and returns it with the port it prints. A fixture that exits,
+    // stays silent or prints anything else fails here and says what became of it, instead of
+    // showing up later as a retry that never succeeds.
+    async fn spawn_http_fixture(args: &[&OsStr]) -> (tokio::process::Child, u16) {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut server = tokio::process::Command::new("python3")
+            .arg(fixture)
+            .arg("--http")
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("python3 starts");
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let first = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await;
+        let Ok(Ok(Some(line))) = first else {
+            let state = match tokio::time::timeout(Duration::from_secs(1), server.wait()).await {
+                Ok(Ok(status)) => format!("exited with {status}"),
+                Ok(Err(error)) => format!("could not be inspected: {error}"),
+                Err(_) => "is still running".to_owned(),
+            };
+            match first {
+                Err(_) => panic!("the HTTP fixture printed no port within 10s and {state}"),
+                Ok(Err(error)) => panic!("reading the HTTP fixture's output failed: {error}"),
+                Ok(_) => panic!("the HTTP fixture closed its output before a port and {state}"),
+            }
+        };
+        let port = line
+            .parse()
+            .unwrap_or_else(|_| panic!("the HTTP fixture's first line is not a port: {line:?}"));
+        (server, port)
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "closed its output before a port and exited with exit status: 1")]
+    async fn a_fixture_that_exits_before_its_port_fails_at_once_and_says_so() {
+        spawn_http_fixture(&[OsStr::new("--port"), OsStr::new("not-a-port")]).await;
+    }
+
+    async fn next_view(
+        vfs: &Vfs,
+        changes: &mut watch::Receiver<Arc<View>>,
+        number: u64,
+    ) -> Arc<View> {
+        let waited = tokio::time::timeout(
             Duration::from_secs(30),
             changes.wait_for(|view| view.number() == number),
         )
-        .await
-        .expect("the retry must install a catalog")
-        .unwrap()
-        .clone()
+        .await;
+        let Ok(view) = waited else {
+            let view = vfs.view();
+            let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+            let text = String::from_utf8_lossy(&read_all(vfs, status).await).into_owned();
+            panic!(
+                "the retry must install catalog {number}; the mount is at {} and its status reads:\n{text}",
+                view.number()
+            );
+        };
+        view.unwrap().clone()
     }
 
     async fn call(vfs: &Vfs, view: &View, tool: u64) -> ToolOutput {
@@ -1386,22 +1438,9 @@ mod tests {
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
-        let mut http = tokio::process::Command::new("python3");
-        let mut http = http
-            .arg(&fixture)
-            .args(["--http", "--port", &port.to_string()])
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut ready = tokio::io::BufReader::new(http.stdout.take().unwrap());
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::io::AsyncBufReadExt::read_line(&mut ready, &mut String::new()),
-        )
-        .await
-        .expect("the HTTP fixture reports its port")
-        .unwrap();
+        let (_http, reported) =
+            spawn_http_fixture(&[OsStr::new("--port"), OsStr::new(&port.to_string())]).await;
+        assert_eq!(reported, port);
         let mut changes = vfs.watch_view();
         let view = vfs.view();
         assert_eq!(view.number(), 0);
@@ -1425,7 +1464,7 @@ mod tests {
         assert!(!access.touched());
         let down = vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap();
         assert!(access.touched());
-        let view = next_view(&mut changes, 1).await;
+        let view = next_view(&vfs, &mut changes, 1).await;
         assert!(vfs.attr(&view, ROOT, None).unwrap().modified > down.modified);
         assert_eq!(
             vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap().ino,
@@ -1476,6 +1515,8 @@ mod tests {
         for row in &rows {
             assert_eq!((row[1], row[3]), ("ready", ""), "{after}");
         }
+        // The retry writes the cache after it installs the catalog, and shutdown waits for it.
+        sessions.shutdown().await.unwrap();
         let stored = std::fs::read_dir(cache.path())
             .unwrap()
             .filter(|entry| {
@@ -1488,7 +1529,6 @@ mod tests {
             })
             .count();
         assert_eq!(stored, 2, "the retried catalog is cached like a first one");
-        sessions.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1504,9 +1544,23 @@ mod tests {
         let mut changes = vfs.watch_view();
         let view = vfs.view();
         assert_eq!(listing(&view, ROOT), [".", "..", "search", "status"]);
+        // A client reads the first page of the listing before the catalog arrives.
+        let first_page = view.readdir(ROOT, 0).unwrap().take(3).last().unwrap();
+        assert_eq!((first_page.name, first_page.next_offset), ("search", 3));
         let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
         let search = vfs.lookup(&view, ROOT, OsStr::new("search")).unwrap();
-        let view = next_view(&mut changes, 1).await;
+        let view = next_view(&vfs, &mut changes, 1).await;
+        // It asks for the rest with the offset it was given: nothing it saw repeats or is lost.
+        let rest: Vec<_> = view
+            .readdir(ROOT, first_page.next_offset)
+            .unwrap()
+            .map(|entry| (entry.name.to_owned(), entry.next_offset))
+            .collect();
+        let expected = [("status", 4), ("resources", 5), ("skills", 6), ("tools", 7)];
+        assert_eq!(
+            rest,
+            expected.map(|(name, offset)| (name.to_owned(), offset))
+        );
         assert_eq!(
             vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino,
             status
@@ -1543,7 +1597,7 @@ mod tests {
             .expect("a failed server must not fail the mount");
         let mut changes = vfs.watch_view();
         vfs.attr(&vfs.view(), ROOT, None).unwrap();
-        next_view(&mut changes, 1).await;
+        next_view(&vfs, &mut changes, 1).await;
 
         live(&vfs).stop().await.unwrap();
         assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
@@ -2261,21 +2315,11 @@ mod tests {
     // in that file.
     #[cfg(unix)]
     async fn http_fixture(required: Option<&std::path::Path>) -> (tokio::process::Child, String) {
-        use tokio::io::{AsyncBufReadExt as _, BufReader};
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        let mut command = tokio::process::Command::new("python3");
-        command.arg(fixture).arg("--http");
+        let mut args = Vec::new();
         if let Some(required) = required {
-            command.arg("--require-token-file").arg(required);
+            args.extend([OsStr::new("--require-token-file"), required.as_os_str()]);
         }
-        let mut server = command
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
-        let port = lines.next_line().await.unwrap().expect("a port line");
+        let (server, port) = spawn_http_fixture(&args).await;
         (server, format!("http://127.0.0.1:{port}/mcp"))
     }
 
