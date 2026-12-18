@@ -305,7 +305,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         if response.status() != StatusCode::UNAUTHORIZED || self.token_source.is_none() {
             check_auth_challenge(&response, &secret)?;
         }
-        if let Some(error) = http_status_error(response.status(), response.headers()) {
+        if let Some(error) = http_status_error(response.status(), response.headers(), &secret) {
             return Err(error.into());
         }
         let response = response.error_for_status()?;
@@ -555,15 +555,20 @@ fn check_auth_challenge(response: &Response, secret: &Secret) -> Result<(), Http
 }
 
 // The SDK client types a 429 or 5xx on the SSE open as `HttpStatusError`, with the first
-// `Retry-After` value when it is UTF-8, so the SSE worker can pace its reconnect. This is the
+// `Retry-After` value unless it reflects a credential or is not UTF-8, so the SSE worker can pace its reconnect. This is the
 // SDK's private `http_status_error`; `HttpStatusError::new` drops a value over 128 bytes.
-fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
+fn http_status_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    secret: &Secret,
+) -> Option<HttpStatusError> {
     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
         return None;
     }
     let retry_after = headers
         .get(RETRY_AFTER)
         .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .filter(|value| matches!(redact(value, secret), Cow::Borrowed(_)))
         .map(str::to_owned);
     Some(HttpStatusError::new(status.as_u16(), retry_after))
 }
@@ -739,6 +744,11 @@ mod tests {
     async fn an_sse_open_types_429_and_5xx_with_the_retry_after() {
         let long = "9".repeat(129);
         let cases = [
+            (
+                "503 Service Unavailable",
+                Some("echo-synthetic"),
+                Some((503, None)),
+            ),
             ("429 Too Many Requests", Some("17"), Some((429, Some("17")))),
             ("503 Service Unavailable", None, Some((503, None))),
             (
