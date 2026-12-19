@@ -34,6 +34,36 @@ target/release/oxmcp unmount "$pid"
 
 Tools are the Linux Bash scripts. `oxmcp-tool` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, a command-line coding tool ran them inside its sandbox, which denied network access. The macOS NFS client reads a file only up to its reported size, so OxMCP reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. The timeouts and limits of those fetches are in [Files and sizes](#files-and-sizes). Names are case-sensitive and extended attributes are unavailable. The sections below describe the macOS design, limits and tool calls.
 
+## Manage stateless local servers
+
+A client that already uses named HTTP tools can connect to OxMCP on IPv4
+loopback. The `local` command manages the stdio programs itself. Each named
+server has one supervisor across clients. The filesystem remains a separate
+consumer with its own tool filters.
+
+```sh
+oxmcp local 8770 /absolute/path/to/token-helper /absolute/path/to/private-cache \
+  --idle-timeout 60 --server docs --command /absolute/path/to/docs-server
+```
+
+Use a private cache directory owned by the current user with mode `0700`.
+The helper prints the bearer token for the local listener at startup. Restart
+the listener after credential rotation. Configure the client to request
+`http://127.0.0.1:8770/servers/docs/mcp` with that credential from its secret
+store. The transport accepts direct client POST requests with no browser
+origin. It does not open a browser endpoint or a remote listener.
+
+Use this only for trusted, stateless, tools-only commands. All authenticated
+clients of a listener share the same access to all its tools, including
+writes. Do not use it for per-client state or servers requiring server-initiated
+requests, subscriptions, nonempty prompts or resources. No shared group or
+automatic tool bundling is involved.
+
+The first discovery of each server populates its catalog. Cached discovery
+does not launch the program. After a restart or idle stop, the first call
+checks the selected definition against the live server. A changed definition
+requires fresh discovery. A timeout never causes automatic redispatch.
+
 ## Share a read-only group across local MCP clients
 
 Use `oxmcp shared` when several trusted clients on one Mac need the same independent reads. One foreground process owns the catalog and upstream connections. Each MCP client starts a small `oxmcp connect` process over stdio. The socket path must be absolute, unused and inside a directory you own with mode 0700. Both ends check the peer's user ID. The socket has mode 0600.

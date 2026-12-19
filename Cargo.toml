@@ -14,6 +14,10 @@ keywords = ["mcp", "filesystem", "fuse", "nfs", "agents"]
 categories = ["command-line-utilities", "filesystem"]
 
 [workspace.dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+subtle = "2.6.1"
 anyhow = "1"
 base64 = "0.22"
 bytes = "1.9"

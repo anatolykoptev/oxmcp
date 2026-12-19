@@ -1,5 +1,8 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+#[cfg(target_os = "macos")]
+pub(crate) mod local;
+
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -1927,6 +1930,42 @@ fn rfc3339(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn local_discovery_replays_both_pages_without_starting_the_backend() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            OsString::from("/usr/bin/env"),
+            OsString::from("python3"),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/mcp_server.py")
+                .into_os_string(),
+            OsString::from("--tools-only"),
+            OsString::from("--call-log"),
+            dir.path().join("calls").into_os_string(),
+        ];
+        let open = || local::LocalServer::new("books", &args, Duration::from_secs(60), dir.path());
+        let server = open().await.unwrap();
+        let first = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
+        assert_eq!(first["tools"].as_array().unwrap().len(), 6);
+        server.shutdown().await.unwrap();
+
+        let server = open().await.unwrap();
+        let tools = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
+        assert_eq!(tools, first);
+        assert_eq!(server.phase(), Phase::Stopped);
+        let args = json!({"name":"lookup","arguments":{"foo": 3}});
+        let reply = server.rpc("tools/call", &args).await.unwrap().unwrap();
+        assert_eq!(reply["structuredContent"]["foo"], 3);
+        assert_eq!(server.phase(), Phase::Running);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "lookup\n"
+        );
+        server.shutdown().await.unwrap();
+    }
 
     #[test]
     fn an_endpoint_credential_never_reaches_a_startup_error() {

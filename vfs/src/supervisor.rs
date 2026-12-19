@@ -685,6 +685,11 @@ pub(crate) struct Lease<L: Link> {
 }
 
 impl<L: Link> Lease<L> {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn weak_link(&self) -> std::sync::Weak<L> {
+        Arc::downgrade(&self.link)
+    }
+
     /// Waits until a call has finished on this connection and none is running, so background
     /// work runs behind the first call, not beside it. False if the connection was replaced
     /// first.

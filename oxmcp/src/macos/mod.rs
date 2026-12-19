@@ -1,6 +1,7 @@
 // Modified in OxMCP.
 mod calls;
 mod ids;
+mod local;
 mod nfs;
 mod shared;
 mod system;
@@ -29,6 +30,10 @@ oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] MOUNTPOINT --s
 oxmcp unmount PID
 oxmcp shared NAME [--select MEMBER POINTER]... SERVER/TOOL SERVER/TOOL... -- [OPTIONS] SOCKET --server NAME URI [OPTIONS]...
 oxmcp connect SOCKET
+oxmcp local PORT TOKEN_COMMAND CACHE_DIR --idle-timeout SECONDS --server NAME --command PROGRAM [ARGS...] ...
+
+local serves static tool catalogs on authenticated IPv4 loopback only. TOKEN_COMMAND prints
+the same bearer credential that existing clients obtain from their credential helpers.
 
 SOCKET is an absolute path in a private directory. Use one shared process per read-only trust boundary.
 MOUNTPOINT is an empty directory owned by the current user or a new directory inside an existing directory.
@@ -42,7 +47,7 @@ pub fn run() -> Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let help = |flag: &OsString| flag == "--help" || flag == "-h";
     if matches!(args.as_slice(), [flag] if help(flag))
-        || matches!(args.as_slice(), [op, flag] if (op == "mount" || op == "shared" || op == "connect") && help(flag))
+        || matches!(args.as_slice(), [op, flag] if (op == "mount" || op == "shared" || op == "local" || op == "connect") && help(flag))
     {
         writeln!(io::stdout().lock(), "{}", usage())?;
         return Ok(());
@@ -58,7 +63,10 @@ pub fn run() -> Result<()> {
     {
         return shared::connect(socket.as_ref());
     }
-    let mut builder = if args.first().is_some_and(|op| op == "shared") {
+    let mut builder = if args
+        .first()
+        .is_some_and(|op| op == "shared" || op == "local")
+    {
         tokio::runtime::Builder::new_current_thread()
     } else {
         tokio::runtime::Builder::new_multi_thread()
@@ -73,6 +81,7 @@ pub fn run() -> Result<()> {
                     .context("invalid mount process ID")?;
                 system::unmount_pid(pid).await
             }
+            [op, rest @ ..] if op == "local" => local::run(rest).await,
             [op, rest @ ..] if op == "shared" => shared::run(rest).await,
             [op, rest @ ..] if op == "mount" => mount(rest).await,
             _ => bail!("{}", usage()),
