@@ -2,6 +2,17 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.4.6](https://github.com/anatolykoptev/oxmcp/compare/v0.4.5...v0.4.6) (2026-12-19)
+
+
+### Added
+
+* **macos:** allow explicit users and groups on a shared mount ([#90](https://github.com/anatolykoptev/oxmcp/issues/90)) ([f4ea888](https://github.com/anatolykoptev/oxmcp/commit/f4ea888b444c730aa4287c80b28d43bd0d3552a5))
+* reuse connections, serve local tools on macOS and search saved results ([#107](https://github.com/anatolykoptev/oxmcp/issues/107)) ([bdebb93](https://github.com/anatolykoptev/oxmcp/commit/bdebb93776dde82c71fd60394c2fabadc36bc943))
+* **vfs:** bind cached catalogs to bearer credentials on Unix ([#101](https://github.com/anatolykoptev/oxmcp/issues/101)) ([dd3678e](https://github.com/anatolykoptev/oxmcp/commit/dd3678e59f33c7845e7f7993aa7816ab8bf6e3bc))
+* **vfs:** recover failed startup discovery without remounting ([#103](https://github.com/anatolykoptev/oxmcp/issues/103)) ([afbf205](https://github.com/anatolykoptev/oxmcp/commit/afbf205b0326c837d88bf004a72347d79c91f841))
+* **vfs:** stop idle stdio servers with --idle-timeout ([#100](https://github.com/anatolykoptev/oxmcp/issues/100)) ([3352fa2](https://github.com/anatolykoptev/oxmcp/commit/3352fa2eaf094f66451ae80e49ebd9a778d39d6a))
+
 ## [0.4.5](https://github.com/anatolykoptev/oxmcp/compare/v0.4.4...v0.4.5) (2026-12-18)
 
 
