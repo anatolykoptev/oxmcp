@@ -53,6 +53,10 @@ make preflight                 # fmt, clippy -D warnings, workspace tests, live 
 cargo test --manifest-path third_party/nfs3_server/Cargo.toml
 ```
 
+For changes to frame decoding or argument buffer growth, the [Kani workflow](.github/workflows/kani.yml) runs separately from `make preflight`. To reproduce it, install the Kani version pinned in that workflow, run `cargo kani setup`, then run `make kani`.
+
+The decoder proof covers arbitrary bytes from an empty input through one byte beyond a full frame. The buffer proof starts with a valid buffer and checks every possible incoming slice length against `MAX_TOOL_INPUT`. It checks the capacity calculation. Allocation and shared budget enforcement remain covered by the regular tests.
+
 On Windows, the workspace commands run the portable tests. The live WinFsp tests need a Windows machine with the prerequisites above and a free drive letter from `M:` to `Z:`:
 
 ```powershell

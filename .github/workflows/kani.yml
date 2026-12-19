@@ -9,6 +9,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'ioctl/Cargo.toml'
+      - 'ioctl/src/lib.rs'
       - 'ioctl/src/protocol.rs'
       - 'vfs/src/lib.rs'
 
