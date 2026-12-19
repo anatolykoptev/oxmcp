@@ -13,6 +13,8 @@ mod policy;
 mod recovery;
 mod search;
 mod session;
+#[cfg(target_os = "macos")]
+pub use session::local::{LocalServer, local_token};
 mod share;
 mod stdio;
 mod supervisor;

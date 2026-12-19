@@ -88,6 +88,16 @@ pub(crate) struct Recording {
 pub(crate) type RecordingDigest = [u8; 32];
 
 impl Recording {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn initialize(&self) -> Option<Value> {
+        self.pages
+            .iter()
+            .find(|p| p.method == "initialize")?
+            .answers
+            .first()
+            .cloned()
+    }
+
     /// Equal for recordings with the same entries, whatever order concurrent listings
     /// recorded their pages in and however the server cut them into pages: the pagination
     /// cursors are transport, not catalog.
@@ -167,7 +177,7 @@ impl Source {
         self.recording.lock().unwrap().capabilities.clone()
     }
 
-    fn record(&self, method: &str, directory: Option<&str>, answers: Vec<Value>) {
+    pub(crate) fn record(&self, method: &str, directory: Option<&str>, answers: Vec<Value>) {
         let mut recording = self.recording.lock().unwrap();
         match recording
             .pages
@@ -949,7 +959,7 @@ fn admit_page(
     Ok(next)
 }
 
-async fn list(
+pub(crate) async fn list(
     source: &Source,
     method: &str,
     field: &str,
@@ -1641,7 +1651,7 @@ pub(crate) fn write_call_error(
     serde_json::to_writer(writer, &json!({"error": {"message": error.to_string()}}))
 }
 
-async fn call_tool(
+pub(crate) async fn call_tool(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
