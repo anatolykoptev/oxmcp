@@ -7,6 +7,6 @@ lines.on('line', line => {
   else if (method === 'tools/list') result = {tools:[{name:'lookup', description:'Return arguments', inputSchema:{type:'object'}}]}
   else if (method === 'tools/call') result = {structuredContent:params.arguments, content:[{type:'text',text:JSON.stringify(params.arguments)}]}
   else if (method === 'ping') result = {}
-  else throw Error(method)
+  else { process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,error:{code:-32601,message:'Method not found'}})+'\n'); return }
   process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n')
 })
