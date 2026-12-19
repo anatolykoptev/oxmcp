@@ -1,4 +1,4 @@
-name: Verify macOS release candidate
+name: Check published OxMCP packages
 on:
   push:
     branches: [codex/oxmcp-release-smoke]
@@ -15,93 +15,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
-          ref: b5db6e8d6db73a4ddfc94d233905d8e238a57d16
+          ref: v0.4.7
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: 1.100.1
-      - name: Build and check the CLI with a synthetic stdio server
-        working-directory: candidate
+      - name: Verify all four release archives against the published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo build --locked -p oxmcp
-          python3 ../.github/scripts/validate-local.py target/debug/oxmcp node
-          python3 ../.github/scripts/validate-local.py target/debug/oxmcp python
-      - name: Exercise both helper generations on mounted files
-        working-directory: candidate
-        run: |
-          cargo build --locked -p oxmcp-tool
-          npm install --no-fund --no-audit --prefix "$RUNNER_TEMP/legacy" oxmcp@0.4.5
-          python3 ../.github/scripts/check-helper.py target/debug/oxmcp "$RUNNER_TEMP/legacy/node_modules/oxmcp/vendor/oxmcp-tool" target/debug/oxmcp-tool
-      - name: Verify delivered results with parentheses in the temporary directory
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/assets"
+          cd "$RUNNER_TEMP/assets"
+          gh release download v0.4.7 --repo "$GITHUB_REPOSITORY" --pattern 'oxmcp-0.4.7-*.tar.gz*'
+          for os in apple-darwin unknown-linux-gnu; do
+            for cpu in aarch64 x86_64; do
+              base="oxmcp-0.4.7-$cpu-$os"
+              shasum -a 256 -c "$base.tar.gz.sha256"
+              tar -tzf "$base.tar.gz" > "$base.files"
+              for name in oxmcp oxmcp-tool LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do
+                grep -Fxq "$base/$name" "$base.files"
+              done
+            done
+          done
+      - name: Verify npm install, both helper generations and local tools
         working-directory: candidate
         run: |
           set -euo pipefail
-          dir=$(mktemp -d)
-          mkdir "$dir/results (test)"
-          echo unrelated > "$dir/results"
-          TMPDIR="$dir/results (test)" cargo test --locked -p oxmcp-ioctl --lib -- mcp::tests:: session::tests::
-          grep -Fxq unrelated "$dir/results"
-          echo 'PASS: unrelated file preserved'
-      - name: Check assertion failures for selected regressions in a disposable checkout
-        if: success() || failure()
-        working-directory: candidate
-        run: python3 ../.github/scripts/test-controls.py
-  probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04-arm, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: b5db6e8d6db73a4ddfc94d233905d8e238a57d16
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: 1.100.1
-      - name: Compile the Windows adapter and run the helper unit tests
-        if: runner.os == 'Windows'
-        env:
-          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
-        run: |
-          cargo check --locked -p oxmcp --all-targets
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Confirm both existing defer tests detect regressions in their own code
-        if: runner.os == 'Linux'
-        run: |
-          set -eo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y fuse3 pkg-config libssl-dev
-          cases=(defer_serves_only_reviewed_instructions_without_forwarding_the_guide_call stubborn_server_is_stopped_after_client_eof)
-          cargo test --locked -p oxmcp --test cli -- "${cases[@]}" | tee "$RUNNER_TEMP/untouched"
-          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/untouched"
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path('oxmcp/src/defer.rs')
-          source = path.read_text()
-          assert source.count('"result":guide') == 1
-          assert 'cleanup::drain(' in source
-          path.write_text(source.replace('"result":guide','"result":{"content":[]}')
-                          .replace('return Ok(ExitCode::FAILURE);','return Ok(ExitCode::SUCCESS);'))
-          PY
-          if cargo test --locked -p oxmcp --test cli -- "${cases[@]}" | tee "$RUNNER_TEMP/mutated"; then exit 1; fi
-          for name in "${cases[@]}"; do
-            grep -F "$name ... FAILED" "$RUNNER_TEMP/mutated"
+          for version in 0.4.5 0.4.7; do
+            dest="$RUNNER_TEMP/$version"
+            npm install --no-audit --no-fund --prefix "$dest" "oxmcp@$version"
+            test "$("$dest/node_modules/.bin/oxmcp" --version)" = "$version"
+            echo "npm installed $version"
           done
-          grep -F '0 passed; 2 failed' "$RUNNER_TEMP/mutated"
-      - name: Check Windows arguments, names and device controls
-        if: runner.os == 'Windows'
-        env:
-          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
-        shell: bash
-        run: |
-          set -eo pipefail
-          cargo test --locked -p oxmcp-vfs --lib -- tool::args::tests:: tree::windows_tests:: | tee vfs.log
-          grep -F 'matches_shell_tool_options_and_values ... ok' vfs.log
-          grep -F 'supports_delimiter_positional_and_console_defaults ... ok' vfs.log
-          grep -F 'separates_usage_errors_from_helper_validation ... ok' vfs.log
-          grep -F 'windows_case_escaping_reserved_names_and_full_paths ... ok' vfs.log
-          cargo test --locked -p oxmcp-ioctl --lib -- windows::tests:: | tee ioctl.log
-          grep -E 'test result: ok\. [1-9][0-9]* passed' ioctl.log
+          old="$RUNNER_TEMP/0.4.5/node_modules/oxmcp/vendor"
+          new="$RUNNER_TEMP/0.4.7/node_modules/oxmcp/vendor"
+          python3 ../.github/scripts/validate-local.py "$new/oxmcp" node
+          python3 ../.github/scripts/validate-local.py "$new/oxmcp" python
+          python3 ../.github/scripts/check-helper.py "$new/oxmcp" "$old/oxmcp-tool" "$new/oxmcp-tool"
