@@ -13,6 +13,9 @@ repository = "https://github.com/anatolykoptev/oxmcp"
 keywords = ["mcp", "filesystem", "fuse", "nfs", "agents"]
 categories = ["command-line-utilities", "filesystem"]
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"
