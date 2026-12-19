@@ -3520,6 +3520,8 @@ mod tests {
             handles: Mutex::default(),
             open_budget: None,
             policy: None,
+            #[cfg(target_os = "macos")]
+            shared_group: false,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         }

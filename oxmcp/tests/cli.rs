@@ -1127,7 +1127,7 @@ mod local_http {
         let bare = local.token.as_str();
         let named = format!("localhost:{}", local.port);
         let named = named.as_str();
-        let cases: [(&str, Vec<(&str, &str)>, u16); 8] = [
+        let cases = [
             ("missing bearer", vec![("Host", host)], 401),
             (
                 "wrong bearer",
