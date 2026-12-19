@@ -59,7 +59,9 @@ writes. Do not use it for per-client state or servers requiring server-initiated
 requests, subscriptions, nonempty prompts or resources. No shared group or
 automatic tool bundling is involved.
 
-The first discovery of each server populates its catalog. Cached discovery
+When the cache is empty, request `tools/list` before the first call. An
+`initialize` request alone does not publish a catalog. A saved catalog
+allows direct calls after restarting the listener. Cached discovery
 does not launch the program. After a restart or idle stop, the first call
 checks the selected definition against the live server. A changed definition
 requires a fresh `tools/list`. Only that request saves the updated catalog,

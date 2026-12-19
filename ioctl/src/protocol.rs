@@ -473,8 +473,50 @@ fn text_only_error(result: &Value) -> Option<String> {
 #[derive(Debug, Default)]
 pub(crate) struct Saved(Vec<PathBuf>);
 
+// The response writer owns the final list, even when a group used worker threads.
+// Tests must never derive a path to delete by parsing a human-readable preview.
+#[cfg(test)]
+thread_local! {
+    static DELIVERED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn check_delivery<'a>(notice: &'a str, expected: &str) -> &'a str {
+    let (path, rest) = DELIVERED.with_borrow_mut(|paths| {
+        let (index, rest) = paths
+            .iter()
+            .enumerate()
+            .find_map(|(i, path)| {
+                let prefix = format!(
+                    "result saved to {} ({} bytes). ",
+                    path.display(),
+                    expected.len()
+                );
+                notice.strip_prefix(&prefix).map(|rest| (i, rest))
+            })
+            .expect("the reply must refer to a file delivered by this test");
+        (paths.swap_remove(index), rest)
+    });
+    assert!(path.symlink_metadata().unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    std::fs::remove_file(path).unwrap();
+    rest
+}
+
+#[cfg(test)]
+pub(crate) fn check_discard(notice: &str, bytes: usize) {
+    let (path, _) = notice
+        .strip_prefix("result saved to ")
+        .unwrap()
+        .split_once(&format!(" ({bytes} bytes). "))
+        .unwrap();
+    assert!(!Path::new(path).try_exists().unwrap());
+}
+
 impl Saved {
     pub(crate) fn keep(mut self) {
+        #[cfg(test)]
+        DELIVERED.with_borrow_mut(|paths| paths.extend(self.0.iter().cloned()));
         self.0.clear();
     }
 

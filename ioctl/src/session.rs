@@ -105,7 +105,7 @@ mod tests {
     use std::io::{self, Cursor};
 
     use super::*;
-    use crate::protocol::SPILL_BYTES;
+    use crate::protocol::{SPILL_BYTES, check_delivery, check_discard};
     use crate::{RUN_CONTENT, RUN_FAILED, RUN_SUCCEEDED};
 
     // The saved files stay, as they do once a response is delivered.
@@ -261,13 +261,7 @@ mod tests {
         let lines = session(b"{}\n", |_| Ok((big.clone().into_bytes(), RUN_SUCCEEDED)));
         let response: Value = serde_json::from_str(&lines[0]).unwrap();
         let notice = response["result"].as_str().unwrap();
-        let (path, _) = notice
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{big}\n"));
-        std::fs::remove_file(path).unwrap();
+        check_delivery(notice, &format!("{big}\n"));
 
         let error = format!(
             r#"{{"isError":true,"error":"{}"}}"#,
@@ -297,15 +291,7 @@ mod tests {
         let (found, json) = render_kept(&mut call, b"{}", terms("upstream timeout")).unwrap();
         assert!(!json);
         let found = String::from_utf8(found).unwrap();
-        let (path, rest) = found
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
-        std::fs::remove_file(path).unwrap();
-        let (size, passages) = rest.split_once(" bytes). ").unwrap();
-        assert_eq!(size, text.len().to_string());
+        let passages = check_delivery(&found, &text);
         assert_eq!(
             passages,
             "Matching passages (line ranges refer to the file):\n\
@@ -320,8 +306,7 @@ mod tests {
                 "{out}"
             );
             assert!(out.contains("\nPreview\n# S0"), "{out}");
-            let path = out.strip_prefix("result saved to ").unwrap();
-            std::fs::remove_file(path.split_once(" (").unwrap().0).unwrap();
+            check_delivery(&out, &text);
         }
 
         let mut small =
@@ -356,12 +341,7 @@ mod tests {
         run(call, Cursor::new(b"{}\n"), Failing(&mut attempted)).unwrap_err();
         let response: Value = serde_json::from_slice(&attempted).unwrap();
         let notice = response["result"].as_str().unwrap();
-        let (path, _) = notice
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap();
-        assert!(!std::path::Path::new(path).exists());
+        check_discard(notice, big.len() + 1);
     }
 
     #[test]

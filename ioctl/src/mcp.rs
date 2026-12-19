@@ -531,7 +531,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::protocol::SPILL_BYTES;
+    use crate::protocol::{SPILL_BYTES, check_delivery, check_discard};
     use crate::{RUN_FAILED, RUN_SUCCEEDED};
 
     fn serve(input: &[u8], call: impl FnMut(&[u8]) -> Result<(Vec<u8>, i32)>) -> Vec<Value> {
@@ -687,15 +687,7 @@ mod tests {
         let other = group.as_object_mut().unwrap().remove("other").unwrap();
         assert_eq!(other["isError"], false);
         let notice = other["text"].as_str().unwrap();
-        let (path, _) = notice
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap();
-        // Delivered replies must keep ownership of their saved files (`saved.absorb(members)`).
-        let saved = std::fs::read(path).expect("the delivered saved file exists");
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(saved, format!("{unselected}\n").into_bytes());
+        check_delivery(notice, &format!("{unselected}\n"));
         assert_eq!(
             group,
             json!({
@@ -745,12 +737,7 @@ mod tests {
         .unwrap_err();
         let reply: Value = serde_json::from_slice(&attempted).unwrap();
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-        let (path, _) = text
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap();
-        assert!(!std::path::Path::new(path).exists());
+        check_discard(text, big.len() + 1);
     }
 
     #[test]
@@ -910,14 +897,7 @@ mod tests {
         let hit = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(hit.contains("The ochre kestrel arrived."));
         assert!(hit.len() < SPILL_BYTES);
-        let path = hit
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap()
-            .0;
-        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
-        std::fs::remove_file(path).unwrap();
+        check_delivery(hit, &text);
 
         let bad = call_request(r#"{"url":"ok","oxmcp_search":17}"#);
         let missing = call_request("{}");
@@ -971,14 +951,7 @@ mod tests {
             .unwrap();
             let reply: Value = serde_json::from_slice(&output).unwrap();
             let notice = reply["result"]["content"][0]["text"].as_str().unwrap();
-            let path = notice
-                .strip_prefix("result saved to ")
-                .unwrap()
-                .split_once(" (")
-                .unwrap()
-                .0;
-            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
-            std::fs::remove_file(path).unwrap();
+            check_delivery(notice, &text);
             assert_eq!(notice.contains("8: Set `colour` to `green`"), sections);
             assert!(!notice.contains("blue"));
             assert_eq!(notice.contains("\nPreview\n"), !sections);
@@ -1022,14 +995,7 @@ mod tests {
             }
             assert!(result.len() < text.len() / 2);
             assert!(result.contains("let coral = lighthouse();"));
-            let path = result
-                .strip_prefix("result saved to ")
-                .unwrap()
-                .split_once(" (")
-                .unwrap()
-                .0;
-            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
-            std::fs::remove_file(path).unwrap();
+            check_delivery(result, &text);
         }
     }
 
@@ -1057,13 +1023,7 @@ mod tests {
         let reply: Value = serde_json::from_slice(&output).unwrap();
         let hit = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(hit.contains("coral lighthouse"));
-        let path = hit
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap()
-            .0;
-        std::fs::remove_file(path).unwrap();
+        check_delivery(hit, &text);
     }
 
     #[test]
@@ -1141,13 +1101,7 @@ mod tests {
         });
         let text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("oxmcp result-search -- FILE TERM..."));
-        let (path, _) = text
-            .strip_prefix("result saved to ")
-            .unwrap()
-            .split_once(" (")
-            .unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{big}\n"));
-        std::fs::remove_file(path).unwrap();
+        check_delivery(text, &format!("{big}\n"));
     }
 
     #[test]

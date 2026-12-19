@@ -24,9 +24,9 @@ pub async fn local_token(program: PathBuf) -> Result<zeroize::Zeroizing<String>>
 
 struct Catalog {
     info: Value,
-    tools: Value,
+    tools: Arc<Value>,
     // Keep the last offered definitions until tools/list publishes the replacement.
-    published: Option<Value>,
+    published: Option<Arc<Value>>,
     // A live probe is not publication. Only tools/list commits this recording.
     pending: Option<Arc<mcp::Recording>>,
     verified: Weak<Live>,
@@ -93,10 +93,11 @@ impl LocalServer {
             && let Some(info) = entry.recording.initialize()
             && let Ok(tools) = tools(&mcp::Source::replay(entry.recording)).await
         {
+            let tools = Arc::new(tools);
             catalog = Some(Catalog {
                 info,
+                published: Some(tools.clone()),
                 tools,
-                published: None,
                 pending: None,
                 verified: Weak::new(),
             });
@@ -140,15 +141,20 @@ impl LocalServer {
         }
         let info = serde_json::to_value(info)?;
         let source = mcp::Source::live(client.clone())?;
-        let tools = tools(&source).await?;
+        let tools = Arc::new(tools(&source).await?);
         source.record("initialize", None, vec![info.clone()]);
         let pending = previous
             .is_none_or(|old| old.pending.is_some() || old.info != info || old.tools != tools)
             .then(|| Arc::new(source.recording()));
+        let published = previous.and_then(|old| old.published.clone());
+        let tools = match &published {
+            Some(old) if *old == tools => Arc::clone(old),
+            _ => tools,
+        };
         Ok(Catalog {
             info,
             tools,
-            published: None,
+            published,
             pending,
             verified: link.weak_link(),
         })
@@ -175,8 +181,8 @@ impl LocalServer {
                 .await??;
                 catalog.pending = None;
             }
-            catalog.published = None;
-            catalog.tools.clone()
+            catalog.published = Some(catalog.tools.clone());
+            (*catalog.tools).clone()
         })
     }
 
@@ -191,6 +197,19 @@ impl LocalServer {
                 ));
             }
         };
+        // A cached publication authorizes direct calls. An empty cache or initialize
+        // alone never authorizes dispatch, including after a listener restart.
+        if self
+            .catalog
+            .lock()
+            .await
+            .as_ref()
+            .is_none_or(|old| old.published.is_none())
+        {
+            return Ok(Err(
+                json!({"code":-32602,"message":"Request tools/list before calling tools."}),
+            ));
+        }
         let link = self.supervisor.lease().await?;
         {
             let mut catalog = self.catalog.lock().await;
@@ -198,22 +217,16 @@ impl LocalServer {
                 .as_ref()
                 .is_some_and(|c| c.verified.ptr_eq(&link.weak_link()))
             {
-                let mut fresh = self.refresh(&link, catalog.as_ref()).await?;
-                if let Some(old) = catalog.take() {
-                    let published = old.published.unwrap_or(old.tools);
-                    if published != fresh.tools {
-                        fresh.published = Some(published);
-                    }
-                }
+                let fresh = self.refresh(&link, catalog.as_ref()).await?;
                 *catalog = Some(fresh);
             }
             let current = catalog.as_ref().context("missing local catalog")?;
-            let tool = definition(&current.tools, name);
-            if current
+            let published = current
                 .published
                 .as_ref()
-                .is_some_and(|old| definition(old, name) != tool)
-            {
+                .context("missing published catalog")?;
+            let tool = definition(&current.tools, name);
+            if !Arc::ptr_eq(published, &current.tools) && definition(published, name) != tool {
                 return Ok(Err(
                     json!({"code":-32602,"message":"Tool definition changed. Refresh tools/list."}),
                 ));

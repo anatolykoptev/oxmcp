@@ -2012,6 +2012,29 @@ mod tests {
             dir.path().join("calls").into_os_string(),
         ];
         let open = || local::LocalServer::new("books", &args, Duration::from_secs(60), dir.path());
+        let direct = json!({"name":"lookup","arguments":{"foo":3}});
+        let cold = open().await.unwrap();
+        for initialized in [false, true] {
+            if initialized {
+                cold.rpc("initialize", &json!({"protocolVersion":"2025-03-26"}))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let error = cold.rpc("tools/call", &direct).await.unwrap().unwrap_err();
+            assert_eq!(error["code"], -32602);
+            if !initialized {
+                assert_eq!(cold.phase(), Phase::Stopped);
+            }
+        }
+        cold.shutdown().await.unwrap();
+        let cold = open().await.unwrap();
+        let error = cold.rpc("tools/call", &direct).await.unwrap().unwrap_err();
+        assert_eq!(error["code"], -32602);
+        assert_eq!(cold.phase(), Phase::Stopped);
+        assert!(!dir.path().join("calls").exists());
+        cold.shutdown().await.unwrap();
+
         let server = open().await.unwrap();
         let first = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
         assert_eq!(first["tools"].as_array().unwrap().len(), 6);
@@ -2058,11 +2081,8 @@ mod tests {
         let updated = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
         assert_ne!(updated, first);
         server.shutdown().await.unwrap();
+        // A published snapshot is sufficient even without a list call on this listener.
         let server = open().await.unwrap();
-        assert_eq!(
-            server.rpc("tools/list", &json!({})).await.unwrap().unwrap(),
-            updated
-        );
         assert_eq!(server.phase(), Phase::Stopped);
         let reply = server.rpc("tools/call", &args).await.unwrap().unwrap();
         assert_eq!(reply["structuredContent"]["foo"], 3);
