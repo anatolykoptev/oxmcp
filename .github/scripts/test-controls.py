@@ -19,6 +19,8 @@ def reject(crate, names):
         assert f"::{name} ... FAILED" in r.stdout, name
         print("Control detected:", name)
 
+change("ioctl/src/mcp.rs", "saved.absorb(members);", "drop(members);")
+reject("oxmcp-ioctl", ["group_selects_before_spilling_and_preserves_errors_and_nulls"])
 change("ioctl/src/mcp.rs", '["query", "q",', '["alternate", "q",')
 change("ioctl/src/mcp.rs", "estimate <= MAX_TOOL_INPUT,", "estimate <= usize::MAX,")
 change("ioctl/src/protocol.rs", "self.counter.fetch_max(self.used, Ordering::Relaxed);", "self.counter.store(0, Ordering::Relaxed);")
@@ -58,5 +60,12 @@ def rejected(name, test):
     assert "test result: FAILED" in r.stdout and test + " ... FAILED" in r.stdout, r.stderr[-1100:]
     print("Control detected:", test)
 
-change("oxmcp/src/macos/local.rs", "!bool::from(self.token.as_bytes().ct_eq(bearer))", "false")
+change("oxmcp/src/macos/local.rs", "!bool::from(self.token.as_bytes().ct_eq(bearer))", "self.token.len() != bearer.len()")
 rejected("cli","rejected_requests_never_start_or_call_the_backend_and_a_valid_one_does")
+
+change("vfs/src/mcp.rs", "config.reinit_on_expired_session = !options.pin_session;", "config.reinit_on_expired_session = true;")
+name = "read_only_tools_recheck_the_session_before_dispatch_after_http_expiry"
+r = subprocess.run(["cargo","test","--locked","-p","oxmcp-vfs","--test","session_recovery","--",name],capture_output=True, text=True, timeout=360)
+print(r.stdout[-1100:])
+assert "test result: FAILED" in r.stdout and name + " ... FAILED" in r.stdout, r.stderr[-1100:]
+print("Control detected:", name)
