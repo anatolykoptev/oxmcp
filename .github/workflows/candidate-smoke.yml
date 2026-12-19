@@ -1,0 +1,30 @@
+name: Verify macOS release candidate
+on:
+  push:
+    branches: [codex/oxmcp-release-smoke]
+permissions:
+  contents: read
+jobs:
+  local:
+    runs-on: macos-26
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          ref: a12fa5575586f463c4f2fc28c8dd6e20b770b269
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+      - name: Build and check the CLI with a synthetic stdio server
+        working-directory: candidate
+        run: |
+          cargo build --locked -p oxmcp
+          python3 ../.github/scripts/validate-local.py target/debug/oxmcp
+      - name: Check assertion failures for selected regressions in a disposable checkout
+        working-directory: candidate
+        run: python3 ../.github/scripts/test-controls.py
