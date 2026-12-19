@@ -852,33 +852,40 @@ mod proofs {
         }
     }
 
+    fn time() -> Duration {
+        let seconds: u64 = kani::any();
+        let nanos: u32 = kani::any();
+        // Two timestamps and a subsecond carry must fit in a Duration.
+        kani::assume(seconds <= u64::MAX / 2 && nanos < 1_000_000_000);
+        Duration::new(seconds, nanos)
+    }
+
     #[kani::proof]
     fn idle_stop_requires_quiet_and_no_hold() {
         let held: usize = kani::any();
         let behind: usize = kani::any();
         kani::assume(behind <= held);
-        let since: u64 = kani::any();
-        let last_hold: u64 = kani::any();
-        let timeout: u64 = kani::any();
-        let now: u64 = kani::any();
+        let since = time();
+        let last_hold = time();
+        let timeout = time();
+        let now = time();
         let reason: Option<u8> = kani::any();
         let mut probed = false;
         let action = check_idle(
             held,
             behind,
-            Duration::from_nanos(since),
-            Duration::from_nanos(last_hold),
-            Duration::from_nanos(timeout),
-            || Duration::from_nanos(now),
+            since,
+            last_hold,
+            timeout,
+            || now,
             || {
                 probed = true;
                 reason
             },
         );
 
-        let after_release = u128::from(since) + u128::from(timeout);
-        let after_hold = u128::from(last_hold) + u128::from(timeout);
-        let due = u128::from(now) >= after_release && u128::from(now) >= after_hold;
+        let elapsed = |then| now.checked_sub(then).is_some_and(|age| age >= timeout);
+        let due = elapsed(since) && elapsed(last_hold);
         assert!(probed == (held == behind && due));
         assert!((action == IdleCheck::Expired) == (probed && reason.is_none()));
         if held != behind {
@@ -888,18 +895,15 @@ mod proofs {
             let IdleCheck::Until(deadline) = action else {
                 panic!("expected a deadline")
             };
-            assert!(deadline.as_nanos() == after_release.max(after_hold));
-            kani::cover!(
-                u128::from(now) >= after_release,
-                "a hold extended the deadline"
-            );
+            assert!(deadline.checked_sub(timeout) == Some(since.max(last_hold)));
+            kani::cover!(elapsed(since), "a hold extended the deadline");
         } else if let Some(hold) = reason {
             assert!(action == IdleCheck::Held(hold));
             kani::cover!(held == 0, "keep a held server");
         } else {
             kani::cover!(behind > 0, "only background waiters remain");
             kani::cover!(
-                held == 0 && u128::from(now) == after_release,
+                held == 0 && now.checked_sub(since) == Some(timeout),
                 "exact deadline"
             );
         }
