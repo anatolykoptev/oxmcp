@@ -37,7 +37,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 subtle.workspace = true
-nfs3_server = { package = "oxmcp-nfs3-server", path = "../third_party/nfs3_server", version = "0.11.2" }
+nfs3_server = { package = "oxmcp-nfs3-server", path = "../third_party/nfs3_server", version = "0.12.0" }
 oxmcp-ioctl.workspace = true
 oxmcp-vfs.workspace = true
 tokio = { workspace = true, features = ["signal"] }

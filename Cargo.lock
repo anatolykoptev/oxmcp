@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-nfs3-server"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "nfs3_types",
