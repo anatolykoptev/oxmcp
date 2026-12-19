@@ -19,31 +19,33 @@ jobs:
           cache: false
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
-          base: a3986e3cb709f54a065aa141257da4cc0040bfa5
-          head: b5db6e8d6db73a4ddfc94d233905d8e238a57d16
+          base: 7ed51b4f0133ed91f19059b33e9e39bddbd45e36
+          head: 22e4ad5a0294fcf4b5c4526c7c35fd7d9115e93a
           args: --agent codex
-          json-path: oxred-107.json
-  packages:
+          json-path: oxred-110.json
+  procfs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b5db6e8d6db73a4ddfc94d233905d8e238a57d16
+          ref: 22e4ad5a0294fcf4b5c4526c7c35fd7d9115e93a
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
-      - name: Inspect release contents
+      - name: Verify the ESRCH assertion against both versions of the test helper
         run: |
-          for pkg in oxmcp-vfs oxmcp-ioctl oxmcp-tool oxmcp; do
-            cargo package --locked --list -p "$pkg" > "$RUNNER_TEMP/$pkg.files"
-            wc -l "$RUNNER_TEMP/$pkg.files"
-          done
-          grep -Fx src/session/local.rs "$RUNNER_TEMP/oxmcp-vfs.files"
-          grep -Fx src/bm25.rs "$RUNNER_TEMP/oxmcp-ioctl.files"
-          grep -Fx src/session.rs "$RUNNER_TEMP/oxmcp-ioctl.files"
-          grep -Fx src/macos/local.rs "$RUNNER_TEMP/oxmcp.files"
-          grep -Fx src/result_search.rs "$RUNNER_TEMP/oxmcp.files"
-          cd npm
-          npm pack --ignore-scripts --dry-run
+          set -euo pipefail
+          check_state() {
+            cargo test --locked -p oxmcp-vfs --lib tests::a_proc_stat_gives_the_state_after_the_last_command_name_parenthesis -- --exact
+          }
+          check_state | tee "$RUNNER_TEMP/current.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/current.log"
+          sed -i '/Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return None,/d' vfs/src/lib.rs
+          if check_state > "$RUNNER_TEMP/reverted.log" 2>&1; then
+            echo "Reverting the helper should fail the assertion"
+            exit 1
+          fi
+          grep -F 'reading /proc/7/stat: No such process (os error 3)' "$RUNNER_TEMP/reverted.log"
+          grep -F '0 passed; 1 failed' "$RUNNER_TEMP/reverted.log"
