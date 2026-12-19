@@ -499,6 +499,13 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
 pub(crate) struct Connected {
     pub(crate) session: Session,
     pub(crate) guard: crate::stdio::IdleGuard,
+    pub(crate) expired: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[derive(Default)]
+pub(crate) struct TransportOptions {
+    pub(crate) idle_stop: bool,
+    pub(crate) pin_session: bool,
 }
 
 /// Connect to a URI or an explicitly supplied local stdio command.
@@ -508,7 +515,7 @@ pub(crate) async fn connect(
     auth: Option<crate::credential::Auth<'_>>,
     token_envs: &[String],
     ledger: Option<Arc<crate::credential::Ledger>>,
-    idle_stop: bool,
+    options: TransportOptions,
 ) -> Result<Connected> {
     if uri == "stdio://" {
         let (exe, args) = command
@@ -530,7 +537,7 @@ pub(crate) async fn connect(
         for name in token_envs {
             cmd.env_remove(name);
         }
-        let transport = StdioTransport::spawn(cmd, idle_stop)?;
+        let transport = StdioTransport::spawn(cmd, options.idle_stop)?;
         let guard = transport.idle_guard();
         #[cfg(any(windows, target_os = "macos"))]
         let session = {
@@ -543,7 +550,11 @@ pub(crate) async fn connect(
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let session = connect_with_lifecycle(transport, true).await?;
-        return Ok(Connected { session, guard });
+        return Ok(Connected {
+            session,
+            guard,
+            expired: None,
+        });
     }
     ensure!(command.is_empty(), "-- PROGRAM is only valid for stdio://");
     let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned())
@@ -568,8 +579,11 @@ pub(crate) async fn connect(
     // `initialize`: a restarted stateful server is reached again. A POST whose response was lost
     // (stream broke after dispatch) is failed, never replayed: a side-effecting tool call must not
     // run twice. vfs/tests/session_recovery.rs proves both.
-    config.reinit_on_expired_session = true;
-    let client = crate::http::BoundedHttpClient::new(token_source)?.with_ledger(ledger);
+    // Pinned definitions belong to one session. Do not let the SDK replay a POST
+    // under a new identity. The next lease reconnects and rechecks the catalog.
+    config.reinit_on_expired_session = !options.pin_session;
+    let mut client = crate::http::BoundedHttpClient::new(token_source)?.with_ledger(ledger);
+    let expired = options.pin_session.then(|| client.track_expiry());
     let refused = client.refusal();
     let transport = StreamableHttpClientTransport::with_client(client, config);
     // The HTTP worker switches to legacy stream and session handling even when
@@ -586,6 +600,7 @@ pub(crate) async fn connect(
     Ok(Connected {
         session,
         guard: crate::stdio::IdleGuard::default(),
+        expired,
     })
 }
 
@@ -2151,7 +2166,7 @@ mod tests {
     #[tokio::test]
     async fn skills_discovery_rejects_a_non_string_continuation() {
         let command = server_command("--invalid-skills-cursor");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2177,7 +2192,7 @@ mod tests {
     #[tokio::test]
     async fn live_and_replayed_listings_refuse_the_same_pages_with_the_same_text() {
         let command = server_command("--invalid-skills-cursor");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2272,7 +2287,7 @@ mod tests {
     #[tokio::test]
     async fn paginated_discovery_admits_entries_and_cursor_together() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2611,7 +2626,7 @@ if mode >= 3:
                 ceiling,
             ])
             .await;
-            let service = connect(&uri, &[], None, &[], None, false)
+            let service = connect(&uri, &[], None, &[], None, Default::default())
                 .await
                 .unwrap()
                 .session;
@@ -2630,7 +2645,7 @@ if mode >= 3:
                 ]
                 .map(Into::into),
             );
-            let service = connect("stdio://", &command, None, &[], None, false)
+            let service = connect("stdio://", &command, None, &[], None, Default::default())
                 .await
                 .unwrap()
                 .session;
@@ -2645,7 +2660,7 @@ if mode >= 3:
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
-            let service = connect(&uri, &[], None, &[], None, false)
+            let service = connect(&uri, &[], None, &[], None, Default::default())
                 .await
                 .unwrap()
                 .session;
@@ -2680,7 +2695,7 @@ if mode >= 3:
     #[tokio::test]
     async fn catalog_accepts_skills_extension_without_settings() {
         let command = server_command("--empty-skills-extension");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2701,7 +2716,7 @@ if mode >= 3:
     #[tokio::test]
     async fn catalog_filters_tools_by_advertised_name_and_read_only_hint() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2752,7 +2767,7 @@ if mode >= 3:
     #[tokio::test]
     async fn catalog_extensions_preserve_metadata_over_stdio() {
         let command = server_command("--extension-meta");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2767,7 +2782,7 @@ if mode >= 3:
             &["--extension-meta", "--resume-extension"],
         ] {
             let (_server, _lines, uri) = http_fixture(args).await;
-            let service = connect(&uri, &[], None, &[], None, false)
+            let service = connect(&uri, &[], None, &[], None, Default::default())
                 .await
                 .unwrap()
                 .session;
@@ -2842,7 +2857,7 @@ if mode >= 3:
     #[tokio::test]
     async fn a_replayed_recording_builds_the_same_catalog() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2904,7 +2919,7 @@ if mode >= 3:
     #[tokio::test]
     async fn a_replay_missing_a_directory_listing_names_the_directory() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -2988,7 +3003,7 @@ if mode >= 3:
     #[tokio::test]
     async fn resource_reads_use_the_supplied_deadline() {
         let (_server, mut lines, uri) = http_fixture(&["--stall-resource-post"]).await;
-        let service = connect(&uri, &[], None, &[], None, false)
+        let service = connect(&uri, &[], None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -3021,7 +3036,7 @@ if mode >= 3:
             "--request-log".into(),
             log.clone().into(),
         ]);
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -3376,7 +3391,7 @@ if mode >= 3:
     async fn tool_deadline_survives_a_blocked_stdio_write() {
         let mut command = server_command("--modern");
         command.push("--stop-reading".into());
-        let service = connect("stdio://", &command, None, &[], None, false)
+        let service = connect("stdio://", &command, None, &[], None, Default::default())
             .await
             .unwrap()
             .session;
@@ -3474,10 +3489,17 @@ if mode >= 3:
                     vec!["resources", "tools"],
                 ),
             ] {
-                let service = connect("stdio://", &server_command(mode), None, &[], None, false)
-                    .await
-                    .unwrap()
-                    .session;
+                let service = connect(
+                    "stdio://",
+                    &server_command(mode),
+                    None,
+                    &[],
+                    None,
+                    Default::default(),
+                )
+                .await
+                .unwrap()
+                .session;
                 let tree = catalog(
                     &Source::live(service.peer().clone()).unwrap(),
                     &extra,
@@ -3505,7 +3527,7 @@ if mode >= 3:
     fn dynamic_skill_directory_preserves_nested_manifest() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let service = connect("stdio://", &server_command("--modern"), None, &[], None, false)
+            let service = connect("stdio://", &server_command("--modern"), None, &[], None, Default::default())
                 .await
                 .unwrap()
                 .session;
@@ -3556,7 +3578,7 @@ if mode >= 3:
             None,
             &[],
             None,
-            false,
+            Default::default(),
         )
         .await
         .unwrap()
@@ -3661,7 +3683,7 @@ if mode >= 3:
         rt.block_on(async {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
-                let service = connect("stdio://", &cmd, None, &[], None, false)
+                let service = connect("stdio://", &cmd, None, &[], None, Default::default())
                     .await
                     .unwrap()
                     .session;

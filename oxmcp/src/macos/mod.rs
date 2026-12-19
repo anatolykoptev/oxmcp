@@ -105,7 +105,8 @@ fn helper_supports_script(helper: &std::path::Path) -> bool {
         return false;
     }
     let Ok(mut child) = Command::new(helper)
-        .arg("--supports-script")
+        .env_clear()
+        .arg(oxmcp_vfs::SCRIPT_PROBE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

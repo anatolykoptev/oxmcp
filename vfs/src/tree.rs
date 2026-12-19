@@ -50,7 +50,7 @@ pub(crate) struct Tool {
     pub(crate) executable: Executable,
 }
 
-// Only logical groups carry this internal attribute. Keeping it out of Tool preserves
+// Only tools from read-only mounts or groups carry this internal attribute. Keeping it out of Tool preserves
 // the size of every catalog entry, including unrelated resources and directories.
 #[cfg(target_os = "macos")]
 pub(crate) const GROUP_DEFINITION: &str = "oxmcp.group-definition";
@@ -639,7 +639,7 @@ impl Paths {
         };
         let mut attrs = BTreeMap::from([(NAME, name.as_bytes().to_vec()), (MIME, mime.to_vec())]);
         #[cfg(target_os = "macos")]
-        if self.mode == ScriptMode::Shared {
+        if read_only_filter {
             attrs.insert(GROUP_DEFINITION, tool_definition(desc)?.to_vec());
         }
         if self.naming == NamingPolicy::Posix {
@@ -1748,11 +1748,11 @@ mod tests {
                 mode,
                 ..Paths::default()
             }
-            .tool_entry("lookup", &desc, &form, "lookup", false)
+            .tool_entry("lookup", &desc, &form, "lookup", true)
             .unwrap();
             assert_eq!(
-                entry.attrs.contains_key(GROUP_DEFINITION),
-                mode == ScriptMode::Shared
+                entry.attrs[GROUP_DEFINITION],
+                tool_definition(&desc).unwrap()
             );
             let Kind::Tool(tool) = &entry.kind else {
                 unreachable!()

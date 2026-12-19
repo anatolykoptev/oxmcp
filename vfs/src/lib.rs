@@ -235,6 +235,10 @@ pub enum ToolForm {
     Executable(Arc<[u8]>),
 }
 
+/// Private capability probe shared by the macOS adapter and its adjacent helper.
+#[cfg(target_os = "macos")]
+pub const SCRIPT_PROBE: &str = "--supports-script";
+
 pub(crate) const DEFAULT_BASH: &str = "/bin/bash";
 
 impl ToolForm {
@@ -442,7 +446,7 @@ pub struct Vfs {
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
     #[cfg(target_os = "macos")]
-    shared_group: bool,
+    pinned_servers: Vec<bool>,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -535,6 +539,8 @@ impl Vfs {
             .iter()
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
+        #[cfg(target_os = "macos")]
+        let pinned_servers = servers.iter().map(Server::pins_tools).collect();
         let policy = session::command_policy(&servers);
         let tools = options.tools.clone();
         let Some(session::Mounted {
@@ -570,7 +576,7 @@ impl Vfs {
             open_budget,
             policy,
             #[cfg(target_os = "macos")]
-            shared_group: mode == ScriptMode::Shared,
+            pinned_servers,
             next: AtomicU64::new(1),
             mounted,
         });
@@ -1057,7 +1063,7 @@ impl Vfs {
             }
             let (lease, budget) = self.lease(node.server).await?;
             #[cfg(target_os = "macos")]
-            if self.shared_group {
+            if self.pinned_servers[node.server] {
                 let started = tokio::time::Instant::now();
                 tokio::time::timeout(
                     budget,
@@ -3560,7 +3566,7 @@ mod tests {
             open_budget: None,
             policy: None,
             #[cfg(target_os = "macos")]
-            shared_group: false,
+            pinned_servers: Vec::new(),
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         }

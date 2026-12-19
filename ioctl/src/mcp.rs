@@ -639,9 +639,10 @@ mod tests {
             members.insert(name.to_string(), (listing, name));
         }
         let request = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
-            + &call_request(r#"{"large":{},"missing":{},"failed":{},"text":{}}"#)
+            + &call_request(r#"{"large":{},"missing":{},"failed":{},"text":{},"other":{}}"#)
             + &call_request(r#"{"plain":{}}"#);
         let caller = std::thread::current().id();
+        let unselected = format!(r#"{{"data":"{}"}}"#, "x".repeat(SPILL_BYTES));
         let mut output = Vec::new();
         Group::new(members)
             .unwrap()
@@ -660,6 +661,7 @@ mod tests {
                         "missing" => (br#"{"hidden":42}"#.to_vec(), RUN_SUCCEEDED),
                         "failed" => (br#"{"error":"denied"}"#.to_vec(), RUN_FAILED),
                         "text" => (serde_json::to_vec(r#"{"a/b":[null]}"#)?, crate::RUN_TEXT),
+                        "other" => (unselected.clone().into_bytes(), RUN_SUCCEEDED),
                         "plain" => {
                             assert_eq!(std::thread::current().id(), caller);
                             (b"{}".to_vec(), RUN_SUCCEEDED)
@@ -681,8 +683,21 @@ mod tests {
         assert!(props["large"]["properties"].get(SEARCH).is_none());
         assert_eq!(props["plain"]["properties"][SEARCH]["type"], "string");
         let text = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+        let mut group: Value = serde_json::from_str(text).unwrap();
+        let other = group.as_object_mut().unwrap().remove("other").unwrap();
+        assert_eq!(other["isError"], false);
+        let notice = other["text"].as_str().unwrap();
+        let (path, _) = notice
+            .strip_prefix("result saved to ")
+            .unwrap()
+            .split_once(" (")
+            .unwrap();
+        // Delivered replies must keep ownership of their saved files (`saved.absorb(members)`).
+        let saved = std::fs::read(path).expect("the delivered saved file exists");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved, format!("{unselected}\n").into_bytes());
         assert_eq!(
-            serde_json::from_str::<Value>(text).unwrap(),
+            group,
             json!({
                 "large":{"isError":false,"text":"false"},
                 "text":{"isError":false,"text":"null"},

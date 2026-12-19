@@ -1124,6 +1124,13 @@ mod local_http {
         let good = good.as_str();
         let wrong = format!("Bearer {}x", local.token);
         let wrong = wrong.as_str();
+        let mut same_length = local.token.clone();
+        let last = same_length.pop().expect("the token is not empty");
+        same_length.push(if last == 'x' { 'y' } else { 'x' });
+        let same_length = format!("Bearer {same_length}");
+        assert_eq!(same_length.len(), good.len());
+        assert_ne!(same_length, good);
+        let same_length = same_length.as_str();
         let bare = local.token.as_str();
         let named = format!("localhost:{}", local.port);
         let named = named.as_str();
@@ -1132,6 +1139,11 @@ mod local_http {
             (
                 "wrong bearer",
                 vec![("Host", host), ("Authorization", wrong)],
+                401,
+            ),
+            (
+                "wrong bearer of the same length",
+                vec![("Host", host), ("Authorization", same_length)],
                 401,
             ),
             (

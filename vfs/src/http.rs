@@ -89,6 +89,7 @@ pub(crate) struct BoundedHttpClient {
     token_source: Option<Arc<TokenSource>>,
     ledger: Option<Arc<Ledger>>,
     refused: Arc<AtomicBool>,
+    expired: Option<Arc<AtomicBool>>,
 }
 
 // The SDK wraps a failed request into text, so the cause is read here, where the whole chain is.
@@ -119,7 +120,20 @@ impl BoundedHttpClient {
             token_source: token_source.map(Arc::new),
             ledger: None,
             refused: Arc::default(),
+            expired: None,
         })
+    }
+
+    /// Let the supervisor retire the whole pinned connection, including its verified tools.
+    pub(crate) fn track_expiry(&mut self) -> Arc<AtomicBool> {
+        self.expired.get_or_insert_with(Arc::default).clone()
+    }
+
+    fn session_expired(&self) -> HttpError {
+        if let Some(expired) = &self.expired {
+            expired.store(true, Ordering::Release);
+        }
+        HttpError::SessionExpired
     }
 
     /// Set once a request of this client found nothing listening at the server's address.
@@ -299,7 +313,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             return Err(HttpError::ServerDoesNotSupportSse);
         }
         if response.status() == StatusCode::NOT_FOUND && session_id.is_some() {
-            return Err(HttpError::SessionExpired);
+            return Err(self.session_expired());
         }
         // A token source already retried after refreshing. Keep a second 401 retryable
         // so the SSE worker can reconnect with backoff.
@@ -413,7 +427,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             return Ok(PostResponse::Accepted);
         }
         if status == StatusCode::NOT_FOUND && session_id.is_some() {
-            return Err(HttpError::SessionExpired);
+            return Err(self.session_expired());
         }
         let content_type = response
             .headers()

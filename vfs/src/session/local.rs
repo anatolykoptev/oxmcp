@@ -27,6 +27,8 @@ struct Catalog {
     tools: Value,
     // Keep the last offered definitions until tools/list publishes the replacement.
     published: Option<Value>,
+    // A live probe is not publication. Only tools/list commits this recording.
+    pending: Option<Arc<mcp::Recording>>,
     verified: Weak<Live>,
 }
 
@@ -95,6 +97,7 @@ impl LocalServer {
                 info,
                 tools,
                 published: None,
+                pending: None,
                 verified: Weak::new(),
             });
         }
@@ -139,21 +142,14 @@ impl LocalServer {
         let source = mcp::Source::live(client.clone())?;
         let tools = tools(&source).await?;
         source.record("initialize", None, vec![info.clone()]);
-        // A cold call normally finds the same metadata. Avoid a synchronous fsync on that path.
-        if previous.is_none_or(|old| old.info != info || old.tools != tools) {
-            // A cancelled request may still be writing. Keep publication ordered even then.
-            let guard = self.publishing.clone().lock_owned().await;
-            let (dir, key, recording) = (self.dir.clone(), self.key.clone(), source.recording());
-            tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                catalog_cache::store(&dir, &key, None, &recording)
-            })
-            .await??;
-        }
+        let pending = previous
+            .is_none_or(|old| old.pending.is_some() || old.info != info || old.tools != tools)
+            .then(|| Arc::new(source.recording()));
         Ok(Catalog {
             info,
             tools,
             published: None,
+            pending,
             verified: link.weak_link(),
         })
     }
@@ -168,6 +164,17 @@ impl LocalServer {
         Ok(if initialize {
             catalog.info.clone()
         } else {
+            if let Some(recording) = catalog.pending.clone() {
+                // A cancelled request may still be writing. Keep publication ordered even then.
+                let guard = self.publishing.clone().lock_owned().await;
+                let (dir, key) = (self.dir.clone(), self.key.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    catalog_cache::store(&dir, &key, None, &recording)
+                })
+                .await??;
+                catalog.pending = None;
+            }
             catalog.published = None;
             catalog.tools.clone()
         })

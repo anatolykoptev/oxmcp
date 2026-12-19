@@ -400,6 +400,11 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
+    // Both file-backed groups and shared groups admit only filtered read-only tools.
+    pub(crate) fn pins_tools(&self) -> bool {
+        cfg!(target_os = "macos") && self.tool_filter.read_only
+    }
+
     /// How long this server may sit unused before it is stopped. Only a stdio server the mount
     /// started itself has one.
     fn idle_timeout(&self) -> Option<Duration> {
@@ -952,7 +957,10 @@ impl Connector {
             auth,
             &self.token_envs,
             ledger,
-            self.server.idle_timeout().is_some(),
+            mcp::TransportOptions {
+                idle_stop: self.server.idle_timeout().is_some(),
+                pin_session: self.server.pins_tools(),
+            },
         )
         .await
         .with_context(connecting)
@@ -1182,6 +1190,7 @@ pub(crate) struct Live {
     cache: crate::cache::Cache,
     session: std::sync::Mutex<Option<mcp::Session>>,
     guard: crate::stdio::IdleGuard,
+    expired: Option<Arc<AtomicBool>>,
     revalidation: Option<Arc<Revalidation>>,
     // What this session's requests carried and were answered with, which binds a revalidation.
     ledger: Option<Arc<credential::Ledger>>,
@@ -1209,6 +1218,7 @@ impl Live {
             }),
             session: std::sync::Mutex::new(Some(session)),
             guard: connected.guard,
+            expired: connected.expired,
             revalidation,
             ledger,
             catalog: watch::Sender::new(CatalogState::Unchecked),
@@ -1217,7 +1227,7 @@ impl Live {
         })
     }
 
-    // A background cache refresh can happen after a call. A shared group must instead
+    // A background cache refresh can happen after a call. A read-only group must instead
     // validate its pinned definitions before dispatch, on the very same leased link.
     #[cfg(target_os = "macos")]
     pub(crate) async fn verify_member(&self, name: &str, definition: Option<&[u8]>) -> Result<()> {
@@ -1251,7 +1261,7 @@ impl Live {
         // The digest includes the full schema and annotations, including absent fields.
         ensure!(
             members.get(name).map(<[u8; 32]>::as_slice) == Some(expected),
-            "shared tool definition changed. Restart the group with an updated catalog."
+            "read-only tool definition changed. Refresh the mount or group catalog."
         );
         Ok(())
     }
@@ -1298,6 +1308,10 @@ impl Drop for Live {
 impl Link for Live {
     fn is_closed(&self) -> bool {
         self.client.is_transport_closed()
+            || self
+                .expired
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -1649,6 +1663,7 @@ async fn connect_server(
     let mcp::Connected {
         session: service,
         guard,
+        expired,
     } = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
@@ -1679,6 +1694,7 @@ async fn connect_server(
             let connected = mcp::Connected {
                 session: service,
                 guard,
+                expired,
             };
             Ok((tree, connected, source.recording()))
         }
@@ -2034,10 +2050,20 @@ mod tests {
                 .unwrap();
             assert_eq!(init["protocolVersion"], "2025-03-26");
         }
-        assert_ne!(
+        // A restart before tools/list still has the old published definition on disk.
+        server.shutdown().await.unwrap();
+        let server = open().await.unwrap();
+        let error = server.rpc("tools/call", &args).await.unwrap().unwrap_err();
+        assert_eq!(error["code"], -32602);
+        let updated = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
+        assert_ne!(updated, first);
+        server.shutdown().await.unwrap();
+        let server = open().await.unwrap();
+        assert_eq!(
             server.rpc("tools/list", &json!({})).await.unwrap().unwrap(),
-            first
+            updated
         );
+        assert_eq!(server.phase(), Phase::Stopped);
         let reply = server.rpc("tools/call", &args).await.unwrap().unwrap();
         assert_eq!(reply["structuredContent"]["foo"], 3);
         assert_eq!(server.phase(), Phase::Running);

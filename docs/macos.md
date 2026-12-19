@@ -62,7 +62,9 @@ automatic tool bundling is involved.
 The first discovery of each server populates its catalog. Cached discovery
 does not launch the program. After a restart or idle stop, the first call
 checks the selected definition against the live server. A changed definition
-requires fresh discovery. A timeout never causes automatic redispatch.
+requires a fresh `tools/list`. Only that request saves the updated catalog,
+so restarting the listener cannot acknowledge a pending change. A timeout
+never causes automatic redispatch.
 
 ## Share a read-only group across local MCP clients
 
@@ -85,6 +87,8 @@ After the service reports that it is listening, configure each client to start t
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reads","arguments":{"lookup":{"foo":7}}}}' \
   | target/release/oxmcp connect "$socket"
 ```
+
+For both shared groups and mounted tools filtered with `--read-only-tools`, OxMCP checks the advertised definitions on each new backend connection. If an HTTP session expires, a pending request can fail. The next call opens a new session and checks the definitions before dispatch. Changed tools require refreshing the mount or group catalog. Restart existing mounts with the updated binary to get this behavior.
 
 The group accepts 2 to 8 distinct tool names in `SERVER/TOOL` form. Each member must advertise the read-only hint and a self-contained object schema. The hint is a declaration by the upstream server. Only include trusted, stateless tools. Use separate processes for different accounts, policies, workspaces with private state or mutually untrusted clients. Any process with your user ID and access to the socket can call the entire group. Each invocation goes through the configured tool policy. The service shares upstream session state, including credentials, across all attached clients. It does not cache tool answers.
 
