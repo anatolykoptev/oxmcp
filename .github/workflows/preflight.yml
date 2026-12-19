@@ -76,11 +76,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-
       - name: Check required documents and personal data
         uses: anatolykoptev/repo-standards@e6f8993ca6f8f9e4f97560e2b0c80f03b9b850a5 # v0.5.1
         with:
