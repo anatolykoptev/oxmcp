@@ -31,6 +31,7 @@ fn shell(desc: &Value, args: &[&str]) -> Output {
     let script = script(
         Path::new("/a b/c'd"),
         Path::new(DEFAULT_BASH),
+        false,
         desc["name"].as_str().unwrap(),
         desc,
         false,
@@ -217,8 +218,15 @@ fn synopsis_shows_named_input_for_an_optional_argument_object() {
 fn script_starts_with_readable_metadata_comments() {
     let desc = descriptor();
     let bash = Path::new("/nix/store/example-bash/bin/bash");
-    let source =
-        String::from_utf8(script(Path::new("/driver"), bash, "choose", &desc, false)).unwrap();
+    let source = String::from_utf8(script(
+        Path::new("/driver"),
+        bash,
+        false,
+        "choose",
+        &desc,
+        false,
+    ))
+    .unwrap();
     let (header, logic) = source
         .split_once("\n\n# --- Executable logic ---\n")
         .unwrap();
@@ -594,10 +602,10 @@ fn help_limit_counts_shell_comment_bytes_and_retains_named_options() {
         script_with_limits(
             Path::new("/a b/c'd"),
             Path::new(DEFAULT_BASH),
+            false,
             "choose",
             &desc,
-            limit,
-            OPTION_LIMIT,
+            (limit, OPTION_LIMIT),
             false,
         )
     };
@@ -633,10 +641,10 @@ fn option_limit_counts_escaped_bytes_and_falls_back_to_explicit_json() {
         script_with_limits(
             Path::new("/a b/c'd"),
             Path::new(DEFAULT_BASH),
+            false,
             "choose",
             &desc,
-            HELP_LIMIT,
-            limit,
+            (HELP_LIMIT, limit),
             false,
         )
     };
@@ -688,6 +696,7 @@ fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself
     let rendered = script(
         Path::new("/a b/c'd"),
         Path::new(DEFAULT_BASH),
+        false,
         "t",
         &desc,
         false,
@@ -724,25 +733,61 @@ fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself
 fn helper_shebang_needs_an_absolute_plain_path_that_fits() {
     let desc = descriptor();
     let long = format!("/{}/oxmcp-tool", "a".repeat(SHEBANG_LIMIT));
-    for (helper, first) in [
-        ("/opt/oxmcp-tool", "#!/opt/oxmcp-tool script\n"),
-        ("oxmcp-tool", "#!/bin/bash\n"),
-        ("/a b/oxmcp-tool", "#!/bin/bash\n"),
-        ("/a\tb/oxmcp-tool", "#!/bin/bash\n"),
-        (long.as_str(), "#!/bin/bash\n"),
+    for (helper, supported, first) in [
+        ("/opt/oxmcp-tool", true, "#!/opt/oxmcp-tool script\n"),
+        ("/opt/oxmcp-tool", false, "#!/bin/bash\n"),
+        ("oxmcp-tool", true, "#!/bin/bash\n"),
+        ("/a b/oxmcp-tool", true, "#!/bin/bash\n"),
+        ("/a\tb/oxmcp-tool", true, "#!/bin/bash\n"),
+        (long.as_str(), true, "#!/bin/bash\n"),
     ] {
         let bytes = script(
             Path::new(helper),
             Path::new(DEFAULT_BASH),
+            supported,
             "choose",
             &desc,
             false,
         );
         assert!(bytes.starts_with(first.as_bytes()), "{helper}");
         assert_eq!(
-            tool_shebang_len(Path::new(helper), Path::new(DEFAULT_BASH)),
+            tool_shebang_len(Path::new(helper), Path::new(DEFAULT_BASH), supported),
             first.len()
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bash_fallback_keeps_metadata_and_the_legacy_helper_calls() {
+    let mut desc = descriptor();
+    desc["annotations"] = json!({"readOnlyHint": true});
+    let long = format!("/{}/oxmcp-tool", "a".repeat(SHEBANG_LIMIT));
+    for (helper, supported) in [
+        ("/opt/oxmcp-tool", false),
+        ("/a b/oxmcp-tool", true),
+        (long.as_str(), true),
+    ] {
+        let bytes = script(
+            Path::new(helper),
+            Path::new(DEFAULT_BASH),
+            supported,
+            "choose",
+            &desc,
+            true,
+        );
+        assert!(bytes.starts_with(b"#!/bin/bash\n"), "{helper}");
+        let tool = parse_script(&bytes).unwrap();
+        assert!(tool.read_only, "{helper}");
+        assert_eq!(tool.input_schema, Some(desc["inputSchema"].clone()));
+        assert_eq!(tool.fallback, "forbidden");
+        // The wrapper still ends in the legacy `invoke` call, which 0.4.5 helpers understand.
+        let words: Vec<_> = shell_script(&bytes, &["--count=2"])
+            .stdout
+            .split(|&byte| byte == 0)
+            .map(|word| String::from_utf8(word.to_vec()).unwrap())
+            .collect();
+        assert_eq!(&words[..2], [helper, "invoke"], "{helper}");
     }
 }
 
@@ -792,6 +837,7 @@ fn helper_reads_the_same_options_and_errors_as_the_bash_script() {
         let bytes = script(
             Path::new("/a b/c'd"),
             Path::new(DEFAULT_BASH),
+            true,
             "t",
             desc,
             false,
@@ -799,6 +845,7 @@ fn helper_reads_the_same_options_and_errors_as_the_bash_script() {
         let native = script(
             Path::new("/opt/oxmcp-tool"),
             Path::new(DEFAULT_BASH),
+            true,
             "t",
             desc,
             false,
@@ -870,6 +917,7 @@ fn only_a_filtered_unambiguous_read_only_tool_passes_the_hint_to_clients() {
         let bytes = script(
             Path::new("/opt/oxmcp-tool"),
             Path::new(DEFAULT_BASH),
+            true,
             "choose",
             &desc,
             filtered,
@@ -885,6 +933,7 @@ fn the_script_carries_the_original_schema_and_description_within_bounds() {
     let bytes = script(
         Path::new("/opt/oxmcp-tool"),
         Path::new(DEFAULT_BASH),
+        true,
         "choose",
         &desc,
         false,
@@ -902,6 +951,7 @@ fn the_script_carries_the_original_schema_and_description_within_bounds() {
     let tool = parse_script(&script(
         Path::new("/opt/oxmcp-tool"),
         Path::new(DEFAULT_BASH),
+        true,
         "choose",
         &large,
         false,

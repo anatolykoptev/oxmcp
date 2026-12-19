@@ -154,7 +154,7 @@ The macOS NFS client reads a file only up to the size it was told and never read
 
 ## Tool calls
 
-A generated tool runs `oxmcp-tool` directly when its path fits the interpreter line. Long paths and paths containing spaces use the Bash wrapper. On macOS the helper calls the tool through file system operations on the same mount, so tools also work in sandboxes that allow reading the mount but deny network and Unix socket access. This was checked with `codex sandbox`.
+A generated tool runs `oxmcp-tool` directly when the installed helper reports `script` support and its path fits the interpreter line. Older helpers, long paths and paths containing spaces use the Bash wrapper, which keeps the tool's metadata. On macOS the helper calls the tool through file system operations on the same mount, so tools also work in sandboxes that allow reading the mount but deny network and Unix socket access. This was checked with `codex sandbox`.
 
 The helper opens the script, takes its file ID and the mount root from `fstat` and `fstatfs`, and looks up names under `<root>/.~call`:
 
@@ -270,6 +270,8 @@ oxmcp-tool session ~/openai-docs/tools/search_openai_docs <<'JSONL'
 {"query":"Responses API tools","limit":1}
 JSONL
 ```
+
+npm puts only `oxmcp` on `PATH`. For a global npm install, use `"$(npm root -g)/oxmcp/vendor/oxmcp-tool" session TOOL_PATH`. For a project install, use `./node_modules/oxmcp/vendor/oxmcp-tool`. If the package directory is read-only, the installer places both binaries in `~/Library/Caches/oxmcp/<version>/`. A mount probes the helper once with `--supports-script` and selects the Bash wrapper for older helpers. Update both binaries to use `session`.
 
 Send one JSON object per line on stdin. Read one JSON line from stdout per request, in order. The helper flushes each reply before reading the next request. A successful reply has `ok` set to `true` and a `result` value. A failed request has `ok` set to `false` and an `error` string. Check each reply even when the process exits successfully. An invalid request leaves the session available for the next line.
 

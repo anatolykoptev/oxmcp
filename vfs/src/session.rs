@@ -1187,6 +1187,8 @@ pub(crate) struct Live {
     ledger: Option<Arc<credential::Ledger>>,
     catalog: watch::Sender<CatalogState>,
     background: std::sync::Mutex<Background>,
+    #[cfg(target_os = "macos")]
+    members: tokio::sync::OnceCell<std::collections::HashMap<String, [u8; 32]>>,
 }
 
 impl Live {
@@ -1210,7 +1212,47 @@ impl Live {
             revalidation,
             ledger,
             catalog: watch::Sender::new(CatalogState::Unchecked),
+            #[cfg(target_os = "macos")]
+            members: tokio::sync::OnceCell::new(),
         })
+    }
+
+    // A background cache refresh can happen after a call. A shared group must instead
+    // validate its pinned definitions before dispatch, on the very same leased link.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn verify_member(&self, tool: &tree::Tool) -> Result<()> {
+        let members = self
+            .members
+            .get_or_try_init(|| async {
+                let source = mcp::Source::live(self.client.clone())?;
+                let entries = mcp::list(
+                    &source,
+                    "tools/list",
+                    "tools",
+                    None,
+                    &crate::catalog_budget::CatalogBudget::default(),
+                )
+                .await?;
+                let mut definitions = std::collections::HashMap::new();
+                for entry in entries {
+                    let name = entry["name"].as_str().context("missing tool name")?;
+                    ensure!(
+                        definitions
+                            .insert(name.to_owned(), tree::tool_definition(&entry)?)
+                            .is_none(),
+                        "duplicate tool in shared catalog"
+                    );
+                }
+                Ok::<_, anyhow::Error>(definitions)
+            })
+            .await?;
+        // Membership was admitted only with explicit, non-destructive read-only hints.
+        // The digest includes the full schema and annotations, including absent fields.
+        ensure!(
+            members.get(tool.name.as_ref()) == Some(&tool.definition),
+            "shared tool definition changed. Restart the group with an updated catalog."
+        );
+        Ok(())
     }
 
     pub(crate) fn client(&self) -> &mcp::Client {
@@ -1943,6 +1985,8 @@ mod tests {
                 .join("../tests/mcp_server.py")
                 .into_os_string(),
             OsString::from("--tools-only"),
+            OsString::from("--writable-lookup"),
+            dir.path().join("changed").into_os_string(),
             OsString::from("--call-log"),
             dir.path().join("calls").into_os_string(),
         ];
@@ -1956,13 +2000,45 @@ mod tests {
         let tools = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
         assert_eq!(tools, first);
         assert_eq!(server.phase(), Phase::Stopped);
+        std::fs::write(dir.path().join("changed"), "").unwrap();
+        assert_eq!(
+            server
+                .rpc("initialize", &json!({}))
+                .await
+                .unwrap()
+                .unwrap_err()["code"],
+            -32602
+        );
+        assert_eq!(server.phase(), Phase::Stopped);
+        server
+            .rpc(
+                "tools/call",
+                &json!({"name":"do_stuff","arguments":{"foo":1}}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         let args = json!({"name":"lookup","arguments":{"foo": 3}});
+        for _ in 0..2 {
+            let error = server.rpc("tools/call", &args).await.unwrap().unwrap_err();
+            assert_eq!(error["code"], -32602);
+            let init = server
+                .rpc("initialize", &json!({"protocolVersion":"2025-03-26"}))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(init["protocolVersion"], "2025-03-26");
+        }
+        assert_ne!(
+            server.rpc("tools/list", &json!({})).await.unwrap().unwrap(),
+            first
+        );
         let reply = server.rpc("tools/call", &args).await.unwrap().unwrap();
         assert_eq!(reply["structuredContent"]["foo"], 3);
         assert_eq!(server.phase(), Phase::Running);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("calls")).unwrap(),
-            "lookup\n"
+            "do_stuff\nlookup\n"
         );
         server.shutdown().await.unwrap();
     }

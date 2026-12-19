@@ -699,7 +699,9 @@ if call.get("uid") != os.geteuid() or call["arguments"].get("foo") == 99:
     ])
     .arg(fixture)
     .args(["--tools-only", "--call-log"])
-    .arg(&calls);
+    .arg(&calls)
+    .arg("--writable-lookup")
+    .arg(root.join("writable"));
     fs::write(&socket, "keep")?;
     assert!(!run_command(&mut cmd)?.status.success());
     assert_eq!(fs::read_to_string(&socket)?, "keep");
@@ -776,12 +778,39 @@ if call.get("uid") != os.geteuid() or call["arguments"].get("foo") == 99:
     assert_eq!(reply(&b, 2)?["isError"], true);
     send(&mut second, json!({"lookup":{"foo":4}}))?;
     assert_eq!(members(reply(&b, 3)?)?["lookup"]["text"], "4");
-    assert_eq!(fs::read_to_string(calls)?, "lookup\nlookup\nlookup\n");
+    assert_eq!(fs::read_to_string(&calls)?, "lookup\nlookup\nlookup\n");
     // SAFETY: the service is our unreaped child.
     ensure!(unsafe { libc::kill(service.0.id() as i32, libc::SIGTERM) } == 0);
     eventually(COMMAND_TIMEOUT, || Ok(service.0.try_wait()?.is_some()))?;
     assert!(service.0.wait()?.success());
     assert!(!socket.exists());
     eventually(COMMAND_TIMEOUT, || Ok(second.0.try_wait()?.is_some()))?;
+
+    // Start with the saved read-only definition. The new backend no longer offers it.
+    fs::write(root.join("writable"), "")?;
+    let mut restarted = Process(cmd.stderr(File::create(&log)?).spawn()?);
+    eventually(COMMAND_TIMEOUT, || {
+        ensure!(
+            restarted.0.try_wait()?.is_none(),
+            "{}",
+            fs::read_to_string(&log)?
+        );
+        Ok(fs::read_to_string(&log)?.contains("Listening on"))
+    })?;
+    let mut third = client(&a)?;
+    send(&mut third, json!({"lookup":{"foo":5}}))?;
+    let changed = members(reply(&a, 0)?)?;
+    assert_eq!(changed["lookup"]["isError"], true);
+    assert!(
+        changed["lookup"]["text"]
+            .as_str()
+            .context("missing catalog error")?
+            .contains("definition changed")
+    );
+    assert_eq!(fs::read_to_string(&calls)?, "lookup\nlookup\nlookup\n");
+    // SAFETY: this is the second, unreaped service child.
+    ensure!(unsafe { libc::kill(restarted.0.id() as i32, libc::SIGTERM) } == 0);
+    eventually(COMMAND_TIMEOUT, || Ok(restarted.0.try_wait()?.is_some()))?;
+    assert!(restarted.0.wait()?.success());
     Ok(())
 }

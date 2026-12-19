@@ -29,6 +29,10 @@ pub fn run_helper(args: &[OsString]) -> Result<bool> {
             )?;
             Ok(true)
         }
+        // Capability probe for mounts: exit 0 means `script` is supported. Older helpers
+        // reject the unknown flag with a nonzero status.
+        #[cfg(target_os = "macos")]
+        [flag] if flag == "--supports-script" => Ok(true),
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{USAGE}{SESSION_USAGE}");
             Ok(true)

@@ -7,11 +7,9 @@ use anyhow::{Context, Result};
 use oxmcp_vfs::MAX_TOOL_INPUT;
 use serde_json::{Map, Value, json};
 
-use crate::protocol::Search;
-use crate::session::{Line, read_line, render_result};
+use crate::protocol::{Request, Saved, Search, read_request};
+use crate::session::render_result;
 
-// Versions with an `initialize` handshake that this server speaks, newest first.
-const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 // The arguments are limited to MAX_TOOL_INPUT; the rest is the JSON-RPC envelope.
 const LINE_LIMIT: usize = MAX_TOOL_INPUT + 64 * 1024;
 
@@ -34,13 +32,8 @@ fn error_reply(id: &Value, failure: Failure) -> Value {
 }
 
 fn initialize(params: &Value) -> Result<Value, Failure> {
-    let requested = params["protocolVersion"]
-        .as_str()
+    let version = oxmcp_vfs::mcp_version(&params["protocolVersion"])
         .ok_or(fail(INVALID_PARAMS, "protocolVersion must be a string"))?;
-    let version = VERSIONS
-        .into_iter()
-        .find(|version| *version == requested)
-        .unwrap_or(VERSIONS[0]);
     Ok(json!({
         "protocolVersion": version,
         "capabilities": {"tools": {}},
@@ -149,10 +142,12 @@ fn tool_list(name: &str, listing: &Listing) -> Value {
     list
 }
 
+// The files the call saved are put in `saved`, to be kept once the reply is delivered.
 fn tool_call(
     name: &str,
-    call: &mut impl FnMut(Map<String, Value>) -> Result<(String, bool), Failure>,
+    call: &mut impl FnMut(Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
     mut params: Value,
+    saved: &mut Saved,
 ) -> Result<Value, Failure> {
     if params["name"] != name {
         return Err(fail(INVALID_PARAMS, "unknown tool"));
@@ -162,7 +157,8 @@ fn tool_call(
         Value::Object(arguments) => arguments,
         _ => return Err(fail(INVALID_PARAMS, "arguments must be an object")),
     };
-    let (text, is_error) = call(arguments)?;
+    let (text, is_error, files) = call(arguments)?;
+    *saved = files;
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
 }
 
@@ -219,7 +215,7 @@ fn render(
     result: Result<(Vec<u8>, i32)>,
     query: Option<Search>,
     select: Option<&str>,
-) -> (String, bool) {
+) -> (String, bool, Saved) {
     let output = result.and_then(|(bytes, status)| {
         if let Some(pointer) = select
             && status != crate::RUN_FAILED
@@ -253,8 +249,8 @@ fn render(
         render_result(&bytes, status, query)
     });
     match output {
-        Ok(text) => (String::from_utf8_lossy(&text).into_owned(), false),
-        Err(error) => (format!("{error:#}"), true),
+        Ok((text, saved)) => (String::from_utf8_lossy(&text).into_owned(), false, saved),
+        Err(error) => (format!("{error:#}"), true, Saved::default()),
     }
 }
 
@@ -319,11 +315,15 @@ impl<T: Send> Group<T> {
             &self.listing,
             budget,
             |args| {
-                Ok(render(
-                    group_call(&mut self.members, &invoke, args),
-                    None,
-                    None,
-                ))
+                let (result, members) = match group_call(&mut self.members, &invoke, args) {
+                    Ok((bytes, members)) => (Ok((bytes, crate::RUN_SUCCEEDED)), members),
+                    Err(error) => (Err(error), Saved::default()),
+                };
+                let (text, is_error, mut saved) = render(result, None, None);
+                if !is_error {
+                    saved.absorb(members);
+                }
+                Ok((text, is_error, saved))
             },
             input,
             output,
@@ -335,7 +335,7 @@ fn group_call<T: Send>(
     members: &mut BTreeMap<String, (Arc<Listing>, T)>,
     invoke: &(impl Fn(&mut T, &[u8]) -> Result<(Vec<u8>, i32)> + Sync),
     mut args: Map<String, Value>,
-) -> Result<(Vec<u8>, i32)> {
+) -> Result<(Vec<u8>, Saved)> {
     anyhow::ensure!(
         !args.is_empty() && args.keys().all(|key| members.contains_key(key)),
         "expected one or more listed tools"
@@ -351,30 +351,38 @@ fn group_call<T: Send>(
         let (request, query) =
             prepare(listing, fields).map_err(|e| anyhow::anyhow!("{key}: {}", e.message))?;
         jobs.push((key, move || {
-            let (text, error) = render(invoke(tool, &request), query, listing.select.as_deref());
-            json!({"text":text,"isError":error})
+            let (text, error, saved) =
+                render(invoke(tool, &request), query, listing.select.as_deref());
+            (json!({"text":text,"isError":error}), saved)
         }));
     }
     let mut replies = Map::new();
+    let mut saved = Saved::default();
     let (last, run_last) = jobs.pop().expect("a validated group has members");
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(jobs.len());
         for (key, job) in jobs {
             handles.push((key, std::thread::Builder::new().spawn_scoped(scope, job)));
         }
-        replies.insert(last.clone(), run_last());
+        let (value, files) = run_last();
+        saved.absorb(files);
+        replies.insert(last.clone(), value);
         for (key, task) in handles {
             let value = match task {
-                Ok(worker) => worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("worker failed for {key}"))?,
+                Ok(worker) => {
+                    let (value, files) = worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("worker failed for {key}"))?;
+                    saved.absorb(files);
+                    value
+                }
                 Err(e) => json!({"text":e.to_string(),"isError":true}),
             };
             replies.insert(key.clone(), value);
         }
         Ok(())
     })?;
-    Ok((serde_json::to_vec(&replies)?, crate::RUN_SUCCEEDED))
+    Ok((serde_json::to_vec(&replies)?, saved))
 }
 
 // Nesting a schema changes the document root for JSON pointers.
@@ -389,9 +397,16 @@ fn has_reference(value: &Value) -> bool {
 }
 
 // The reply to one request line, or none for a notification or a response.
-fn answer<Call>(name: &str, listing: &Listing, call: &mut Call, line: &[u8]) -> Option<Value>
+// Files saved for the reply are put in `saved`.
+fn answer<Call>(
+    name: &str,
+    listing: &Listing,
+    call: &mut Call,
+    line: &[u8],
+    saved: &mut Saved,
+) -> Option<Value>
 where
-    Call: FnMut(Map<String, Value>) -> Result<(String, bool), Failure>,
+    Call: FnMut(Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
 {
     let Ok(mut message) = serde_json::from_slice::<Value>(line) else {
         return Some(error_reply(
@@ -434,7 +449,7 @@ where
         "initialize" => initialize(&params),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tool_list(name, listing)),
-        "tools/call" => tool_call(name, call, params),
+        "tools/call" => tool_call(name, call, params, saved),
         _ => Err(fail(METHOD_NOT_FOUND, "method not found")),
     };
     Some(match result {
@@ -471,19 +486,20 @@ fn serve_requests(
     name: &str,
     listing: &Listing,
     budget: Option<&crate::ByteBudget>,
-    mut call: impl FnMut(Map<String, Value>) -> Result<(String, bool), Failure>,
+    mut call: impl FnMut(Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
     loop {
-        let reply = match read_line(&mut input, LINE_LIMIT).context("reading a request")? {
-            Line::Eof => return Ok(()),
-            Line::TooLong => Some(error_reply(
+        let mut saved = Saved::default();
+        let reply = match read_request(&mut input, LINE_LIMIT).context("reading a request")? {
+            Request::Eof => return Ok(()),
+            Request::TooLong => Some(error_reply(
                 &Value::Null,
                 fail(INVALID_REQUEST, "request exceeds the size limit"),
             )),
-            Line::Request(line) if line.trim_ascii().is_empty() => None,
-            Line::Request(line) => {
+            Request::Line(line) if line.trim_ascii().is_empty() => None,
+            Request::Line(line) => {
                 // A shared process parses the outer JSON envelope before member calls
                 // acquire their own permits. Charge dense arrays before deserializing.
                 let reservation = budget
@@ -496,7 +512,7 @@ fn serve_requests(
                     })
                     .transpose();
                 match reservation {
-                    Ok(_permit) => answer(name, listing, &mut call, &line),
+                    Ok(_permit) => answer(name, listing, &mut call, &line, &mut saved),
                     Err(error) => Some(error_reply(&Value::Null, error)),
                 }
             }
@@ -506,6 +522,7 @@ fn serve_requests(
         line.push(b'\n');
         output.write_all(&line).context("writing a response")?;
         output.flush().context("writing a response")?;
+        saved.keep();
     }
 }
 
@@ -682,13 +699,43 @@ mod tests {
     #[test]
     fn selection_rejects_dense_arrays_before_allocating_the_tree() {
         let bytes = format!(r#"{{"ok":true,"rows":[{}0]}}"#, "0,".repeat(200_000)).into_bytes();
+        let (text, is_error, _) = render(Ok((bytes, RUN_SUCCEEDED)), None, Some("/ok"));
         assert_eq!(
-            render(Ok((bytes, RUN_SUCCEEDED)), None, Some("/ok")),
-            (
-                "JSON field selection exceeds the parse budget".to_string(),
-                true
-            )
+            (text.as_str(), is_error),
+            ("JSON field selection exceeds the parse budget", true)
         );
+    }
+
+    #[test]
+    fn a_saved_file_is_removed_when_its_reply_is_not_delivered() {
+        struct Failing<'a>(&'a mut Vec<u8>);
+        impl Write for Failing<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let big = format!(r#"{{"data":"{}"}}"#, "x".repeat(SPILL_BYTES));
+        let mut attempted = Vec::new();
+        run(
+            "lookup",
+            &Listing::default(),
+            |_| Ok((big.clone().into_bytes(), RUN_SUCCEEDED)),
+            Cursor::new(call_request("{}")),
+            Failing(&mut attempted),
+        )
+        .unwrap_err();
+        let reply: Value = serde_json::from_slice(&attempted).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let (path, _) = text
+            .strip_prefix("result saved to ")
+            .unwrap()
+            .split_once(" (")
+            .unwrap();
+        assert!(!std::path::Path::new(path).exists());
     }
 
     #[test]

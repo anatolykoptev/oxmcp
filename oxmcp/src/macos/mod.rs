@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use nfs3_server::stream::NfsStreamServer;
-use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, apply_default_cache_dir, parse_mount};
+use oxmcp_vfs::{MountOptions, OpenLimits, ToolForm, Vfs, apply_default_cache_dir, parse_mount};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
@@ -95,8 +95,46 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|requested| *requested).await;
 }
 
+/// Ask the installed helper whether it understands `script`, by an explicit flag rather than
+/// by parsing help text. An old helper rejects the flag, a hung one is killed after a moment.
+fn helper_supports_script(helper: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    if !helper.is_absolute() {
+        return false;
+    }
+    let Ok(mut child) = Command::new(helper)
+        .arg("--supports-script")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 fn mount_options(helper: std::path::PathBuf, request_timeout: Duration) -> MountOptions {
+    let supported = helper_supports_script(&helper);
     let mut options = MountOptions::posix(helper);
+    if let ToolForm::Bash { script_helper, .. } = &mut options.tools {
+        *script_helper = supported;
+    }
     options.request_timeout = request_timeout;
     options.retry_failed = true;
     options

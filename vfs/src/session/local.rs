@@ -25,6 +25,8 @@ pub async fn local_token(program: PathBuf) -> Result<zeroize::Zeroizing<String>>
 struct Catalog {
     info: Value,
     tools: Value,
+    // Keep the last offered definitions until tools/list publishes the replacement.
+    published: Option<Value>,
     verified: Weak<Live>,
 }
 
@@ -34,6 +36,7 @@ pub struct LocalServer {
     dir: PathBuf,
     key: catalog_cache::Key,
     catalog: Mutex<Option<Catalog>>,
+    publishing: Arc<Mutex<()>>,
 }
 
 async fn tools(source: &mcp::Source) -> Result<Value> {
@@ -47,6 +50,13 @@ async fn tools(source: &mcp::Source) -> Result<Value> {
     .await?;
     ensure!(!tools.is_empty(), "empty tool catalog");
     Ok(json!({"tools": tools}))
+}
+
+fn definition<'a>(catalog: &'a Value, name: &str) -> Option<&'a Value> {
+    catalog["tools"]
+        .as_array()?
+        .iter()
+        .find(|tool| tool["name"] == name)
 }
 
 impl LocalServer {
@@ -84,6 +94,7 @@ impl LocalServer {
             catalog = Some(Catalog {
                 info,
                 tools,
+                published: None,
                 verified: Weak::new(),
             });
         }
@@ -97,6 +108,7 @@ impl LocalServer {
             dir: dir.to_owned(),
             key,
             catalog: Mutex::new(catalog),
+            publishing: Arc::default(),
         })
     }
 
@@ -129,11 +141,19 @@ impl LocalServer {
         source.record("initialize", None, vec![info.clone()]);
         // A cold call normally finds the same metadata. Avoid a synchronous fsync on that path.
         if previous.is_none_or(|old| old.info != info || old.tools != tools) {
-            catalog_cache::store(&self.dir, &self.key, None, &source.recording())?;
+            // A cancelled request may still be writing. Keep publication ordered even then.
+            let guard = self.publishing.clone().lock_owned().await;
+            let (dir, key, recording) = (self.dir.clone(), self.key.clone(), source.recording());
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                catalog_cache::store(&dir, &key, None, &recording)
+            })
+            .await??;
         }
         Ok(Catalog {
             info,
             tools,
+            published: None,
             verified: link.weak_link(),
         })
     }
@@ -144,10 +164,11 @@ impl LocalServer {
             let link = self.supervisor.lease().await?;
             *state = Some(self.refresh(&link, None).await?);
         }
-        let catalog = state.as_ref().context("missing local catalog")?;
+        let catalog = state.as_mut().context("missing local catalog")?;
         Ok(if initialize {
             catalog.info.clone()
         } else {
+            catalog.published = None;
             catalog.tools.clone()
         })
     }
@@ -170,28 +191,27 @@ impl LocalServer {
                 .as_ref()
                 .is_some_and(|c| c.verified.ptr_eq(&link.weak_link()))
             {
-                let fresh = self.refresh(&link, catalog.as_ref()).await?;
-                let find = |c: &Catalog| {
-                    c.tools["tools"]
-                        .as_array()
-                        .and_then(|ts| ts.iter().find(|t| t["name"] == name))
-                        .cloned()
-                };
-                let changed = catalog
-                    .as_ref()
-                    .is_some_and(|old| find(old) != find(&fresh));
-                *catalog = Some(fresh);
-                if changed {
-                    return Ok(Err(
-                        json!({"code":-32602,"message":"Tool definition changed. Refresh tools/list."}),
-                    ));
+                let mut fresh = self.refresh(&link, catalog.as_ref()).await?;
+                if let Some(old) = catalog.take() {
+                    let published = old.published.unwrap_or(old.tools);
+                    if published != fresh.tools {
+                        fresh.published = Some(published);
+                    }
                 }
+                *catalog = Some(fresh);
             }
-            if !catalog
+            let current = catalog.as_ref().context("missing local catalog")?;
+            let tool = definition(&current.tools, name);
+            if current
+                .published
                 .as_ref()
-                .and_then(|c| c.tools["tools"].as_array())
-                .is_some_and(|ts| ts.iter().any(|t| t["name"] == name))
+                .is_some_and(|old| definition(old, name) != tool)
             {
+                return Ok(Err(
+                    json!({"code":-32602,"message":"Tool definition changed. Refresh tools/list."}),
+                ));
+            }
+            if tool.is_none() {
                 return Ok(Err(json!({"code":-32602,"message":"Unknown tool"})));
             }
         }
@@ -210,6 +230,11 @@ impl LocalServer {
     ) -> Result<std::result::Result<Value, Value>> {
         Ok(Ok(match method {
             "initialize" => {
+                let Some(version) = crate::mcp_version(&params["protocolVersion"]) else {
+                    return Ok(Err(
+                        json!({"code":-32602,"message":"protocolVersion must be a string"}),
+                    ));
+                };
                 let mut info = self.metadata(true).await?;
                 // Only advertise operations the stateless listener actually provides.
                 let mut caps = json!({"tools":{"listChanged":false}});
@@ -220,13 +245,7 @@ impl LocalServer {
                     caps["prompts"] = json!({"listChanged":false});
                 }
                 info["capabilities"] = caps;
-                if let Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) =
-                    params["protocolVersion"].as_str()
-                {
-                    info["protocolVersion"] = json!(v);
-                } else {
-                    info["protocolVersion"] = json!("2025-11-25");
-                }
+                info["protocolVersion"] = json!(version);
                 info
             }
             "tools/list" => self.metadata(false).await?,

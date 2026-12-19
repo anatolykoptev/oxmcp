@@ -9,6 +9,19 @@ mod helper_process;
 mod http;
 mod live;
 mod mcp;
+
+/// Negotiate the protocol for the stateless HTTP and stdio adapters.
+pub fn mcp_version(requested: &serde_json::Value) -> Option<&'static str> {
+    const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+    let version = requested.as_str()?;
+    Some(
+        VERSIONS
+            .into_iter()
+            .find(|v| *v == version)
+            .unwrap_or(VERSIONS[0]),
+    )
+}
+
 mod policy;
 mod recovery;
 mod search;
@@ -205,6 +218,8 @@ pub enum ToolForm {
     Bash {
         helper: PathBuf,
         interpreter: PathBuf,
+        /// The helper understands `script`, so macOS tools may use it as their interpreter.
+        script_helper: bool,
     },
     Executable(Arc<[u8]>),
 }
@@ -217,6 +232,7 @@ impl ToolForm {
         Self::Bash {
             helper: helper.into(),
             interpreter: DEFAULT_BASH.into(),
+            script_helper: false,
         }
     }
 }
@@ -415,6 +431,8 @@ pub struct Vfs {
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
+    #[cfg(target_os = "macos")]
+    shared_group: bool,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -426,7 +444,7 @@ impl Vfs {
         options: MountOptions,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
-        Self::connect_inner(servers, options, limits, std::future::pending())
+        Self::connect_inner(servers, options, limits, std::future::pending(), false)
             .await
             .map(|mounted| mounted.expect("startup has no external stop signal"))
     }
@@ -439,7 +457,23 @@ impl Vfs {
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
-        Self::connect_inner(servers, options, limits, stop).await
+        Self::connect_inner(servers, options, limits, stop, false).await
+    }
+
+    /// A shared group binds its advertised read-only definitions to every new connection.
+    #[cfg(target_os = "macos")]
+    pub async fn connect_shared(
+        servers: Vec<Server>,
+        timeout: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
+        // This logical catalog supplies metadata only. No scripts are executed.
+        let mut options = MountOptions::posix("/oxmcp-tool");
+        options.request_timeout = timeout;
+        if let ToolForm::Bash { script_helper, .. } = &mut options.tools {
+            *script_helper = true;
+        }
+        Self::connect_inner(servers, options, None, stop, true).await
     }
 
     async fn connect_inner(
@@ -447,6 +481,7 @@ impl Vfs {
         options: MountOptions,
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
+        _shared_group: bool,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
@@ -504,6 +539,8 @@ impl Vfs {
             handles: Mutex::default(),
             open_budget,
             policy,
+            #[cfg(target_os = "macos")]
+            shared_group: _shared_group,
             next: AtomicU64::new(1),
             mounted,
         });
@@ -988,7 +1025,21 @@ impl Vfs {
             {
                 return Err(format!("denied by policy: {reason}"));
             }
-            self.lease(node.server).await
+            let (lease, budget) = self.lease(node.server).await?;
+            #[cfg(target_os = "macos")]
+            if self.shared_group {
+                let started = tokio::time::Instant::now();
+                tokio::time::timeout(budget, lease.verify_member(tool))
+                    .await
+                    .map_err(|_| "timed out checking shared tool definitions".to_owned())?
+                    .map_err(|error| error.to_string())?;
+                let left = budget
+                    .checked_sub(started.elapsed())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| "timed out checking shared tool definitions".to_owned())?;
+                return Ok((lease, left));
+            }
+            Ok((lease, budget))
         };
         let acquired = tokio::select! {
             biased;

@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use oxmcp_ioctl::lookup::{Arguments, BUFFER_LIMIT};
 use oxmcp_ioctl::{ByteBudget, Group, shared_group};
-use oxmcp_vfs::{Caller, MountOptions, Vfs, View, apply_default_cache_dir, parse_mount};
+use oxmcp_vfs::{Caller, Vfs, View, apply_default_cache_dir, parse_mount};
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -103,13 +103,7 @@ pub(super) async fn run(args: &[OsString]) -> Result<()> {
     ensure!(!path.try_exists()?, "SOCKET already exists");
     let mut signals = Signals::install()?;
     apply_default_cache_dir(&mut servers);
-    // The logical catalog supplies tool metadata only. No script is executed.
-    let mut opts = MountOptions::posix("/oxmcp-tool");
-    opts.request_timeout = timeout;
-    opts.retry_failed = false;
-    let Some((vfs, sessions)) =
-        Vfs::connect_cancellable(servers, opts, None, signals.wait()).await?
-    else {
+    let Some((vfs, sessions)) = Vfs::connect_shared(servers, timeout, signals.wait()).await? else {
         return Ok(());
     };
     let result = async {

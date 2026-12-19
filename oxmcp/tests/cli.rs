@@ -964,6 +964,256 @@ fn bm25_handles_utf8_boundaries_and_rejects_invalid_inputs() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
 }
 
+#[cfg(target_os = "macos")]
+mod local_http {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    const CALL: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"do_stuff","arguments":{"value":"x"}}}"#;
+
+    struct Local {
+        child: Child,
+        port: u16,
+        token: String,
+        started: std::path::PathBuf,
+        requests: std::path::PathBuf,
+        calls: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn script(path: &Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn python() -> std::path::PathBuf {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|dir| dir.join("python3"))
+            .find(|path| path.is_absolute() && path.is_file())
+            .unwrap_or_else(|| "/usr/bin/python3".into())
+    }
+
+    impl Local {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            // A dummy credential made only for this test.
+            let token = format!(
+                "t{}x{:x}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let helper = root.join("token.sh");
+            script(&helper, &format!("printf '%s' '{token}'"));
+            let started = root.join("started");
+            let wrapper = root.join("backend.sh");
+            script(
+                &wrapper,
+                &format!(": > '{}'\nexec \"$@\"", started.display()),
+            );
+            let cache = root.join("cache");
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let requests = root.join("requests");
+            let calls = root.join("calls");
+            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut child = Command::new(env!("CARGO_BIN_EXE_oxmcp"))
+                .args(["local", &port.to_string()])
+                .arg(&helper)
+                .arg(&cache)
+                .args(["--idle-timeout", "30", "--server", "fixture", "--command"])
+                .arg(&wrapper)
+                .arg(python())
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../tests/mcp_server.py"
+                ))
+                .args(["--tools-only", "--request-log"])
+                .arg(&requests)
+                .arg("--call-log")
+                .arg(&calls)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+                assert!(child.try_wait().unwrap().is_none(), "oxmcp local exited");
+                assert!(Instant::now() < deadline, "oxmcp local did not listen");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Self {
+                child,
+                port,
+                token,
+                started,
+                requests,
+                calls,
+                _dir: dir,
+            }
+        }
+
+        fn host(&self) -> String {
+            format!("127.0.0.1:{}", self.port)
+        }
+
+        fn post(&self, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+            let mut request = String::from("POST /servers/fixture/mcp HTTP/1.1\r\n");
+            for (name, value) in headers {
+                request.push_str(&format!("{name}: {value}\r\n"));
+            }
+            request.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut reply = String::new();
+            let _ = stream.read_to_string(&mut reply);
+            let status = reply
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no HTTP status in {reply:?}"));
+            let body = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+            (status, body.to_owned())
+        }
+
+        fn backend_untouched(&self) -> bool {
+            !self.started.exists() && !self.requests.exists() && !self.calls.exists()
+        }
+    }
+
+    #[test]
+    fn rejected_requests_never_start_or_call_the_backend_and_a_valid_one_does() {
+        let local = Local::start();
+        let host = local.host();
+        let host = host.as_str();
+        let good = format!("Bearer {}", local.token);
+        let good = good.as_str();
+        let wrong = format!("Bearer {}x", local.token);
+        let wrong = wrong.as_str();
+        let bare = local.token.as_str();
+        let named = format!("localhost:{}", local.port);
+        let named = named.as_str();
+        let cases: [(&str, Vec<(&str, &str)>, u16); 8] = [
+            ("missing bearer", vec![("Host", host)], 401),
+            (
+                "wrong bearer",
+                vec![("Host", host), ("Authorization", wrong)],
+                401,
+            ),
+            (
+                "non-bearer scheme",
+                vec![("Host", host), ("Authorization", bare)],
+                401,
+            ),
+            (
+                "duplicate authorization",
+                vec![
+                    ("Host", host),
+                    ("Authorization", good),
+                    ("Authorization", good),
+                ],
+                401,
+            ),
+            (
+                "duplicate with a wrong value",
+                vec![
+                    ("Host", host),
+                    ("Authorization", good),
+                    ("Authorization", wrong),
+                ],
+                401,
+            ),
+            (
+                "browser origin",
+                vec![
+                    ("Host", host),
+                    ("Authorization", good),
+                    ("Origin", "https://example.invalid"),
+                ],
+                403,
+            ),
+            (
+                "wrong host",
+                vec![("Host", "127.0.0.1:1"), ("Authorization", good)],
+                403,
+            ),
+            (
+                "localhost name",
+                vec![("Host", named), ("Authorization", good)],
+                403,
+            ),
+        ];
+        for (name, headers, status) in cases {
+            for body in [LIST, CALL] {
+                let (code, reply) = local.post(&headers, body);
+                assert_eq!(code, status, "{name}: {reply}");
+                assert!(reply.is_empty(), "{name}: {reply}");
+            }
+        }
+        assert!(
+            local.backend_untouched(),
+            "a rejected request reached the backend"
+        );
+
+        let headers = [("Host", host), ("Authorization", good)];
+        let (code, reply) = local.post(&headers, LIST);
+        assert_eq!(code, 200, "{reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert!(
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "do_stuff"),
+            "{reply}"
+        );
+        assert!(local.started.exists());
+        let (code, reply) = local.post(&headers, CALL);
+        assert_eq!(code, 200, "{reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_eq!(
+            std::fs::read_to_string(&local.calls).unwrap().trim(),
+            "do_stuff"
+        );
+    }
+}
+
 #[test]
 fn result_search_combines_one_line_and_one_passage_by_default() {
     let (_dir, path) = saved("alpha beta\nbeta alpha\nmore context\n");

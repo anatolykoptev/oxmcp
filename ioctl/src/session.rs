@@ -1,89 +1,54 @@
 // Modified in OxMCP.
-use std::io::{self, BufRead, Write};
+use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail};
 use oxmcp_vfs::MAX_TOOL_INPUT;
 use serde_json::{Map, Value};
 
-use crate::protocol::{RUN_TEXT, Search, write_result_searching};
-
-pub(crate) enum Line {
-    Eof,
-    TooLong,
-    Request(Vec<u8>),
-}
-
-// One request line, without its newline. A line over `limit` is skipped as it
-// is read, so it never takes more memory than the limit.
-pub(crate) fn read_line(input: &mut impl BufRead, limit: usize) -> io::Result<Line> {
-    let mut line = Vec::new();
-    let mut too_long = false;
-    let mut started = false;
-    loop {
-        let buffer = input.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok(match (started, too_long) {
-                (false, _) => Line::Eof,
-                (true, true) => Line::TooLong,
-                (true, false) => Line::Request(line),
-            });
-        }
-        started = true;
-        let newline = buffer.iter().position(|&byte| byte == b'\n');
-        let chunk = &buffer[..newline.unwrap_or(buffer.len())];
-        if too_long || chunk.len() > limit - line.len() {
-            too_long = true;
-            line = Vec::new();
-        } else {
-            line.extend_from_slice(chunk);
-        }
-        let used = newline.map_or(buffer.len(), |index| index + 1);
-        input.consume(used);
-        if newline.is_some() {
-            return Ok(if too_long {
-                Line::TooLong
-            } else {
-                Line::Request(line)
-            });
-        }
-    }
-}
+use crate::protocol::{RUN_TEXT, Request, Saved, Search, read_request, write_result_searching};
 
 // The session accepts untrusted JSON lines. MCP requests already came from an object.
 fn render_with_search<Call>(
     call: &mut Call,
     request: &[u8],
     search: Option<Search>,
-) -> Result<(Vec<u8>, bool)>
+) -> Result<(Vec<u8>, bool, Saved)>
 where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
 {
     serde_json::from_slice::<Map<String, Value>>(request).context("expected a JSON object")?;
     let (bytes, status) = call(request)?;
-    let out = render_result(&bytes, status, search)?;
+    let (out, saved) = render_result(&bytes, status, search)?;
     let json = status != RUN_TEXT && serde_json::from_slice::<Value>(&out).is_ok();
-    Ok((out, json))
+    Ok((out, json, saved))
 }
 
-pub(crate) fn render_result(bytes: &[u8], status: i32, search: Option<Search>) -> Result<Vec<u8>> {
+// The saved files stay the caller's until the rendered text has been delivered.
+pub(crate) fn render_result(
+    bytes: &[u8],
+    status: i32,
+    search: Option<Search>,
+) -> Result<(Vec<u8>, Saved)> {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    if !write_result_searching(bytes, false, true, status, search, &mut out, &mut err)? {
+    let (delivered, saved) =
+        write_result_searching(bytes, false, true, status, search, &mut out, &mut err)?;
+    if !delivered {
         let message = String::from_utf8_lossy(&err);
         bail!("{}", message.strip_suffix('\n').unwrap_or(&message));
     }
     if status == RUN_TEXT {
-        return Ok(out);
+        return Ok((out, saved));
     }
     out.truncate(out.strip_suffix(b"\n").map_or(out.len(), <[u8]>::len));
-    Ok(out)
+    Ok((out, saved))
 }
 
-fn answer<Call>(call: &mut Call, request: &[u8]) -> Result<Vec<u8>>
+fn answer<Call>(call: &mut Call, request: &[u8]) -> Result<(Vec<u8>, Saved)>
 where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
 {
-    let (result, json) = render_with_search(call, request, None)?;
+    let (result, json, saved) = render_with_search(call, request, None)?;
     let mut line = Vec::with_capacity(result.len() + 32);
     line.extend_from_slice(br#"{"ok":true,"result":"#);
     if json {
@@ -98,7 +63,7 @@ where
         serde_json::to_writer(&mut line, &String::from_utf8_lossy(&result))?;
     }
     line.push(b'}');
-    Ok(line)
+    Ok((line, saved))
 }
 
 fn failure(error: &anyhow::Error) -> Result<Vec<u8>> {
@@ -118,28 +83,44 @@ where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
 {
     loop {
-        let answered = match read_line(&mut input, MAX_TOOL_INPUT).context("reading a request")? {
-            Line::Eof => return Ok(()),
-            Line::TooLong => Err(anyhow::anyhow!("tool arguments exceed 8 MiB")),
-            Line::Request(request) => answer(&mut call, &request),
-        };
-        let mut line = match answered {
-            Ok(line) => line,
-            Err(error) => failure(&error)?,
+        let answered =
+            match read_request(&mut input, MAX_TOOL_INPUT).context("reading a request")? {
+                Request::Eof => return Ok(()),
+                Request::TooLong => Err(anyhow::anyhow!("tool arguments exceed 8 MiB")),
+                Request::Line(request) => answer(&mut call, &request),
+            };
+        let (mut line, saved) = match answered {
+            Ok(answered) => answered,
+            Err(error) => (failure(&error)?, Saved::default()),
         };
         line.push(b'\n');
         output.write_all(&line).context("writing a response")?;
         output.flush().context("writing a response")?;
+        saved.keep();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::io::{self, Cursor};
 
     use super::*;
     use crate::protocol::SPILL_BYTES;
     use crate::{RUN_CONTENT, RUN_FAILED, RUN_SUCCEEDED};
+
+    // The saved files stay, as they do once a response is delivered.
+    fn render_kept<Call>(
+        call: &mut Call,
+        request: &[u8],
+        search: Option<Search>,
+    ) -> Result<(Vec<u8>, bool)>
+    where
+        Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
+    {
+        let (out, json, saved) = render_with_search(call, request, search)?;
+        saved.keep();
+        Ok((out, json))
+    }
 
     fn session(input: &[u8], mut call: impl FnMut(&[u8]) -> Result<(Vec<u8>, i32)>) -> Vec<String> {
         let mut output = Vec::new();
@@ -313,8 +294,7 @@ mod tests {
         }
         text.push_str("# Fault\nupstream timeout reached\n");
         let mut call = |_: &[u8]| Ok::<_, anyhow::Error>((serde_json::to_vec(&text)?, RUN_TEXT));
-        let (found, json) =
-            render_with_search(&mut call, b"{}", terms("upstream timeout")).unwrap();
+        let (found, json) = render_kept(&mut call, b"{}", terms("upstream timeout")).unwrap();
         assert!(!json);
         let found = String::from_utf8(found).unwrap();
         let (path, rest) = found
@@ -333,7 +313,7 @@ mod tests {
         );
 
         for search in [terms("kubernetes"), terms(" , "), None] {
-            let (out, _) = render_with_search(&mut call, b"{}", search).unwrap();
+            let (out, _) = render_kept(&mut call, b"{}", search).unwrap();
             let out = String::from_utf8(out).unwrap();
             assert!(
                 out.contains(" bytes). Search first with oxmcp result-search"),
@@ -346,7 +326,7 @@ mod tests {
 
         let mut small =
             |_: &[u8]| -> Result<_> { Ok((br#""short upstream timeout""#.to_vec(), RUN_TEXT)) };
-        let (out, _) = render_with_search(&mut small, b"{}", terms("upstream")).unwrap();
+        let (out, _) = render_kept(&mut small, b"{}", terms("upstream")).unwrap();
         assert_eq!(out, b"short upstream timeout");
         let mut failed = |_: &[u8]| -> Result<_> {
             Ok((
@@ -354,8 +334,34 @@ mod tests {
                 RUN_FAILED,
             ))
         };
-        let error = render_with_search(&mut failed, b"{}", terms("upstream")).unwrap_err();
+        let error = render_kept(&mut failed, b"{}", terms("upstream")).unwrap_err();
         assert_eq!(format!("{error}"), r#"{"isError":true,"error":"upstream"}"#);
+    }
+
+    #[test]
+    fn a_saved_file_is_removed_when_its_response_is_not_delivered() {
+        struct Failing<'a>(&'a mut Vec<u8>);
+        impl Write for Failing<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let big = format!(r#"{{"data":"{}"}}"#, "x".repeat(SPILL_BYTES));
+        let mut attempted = Vec::new();
+        let call = |_: &[u8]| Ok((big.clone().into_bytes(), RUN_SUCCEEDED));
+        run(call, Cursor::new(b"{}\n"), Failing(&mut attempted)).unwrap_err();
+        let response: Value = serde_json::from_slice(&attempted).unwrap();
+        let notice = response["result"].as_str().unwrap();
+        let (path, _) = notice
+            .strip_prefix("result saved to ")
+            .unwrap()
+            .split_once(" (")
+            .unwrap();
+        assert!(!std::path::Path::new(path).exists());
     }
 
     #[test]

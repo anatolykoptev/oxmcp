@@ -31,6 +31,11 @@ FILES = {SKILL: DOC, "skill://org/demo/ref/a.txt": "support\n", NATIVE: "# Nativ
 FIXTURE_NAME = (
     sys.argv[sys.argv.index("--fixture-name") + 1] if "--fixture-name" in sys.argv else ""
 )
+WRITABLE_LOOKUP = (
+    Path(sys.argv[sys.argv.index("--writable-lookup") + 1])
+    if "--writable-lookup" in sys.argv
+    else None
+)
 UNIQUE_SKILL = f"skill://org/{FIXTURE_NAME}_only/SKILL.md"
 if FIXTURE_NAME:
     FILES[SKILL] += f"Server: {FIXTURE_NAME}\n"
@@ -237,6 +242,7 @@ def dispatch(method, params):
                     **(
                         {"annotations": {"readOnlyHint": True}}
                         if name in {"lookup", "fail", "rpc_error"}
+                        and not (name == "lookup" and WRITABLE_LOOKUP and WRITABLE_LOOKUP.exists())
                         else {}
                     ),
                 }

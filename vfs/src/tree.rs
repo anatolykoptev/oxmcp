@@ -47,7 +47,14 @@ pub(crate) struct Resource {
 pub(crate) struct Tool {
     // Exact-size, so a tool keeps the memory an entry cost before its image became `Bytes`.
     pub(crate) name: Box<str>,
+    #[cfg(target_os = "macos")]
+    pub(crate) definition: [u8; 32],
     pub(crate) executable: Executable,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn tool_definition(descriptor: &Value) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(descriptor)?).into())
 }
 
 #[derive(Clone, Debug)]
@@ -591,18 +598,24 @@ impl Paths {
             ToolForm::Bash {
                 helper,
                 interpreter,
+                script_helper,
             } => {
                 let available = self
                     .bytes
                     .remaining()
                     .saturating_sub(include_bytes!("tool.sh").len())
-                    .saturating_sub(crate::tool::tool_shebang_len(helper, interpreter));
+                    .saturating_sub(crate::tool::tool_shebang_len(
+                        helper,
+                        interpreter,
+                        *script_helper,
+                    ));
                 crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), available)
                     .context("catalog exceeds mount byte limit")?;
                 (
                     Executable::script(crate::tool::script(
                         helper,
                         interpreter,
+                        *script_helper,
                         name,
                         desc,
                         read_only_filter,
@@ -634,6 +647,8 @@ impl Paths {
         Ok(Entry {
             kind: Kind::Tool(Tool {
                 name: name.into(),
+                #[cfg(target_os = "macos")]
+                definition: tool_definition(desc)?,
                 executable,
             }),
             attrs,
@@ -1288,6 +1303,7 @@ impl Tree {
             let ToolForm::Bash {
                 helper,
                 interpreter,
+                ..
             } = tools
             else {
                 unreachable!()
@@ -1404,6 +1420,7 @@ impl Tree {
             ToolForm::Bash {
                 helper,
                 interpreter,
+                ..
             },
         ) = (tree.nodes[0].child("search"), tools)
         {
@@ -1667,6 +1684,7 @@ mod tests {
         let form = ToolForm::Bash {
             helper: helper.into(),
             interpreter: interpreter.into(),
+            script_helper: true,
         };
         let shebang = b"#!/nix/store/example-bash/bin/bash\n";
         let helper_bytes =
@@ -1706,6 +1724,31 @@ mod tests {
             expected
         );
         assert_eq!(exact.remaining(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn script_helper_selects_the_direct_helper_shebang_and_keeps_fallback_metadata() {
+        let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
+        for (script_helper, first) in [
+            (true, &b"#!/opt/oxmcp-tool script\n"[..]),
+            (false, &b"#!/bin/bash\n"[..]),
+        ] {
+            let form = ToolForm::Bash {
+                helper: "/opt/oxmcp-tool".into(),
+                interpreter: "/bin/bash".into(),
+                script_helper,
+            };
+            let entry = Paths::default()
+                .tool_entry("lookup", &desc, &form, "lookup", false)
+                .unwrap();
+            let Kind::Tool(tool) = &entry.kind else {
+                unreachable!()
+            };
+            assert!(tool.executable.image.starts_with(first));
+            let parsed = crate::tool::parse_script(&tool.executable.image).unwrap();
+            assert_eq!(parsed.input_schema, Some(desc["inputSchema"].clone()));
+        }
     }
 
     fn inode_at(tree: &Tree, path: &str) -> u64 {

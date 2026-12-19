@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use oxmcp_ioctl::bm25::{self, append_visible};
+use oxmcp_ioctl::{Request, read_request};
 use serde_json::Value;
 
 const USAGE: &str = "\
@@ -842,51 +843,6 @@ impl Snapshot {
     }
 }
 
-enum Request {
-    Eof,
-    TooLong,
-    Line(Vec<u8>),
-}
-
-// One request line without its newline. A line over the limit is skipped as it is read.
-fn read_request(input: &mut impl BufRead) -> io::Result<Request> {
-    let mut line = Vec::new();
-    let mut too_long = false;
-    let mut started = false;
-    loop {
-        let buffer = match input.fill_buf() {
-            Ok(buffer) => buffer,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        if buffer.is_empty() {
-            return Ok(match (started, too_long) {
-                (false, _) => Request::Eof,
-                (true, true) => Request::TooLong,
-                (true, false) => Request::Line(line),
-            });
-        }
-        started = true;
-        let newline = buffer.iter().position(|&byte| byte == b'\n');
-        let chunk = &buffer[..newline.unwrap_or(buffer.len())];
-        if too_long || chunk.len() > MAX_REQUEST_BYTES - line.len() {
-            too_long = true;
-            line = Vec::new();
-        } else {
-            line.extend_from_slice(chunk);
-        }
-        let used = newline.map_or(buffer.len(), |index| index + 1);
-        input.consume(used);
-        if newline.is_some() {
-            return Ok(if too_long {
-                Request::TooLong
-            } else {
-                Request::Line(line)
-            });
-        }
-    }
-}
-
 fn parse_request(request: &[u8]) -> Result<(Vec<String>, Mode), String> {
     let Value::Object(mut fields) =
         serde_json::from_slice(request).map_err(|error| format!("invalid JSON: {error}"))?
@@ -947,7 +903,7 @@ fn spawn_reader(input: impl Read + Send + 'static) -> io::Result<Receiver<io::Re
         .spawn(move || {
             let mut input = BufReader::with_capacity(READ_BUFFER, input);
             loop {
-                let request = read_request(&mut input);
+                let request = read_request(&mut input, MAX_REQUEST_BYTES);
                 let last = !matches!(request, Ok(Request::Line(_) | Request::TooLong));
                 if sender.send(request).is_err() || last {
                     return;

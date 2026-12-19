@@ -26,6 +26,6 @@ pub use linux::{
 pub mod windows;
 
 pub use protocol::{
-    ByteBudget, FRAME, ProtocolError, RUN_CONTENT, RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT,
-    write_result,
+    ByteBudget, FRAME, ProtocolError, RUN_CONTENT, RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT, Request,
+    read_request, write_result,
 };

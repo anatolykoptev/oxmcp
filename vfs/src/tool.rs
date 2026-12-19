@@ -46,8 +46,9 @@ const HELPER_SHEBANG_ARG: &[u8] = b" script";
 const SHEBANG_LIMIT: usize = 120;
 
 // Run the helper directly when the kernel can pass its path intact, so that a call skips Bash.
-fn helper_shebang(helper: &Path) -> Option<&[u8]> {
-    if !cfg!(target_os = "macos") || helper.file_name()? != "oxmcp-tool" {
+// An old helper without `script` support (script_helper false) always gets the Bash wrapper.
+fn helper_shebang(helper: &Path, script_helper: bool) -> Option<&[u8]> {
+    if !script_helper || !cfg!(target_os = "macos") || helper.file_name()? != "oxmcp-tool" {
         return None;
     }
     let bytes = helper.as_os_str().as_encoded_bytes();
@@ -59,18 +60,18 @@ fn helper_shebang(helper: &Path) -> Option<&[u8]> {
     (helper.is_absolute() && plain && fits).then_some(bytes)
 }
 
-pub(crate) fn tool_shebang_len(helper: &Path, interpreter: &Path) -> usize {
-    helper_shebang(helper).map_or_else(
+pub(crate) fn tool_shebang_len(helper: &Path, interpreter: &Path, script_helper: bool) -> usize {
+    helper_shebang(helper, script_helper).map_or_else(
         || script_shebang_len(interpreter),
         |bytes| b"#!\n".len() + bytes.len() + HELPER_SHEBANG_ARG.len(),
     )
 }
 
-fn tool_shebang(helper: &Path, interpreter: &Path) -> Vec<u8> {
-    let Some(bytes) = helper_shebang(helper) else {
+fn tool_shebang(helper: &Path, interpreter: &Path, script_helper: bool) -> Vec<u8> {
+    let Some(bytes) = helper_shebang(helper, script_helper) else {
         return script_shebang(interpreter);
     };
-    let mut line = Vec::with_capacity(tool_shebang_len(helper, interpreter));
+    let mut line = Vec::with_capacity(tool_shebang_len(helper, interpreter, script_helper));
     line.extend_from_slice(b"#!");
     line.extend_from_slice(bytes);
     line.extend_from_slice(HELPER_SHEBANG_ARG);
@@ -273,6 +274,7 @@ fn rename_synopsis(help: &str, old: &str, new: &str) -> String {
 pub(crate) fn script(
     helper: &Path,
     interpreter: &Path,
+    script_helper: bool,
     name: &str,
     desc: &Value,
     read_only_filter: bool,
@@ -280,10 +282,10 @@ pub(crate) fn script(
     script_with_limits(
         helper,
         interpreter,
+        script_helper,
         name,
         desc,
-        HELP_LIMIT,
-        OPTION_LIMIT,
+        (HELP_LIMIT, OPTION_LIMIT),
         read_only_filter,
     )
 }
@@ -291,10 +293,10 @@ pub(crate) fn script(
 fn script_with_limits(
     helper: &Path,
     interpreter: &Path,
+    script_helper: bool,
     name: &str,
     desc: &Value,
-    help_limit: usize,
-    option_limit: usize,
+    (help_limit, option_limit): (usize, usize),
     read_only_filter: bool,
 ) -> Vec<u8> {
     let ToolHelp {
@@ -303,7 +305,7 @@ fn script_with_limits(
         table,
         options,
     } = ToolHelp::new(
-        tool_shebang(helper, interpreter),
+        tool_shebang(helper, interpreter, script_helper),
         name,
         desc,
         help_limit,
@@ -312,9 +314,10 @@ fn script_with_limits(
     let mut out = header;
     out.extend_from_slice(b"\n# --- Executable logic ---\ndriver=");
     shell_word(&mut out, helper.as_os_str().as_encoded_bytes());
-    if helper_shebang(helper).is_some() {
+    // macOS reads every tool's metadata back from the last line, including a Bash fallback.
+    let hints = cfg!(target_os = "macos").then(|| {
         let (options, fallback) = option_hints(options);
-        let hints = ScriptHints {
+        ScriptHints {
             read_only: read_only_filter
                 && crate::tool_filter::is_read_only(desc)
                 && !matches!(desc["annotations"].get("destructiveHint"), Some(value) if value != false),
@@ -334,10 +337,14 @@ fn script_with_limits(
                 .as_str()
                 .filter(|text| text.len() <= DESCRIPTION_LIMIT)
                 .map(str::to_owned),
-        };
+        }
+    });
+    if let Some(hints) = &hints
+        && helper_shebang(helper, script_helper).is_some()
+    {
         // Keep explicit Bash invocation working as well as direct execution.
         out.extend_from_slice(b"\nexec \"$driver\" script \"$0\" \"$@\"\n# ");
-        serde_json::to_writer(&mut out, &hints).expect("writing string hints to a Vec");
+        serde_json::to_writer(&mut out, hints).expect("writing string hints to a Vec");
         out.push(b'\n');
         return out;
     }
@@ -354,6 +361,16 @@ fn script_with_limits(
     );
     out.extend_from_slice(b"  esac\n}\n");
     out.extend_from_slice(include_bytes!("tool.sh"));
+    if let Some(hints) = &hints {
+        // The wrapper ends in `exec`, so the trailing comment is never run; it only keeps
+        // the read-only hint and schema for the macOS adapter.
+        if out.last() != Some(&b'\n') {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"# ");
+        serde_json::to_writer(&mut out, hints).expect("writing string hints to a Vec");
+        out.push(b'\n');
+    }
     out
 }
 
@@ -535,6 +552,7 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
     let shell = script(
         Path::new("oxmcp-tool"),
         Path::new(DEFAULT_BASH),
+        false,
         "nul.",
         &schema,
         false,
@@ -608,6 +626,7 @@ fn reserved_local_options_match_the_help_page() {
     let rendered = script(
         Path::new("oxmcp-tool"),
         Path::new(DEFAULT_BASH),
+        false,
         "t",
         &desc,
         false,

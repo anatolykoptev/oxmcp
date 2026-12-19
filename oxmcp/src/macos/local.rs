@@ -16,7 +16,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use oxmcp_vfs::{LocalServer, local_token};
+use oxmcp_vfs::{LocalServer, SERVER_FLAG, local_token};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -158,14 +158,14 @@ pub(super) async fn run(args: &[OsString]) -> Result<()> {
             anyhow::bail!("missing command")
         };
         ensure!(
-            flag == "--server" && cmd == "--command",
-            "expected --server NAME --command PROGRAM"
+            flag == SERVER_FLAG && cmd == "--command",
+            "expected {SERVER_FLAG} NAME --command PROGRAM"
         );
         let name = name.to_str().context("invalid server name")?;
         validate_name(name)?;
         let n = args
             .iter()
-            .position(|v| v == "--server")
+            .position(|v| v == SERVER_FLAG)
             .unwrap_or(args.len());
         let path = format!("/servers/{name}/mcp");
         ensure!(!servers.contains_key(&path), "duplicate server");
