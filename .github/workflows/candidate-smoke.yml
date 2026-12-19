@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
-          ref: b6ed5418657685bd104781f7adaa707e9356de3f
+          ref: b5db6e8d6db73a4ddfc94d233905d8e238a57d16
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -32,6 +32,16 @@ jobs:
           cargo build --locked -p oxmcp-tool
           npm install --no-fund --no-audit --prefix "$RUNNER_TEMP/legacy" oxmcp@0.4.5
           python3 ../.github/scripts/check-helper.py target/debug/oxmcp "$RUNNER_TEMP/legacy/node_modules/oxmcp/vendor/oxmcp-tool" target/debug/oxmcp-tool
+      - name: Verify delivered results with parentheses in the temporary directory
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          mkdir "$dir/results (test)"
+          echo unrelated > "$dir/results"
+          TMPDIR="$dir/results (test)" cargo test --locked -p oxmcp-ioctl --lib -- mcp::tests:: session::tests::
+          grep -Fxq unrelated "$dir/results"
+          echo 'PASS: unrelated file preserved'
       - name: Check assertion failures for selected regressions in a disposable checkout
         if: success() || failure()
         working-directory: candidate
@@ -46,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b6ed5418657685bd104781f7adaa707e9356de3f
+          ref: b5db6e8d6db73a4ddfc94d233905d8e238a57d16
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:

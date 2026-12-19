@@ -39,7 +39,7 @@ reject("oxmcp-ioctl", [
 change("vfs/src/tool/args.rs", 'if arg == "--help" {', 'if arg == "--unused" {')
 change("vfs/src/tool/args.rs", 'return Err("--help takes no value.".into());', 'return Ok(ToolArgs::Help);')
 change("vfs/src/tool/args.rs", "spill: spill.unwrap_or(true)", "spill: spill.unwrap_or(false)")
-change("vfs/src/session/local.rs", "fresh.published = Some(published)", "fresh.published = None")
+change("vfs/src/session/local.rs", "!Arc::ptr_eq(published, &current.tools)", "false")
 change("vfs/src/tool.rs", "helper.is_absolute() && plain && fits", "plain && fits")
 change("vfs/src/tool.rs", "read_only: read_only_filter", "read_only: false")
 change("vfs/src/tool.rs", 'input_schema: Some(&desc["inputSchema"])', 'input_schema: None::<&Value>')
