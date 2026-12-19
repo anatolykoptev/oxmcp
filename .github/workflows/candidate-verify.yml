@@ -1,0 +1,49 @@
+name: Release candidate verification
+on:
+  push:
+    branches: [codex/oxmcp-verify-107]
+permissions:
+  contents: read
+jobs:
+  oxred:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: stable
+          cache: false
+      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
+        with:
+          base: a3986e3cb709f54a065aa141257da4cc0040bfa5
+          head: a12fa5575586f463c4f2fc28c8dd6e20b770b269
+          args: --agent codex
+          json-path: oxred-107.json
+  packages:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a12fa5575586f463c4f2fc28c8dd6e20b770b269
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+      - name: Inspect release contents
+        run: |
+          for pkg in oxmcp-vfs oxmcp-ioctl oxmcp-tool oxmcp; do
+            cargo package --locked --list -p "$pkg" > "$RUNNER_TEMP/$pkg.files"
+            wc -l "$RUNNER_TEMP/$pkg.files"
+          done
+          grep -Fx src/session/local.rs "$RUNNER_TEMP/oxmcp-vfs.files"
+          grep -Fx src/bm25.rs "$RUNNER_TEMP/oxmcp-ioctl.files"
+          grep -Fx src/session.rs "$RUNNER_TEMP/oxmcp-ioctl.files"
+          grep -Fx src/macos/local.rs "$RUNNER_TEMP/oxmcp.files"
+          grep -Fx src/result_search.rs "$RUNNER_TEMP/oxmcp.files"
+          cd npm
+          npm pack --ignore-scripts --dry-run
