@@ -2377,6 +2377,8 @@ mod tests {
         let stat = match stat {
             Ok(stat) => stat,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            // A task reaped after procfs opened the file can disappear during the read.
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return None,
             Err(error) => panic!("reading /proc/{pid}/stat: {error}"),
         };
         let (_, fields) = stat
@@ -2433,6 +2435,8 @@ mod tests {
             proc_state(Err(std::io::ErrorKind::NotFound.into()), 7),
             None
         );
+        let reaped = std::io::Error::from_raw_os_error(libc::ESRCH);
+        assert_eq!(proc_state(Err(reaped), 7), None);
     }
 
     #[cfg(target_os = "linux")]
