@@ -53,9 +53,11 @@ make preflight                 # fmt, clippy -D warnings, workspace tests, live 
 cargo test --manifest-path third_party/nfs3_server/Cargo.toml
 ```
 
-For changes to frame decoding or argument buffer growth, the [Kani workflow](.github/workflows/kani.yml) runs separately from `make preflight`. To reproduce it, install the Kani version pinned in that workflow, run `cargo kani setup`, then run `make kani`.
+The [Kani workflow](.github/workflows/kani.yml) checks the protocol and server lifecycle separately from `make preflight`. To reproduce it, install the Kani version pinned in that workflow, run `cargo kani setup`, then run `make kani`.
 
-The decoder proof covers arbitrary bytes from an empty input through one byte beyond a full frame. The buffer proof starts with a valid buffer and checks every possible incoming slice length against `MAX_TOOL_INPUT`. It checks the capacity calculation. Allocation and shared budget enforcement remain covered by the regular tests.
+The decoder proof covers arbitrary bytes from an empty input through one byte beyond a full frame. The buffer proof checks the capacity calculation for every possible incoming slice length starting with a valid buffer. The regular tests exercise allocation and shared budget enforcement.
+
+The supervisor proofs check two consecutive requests under the state lock with no intervening completion, and the idle decision for a live server. They use opaque handles and unsigned 64-bit nanosecond timestamps. The Tokio tests exercise scheduling, cancellation, and the actual handoff between starting and stopping.
 
 On Windows, the workspace commands run the portable tests. The live WinFsp tests need a Windows machine with the prerequisites above and a free drive letter from `M:` to `Z:`:
 

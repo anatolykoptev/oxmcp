@@ -3,7 +3,7 @@
 //! cleanly at shutdown.
 
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Add, Deref};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -240,6 +240,74 @@ struct State<L: Link> {
     stopping: Option<watch::Receiver<Option<Result<(), String>>>>,
 }
 
+#[derive(PartialEq)]
+enum Acquire<S, L, A> {
+    Shutdown,
+    Wait(S),
+    Reuse(L),
+    Join(A),
+    Start(A),
+}
+
+// Publish the attempt under the same lock that decides which caller starts it.
+fn acquire<S: Clone, L: Clone, A: Clone>(
+    shutdown: bool,
+    stopping: Option<&S>,
+    link: &mut Option<L>,
+    attempt: &mut Option<A>,
+    is_closed: impl FnOnce(&L) -> bool,
+    new_attempt: impl FnOnce() -> A,
+) -> Acquire<S, L, A> {
+    if shutdown {
+        return Acquire::Shutdown;
+    }
+    if let Some(stopping) = stopping {
+        return Acquire::Wait(stopping.clone());
+    }
+    if let Some(current) = link {
+        if !is_closed(current) {
+            return Acquire::Reuse(current.clone());
+        }
+        *link = None;
+    }
+    if let Some(pending) = attempt {
+        return Acquire::Join(pending.clone());
+    }
+    let pending = new_attempt();
+    *attempt = Some(pending.clone());
+    Acquire::Start(pending)
+}
+
+#[derive(PartialEq)]
+enum IdleCheck<T, H> {
+    Busy,
+    Until(T),
+    Held(H),
+    Expired,
+}
+
+fn check_idle<T: Ord + Add<Duration, Output = T>, H>(
+    held: usize,
+    behind: usize,
+    idle_since: T,
+    held_at: T,
+    timeout: Duration,
+    now: impl FnOnce() -> T,
+    hold: impl FnOnce() -> Option<H>,
+) -> IdleCheck<T, H> {
+    if held > behind {
+        return IdleCheck::Busy;
+    }
+    let deadline = idle_since.max(held_at) + timeout;
+    if now() < deadline {
+        return IdleCheck::Until(deadline);
+    }
+    match hold() {
+        Some(reason) => IdleCheck::Held(reason),
+        None => IdleCheck::Expired,
+    }
+}
+
 /// What the reaper does next, as decided under the state lock.
 enum Step<L> {
     Wait,
@@ -280,17 +348,23 @@ impl<L: Link> State<L> {
             return Step::Wait;
         };
         let activity = *self.generation.leases.borrow();
-        if activity.held > activity.behind {
-            return Step::Wait;
-        }
-        let deadline = activity.idle_since.max(self.held_at) + idle;
-        if Instant::now() < deadline {
-            return Step::Until(deadline);
-        }
-        if let Some(reason) = link.idle_hold() {
-            self.hold = Some(reason);
-            self.held_at = Instant::now();
-            return Step::Held(self.held_at + idle);
+        match check_idle(
+            activity.held,
+            activity.behind,
+            activity.idle_since,
+            self.held_at,
+            idle,
+            Instant::now,
+            || link.idle_hold(),
+        ) {
+            IdleCheck::Busy => return Step::Wait,
+            IdleCheck::Until(deadline) => return Step::Until(deadline),
+            IdleCheck::Held(reason) => {
+                self.hold = Some(reason);
+                self.held_at = Instant::now();
+                return Step::Held(self.held_at + idle);
+            }
+            IdleCheck::Expired => {}
         }
         let (finished, stopping) = watch::channel(None);
         self.link = None;
@@ -448,30 +522,25 @@ impl<L: Link> Supervisor<L> {
     pub(crate) async fn lease(self: &Arc<Self>) -> Result<Lease<L>, NotRunning> {
         let attempt = loop {
             let mut stopping = {
-                let mut state = self.state.lock().unwrap();
-                if state.shutdown.is_some() {
-                    return Err(NotRunning::new("shutting down"));
-                }
-                match state.stopping.clone() {
-                    Some(stopping) => stopping,
-                    None => {
-                        if let Some(link) = state.link.clone() {
-                            if !link.is_closed() {
-                                return Ok(state.lease(link));
-                            }
-                            state.link = None;
-                        }
-                        break match state.attempt.clone() {
-                            Some(attempt) => attempt,
-                            None => {
-                                let attempt = Attempt::new();
-                                state.attempt = Some(Arc::clone(&attempt));
-                                state.phase = Phase::Starting;
-                                state.since = SystemTime::now();
-                                Self::spawn_start(Arc::clone(self), Arc::clone(&attempt));
-                                attempt
-                            }
-                        };
+                let mut guard = self.state.lock().unwrap();
+                let state = &mut *guard;
+                match acquire(
+                    state.shutdown.is_some(),
+                    state.stopping.as_ref(),
+                    &mut state.link,
+                    &mut state.attempt,
+                    |link| link.is_closed(),
+                    Attempt::new,
+                ) {
+                    Acquire::Shutdown => return Err(NotRunning::new("shutting down")),
+                    Acquire::Wait(stopping) => stopping,
+                    Acquire::Reuse(link) => return Ok(state.lease(link)),
+                    Acquire::Join(attempt) => break attempt,
+                    Acquire::Start(attempt) => {
+                        state.phase = Phase::Starting;
+                        state.since = SystemTime::now();
+                        Self::spawn_start(Arc::clone(self), Arc::clone(&attempt));
+                        break attempt;
                     }
                 }
             };
@@ -716,6 +785,124 @@ impl<L: Link> Deref for Lease<L> {
 impl<L: Link> Drop for Lease<L> {
     fn drop(&mut self) {
         self.generation.release();
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn callers_share_a_single_start() {
+        let shutdown: bool = kani::any();
+        let stopping: Option<u8> = kani::any();
+        let original: Option<u8> = kani::any();
+        let pending: Option<u8> = kani::any();
+        let closed: bool = kani::any();
+        let fresh: u8 = kani::any();
+        let mut link = original;
+        let mut attempt = pending;
+        let mut starts = 0;
+
+        // Two lock acquisitions with no intervening connection or stop completion.
+        let mut request = || {
+            acquire(
+                shutdown,
+                stopping.as_ref(),
+                &mut link,
+                &mut attempt,
+                |_| closed,
+                || {
+                    starts += 1;
+                    fresh
+                },
+            )
+        };
+        let first = request();
+        let second = request();
+        assert!(starts <= 1);
+        if shutdown || stopping.is_some() {
+            let expected = match stopping {
+                Some(wait) if !shutdown => Acquire::Wait(wait),
+                _ => Acquire::Shutdown,
+            };
+            assert!(first == expected && second == expected);
+            assert!(starts == 0 && link == original && attempt == pending);
+            kani::cover!(
+                shutdown && stopping.is_some(),
+                "shutdown overrides idle stop"
+            );
+            kani::cover!(!shutdown, "wait for an idle stop");
+        } else if let Some(live) = original.filter(|_| !closed) {
+            assert!(first == Acquire::Reuse(live) && second == first);
+            assert!(starts == 0 && link == original && attempt == pending);
+            kani::cover!(pending.is_none(), "reuse a live server");
+        } else {
+            let shared = pending.unwrap_or(fresh);
+            assert!(link.is_none() && attempt == Some(shared));
+            assert!(second == Acquire::Join(shared));
+            if pending.is_some() {
+                assert!(starts == 0 && first == second);
+                kani::cover!(original.is_none(), "join a pending start");
+            } else {
+                assert!(starts == 1 && first == Acquire::Start(shared));
+                kani::cover!(original.is_none(), "first use");
+                kani::cover!(original.is_some(), "replace a closed server");
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn idle_stop_requires_quiet_and_no_hold() {
+        let held: usize = kani::any();
+        let behind: usize = kani::any();
+        kani::assume(behind <= held);
+        let since: u64 = kani::any();
+        let last_hold: u64 = kani::any();
+        let timeout: u64 = kani::any();
+        let now: u64 = kani::any();
+        let reason: Option<u8> = kani::any();
+        let mut probed = false;
+        let action = check_idle(
+            held,
+            behind,
+            Duration::from_nanos(since),
+            Duration::from_nanos(last_hold),
+            Duration::from_nanos(timeout),
+            || Duration::from_nanos(now),
+            || {
+                probed = true;
+                reason
+            },
+        );
+
+        let after_release = u128::from(since) + u128::from(timeout);
+        let after_hold = u128::from(last_hold) + u128::from(timeout);
+        let due = u128::from(now) >= after_release && u128::from(now) >= after_hold;
+        assert!(probed == (held == behind && due));
+        assert!((action == IdleCheck::Expired) == (probed && reason.is_none()));
+        if held != behind {
+            assert!(action == IdleCheck::Busy);
+            kani::cover!(due, "active call past the deadline");
+        } else if !due {
+            let IdleCheck::Until(deadline) = action else {
+                panic!("expected a deadline")
+            };
+            assert!(deadline.as_nanos() == after_release.max(after_hold));
+            kani::cover!(
+                u128::from(now) >= after_release,
+                "a hold extended the deadline"
+            );
+        } else if let Some(hold) = reason {
+            assert!(action == IdleCheck::Held(hold));
+            kani::cover!(held == 0, "keep a held server");
+        } else {
+            kani::cover!(behind > 0, "only background waiters remain");
+            kani::cover!(
+                held == 0 && u128::from(now) == after_release,
+                "exact deadline"
+            );
+        }
     }
 }
 

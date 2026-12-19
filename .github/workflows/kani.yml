@@ -3,6 +3,8 @@ name: Kani
 on:
   workflow_dispatch: {}
   push:
+    branches: [main]
+  pull_request:
     paths:
       - '.github/workflows/kani.yml'
       - 'Makefile'
@@ -11,7 +13,9 @@ on:
       - 'ioctl/Cargo.toml'
       - 'ioctl/src/lib.rs'
       - 'ioctl/src/protocol.rs'
+      - 'vfs/Cargo.toml'
       - 'vfs/src/lib.rs'
+      - 'vfs/src/supervisor.rs'
 
 permissions:
   contents: read
@@ -21,7 +25,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  protocol:
+  proofs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -35,5 +39,5 @@ jobs:
         run: |
           cargo install --locked kani-verifier --version '=0.68.0'
           cargo kani setup
-      - name: Verify the protocol
+      - name: Verify the protocol and server lifecycle
         run: make kani
