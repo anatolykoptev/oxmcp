@@ -6,7 +6,7 @@ exclude = ["third_party/nfs3_server"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.6"
+version = "0.4.7"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/anatolykoptev/oxmcp"
@@ -38,9 +38,9 @@ url = "2"
 zeroize = "1"
 windows-sys = "0.61.2"
 # Versions of the published workspace crates: release-please bumps them with the workspace version.
-oxmcp-ioctl = { path = "ioctl", version = "0.4.6" }
-oxmcp-tool = { path = ".", version = "0.4.6" }
-oxmcp-vfs = { path = "vfs", version = "0.4.6" }
+oxmcp-ioctl = { path = "ioctl", version = "0.4.7" }
+oxmcp-tool = { path = ".", version = "0.4.7" }
+oxmcp-vfs = { path = "vfs", version = "0.4.7" }
 
 [package]
 name = "oxmcp-tool"

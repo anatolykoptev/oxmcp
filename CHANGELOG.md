@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.4.7](https://github.com/anatolykoptev/oxmcp/compare/v0.4.6...v0.4.7) (2026-12-19)
+
+
+### Fixed
+
+* **packaging:** version the NFS server changes for registry publication ([#108](https://github.com/anatolykoptev/oxmcp/issues/108)) ([fd4dcde](https://github.com/anatolykoptev/oxmcp/commit/fd4dcde922941a7037280c5364a1a5fb8cf29d2b))
+
 ## [0.4.6](https://github.com/anatolykoptev/oxmcp/compare/v0.4.5...v0.4.6) (2026-12-19)
 
 
