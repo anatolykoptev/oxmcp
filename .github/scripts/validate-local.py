@@ -13,7 +13,7 @@ with TemporaryDirectory() as tmp:
     helper.write_text('#!/bin/sh\nIFS= read -r value < "' + str(root / "test-token") + '"\nprintf "%s\\n" "$value"\n')
     helper.chmod(0o700)
     token = secrets.token_hex(32)
-    with (root / "test-token").open("x", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+    with open(root / "test-token", "x", opener=lambda p, f: os.open(p, f, 0o600)) as out:
         out.write(token + "\n")
     starts = root / "starts"
     server = root / "backend"
