@@ -1,0 +1,57 @@
+name: Lifecycle verification probe
+on:
+  push:
+    branches: [codex/kani-check-106]
+permissions:
+  contents: read
+jobs:
+  oxred:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: stable
+          cache: false
+      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
+        with:
+          base: afbf205b0326c837d88bf004a72347d79c91f841
+          head: 80f880c9f507cd11a473820ecc414d4721b89ddd
+          args: --agent codex
+          json-path: oxred-106.json
+  controls:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 80f880c9f507cd11a473820ecc414d4721b89ddd
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+      - name: Install verifier
+        run: |
+          cargo install --locked kani-verifier --version '=0.68.0'
+          cargo kani setup
+      - name: Check that both proofs reject incorrect decisions
+        run: |
+          set -euo pipefail
+          file=vfs/src/supervisor.rs
+          sed -i -e 's/return Acquire::Join(pending.clone());/return Acquire::Start(pending.clone());/' \
+                 -e 's/if held > behind {/if held > behind \&\& behind == 0 {/' "$file"
+          git diff -- "$file"
+          for proof in callers_share_a_single_start idle_stop_requires_quiet_and_no_hold; do
+            if cargo kani -p oxmcp-vfs --lib --harness "$proof" > "$proof.log" 2>&1; then
+              echo "Unexpected success for $proof"
+              exit 1
+            fi
+            tail -25 "$proof.log"
+            grep -F "Checking harness supervisor::proofs::$proof" "$proof.log"
+            grep -F 'VERIFICATION:- FAILED' "$proof.log"
+            grep -F 'assertion failed:' "$proof.log"
+          done
