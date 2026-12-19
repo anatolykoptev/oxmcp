@@ -585,6 +585,7 @@ impl Paths {
         desc: &Value,
         tools: &ToolForm,
         command: &str,
+        read_only_filter: bool,
     ) -> Result<Entry> {
         let (executable, mime): (_, &[u8]) = match tools {
             ToolForm::Bash {
@@ -595,11 +596,17 @@ impl Paths {
                     .bytes
                     .remaining()
                     .saturating_sub(include_bytes!("tool.sh").len())
-                    .saturating_sub(crate::tool::script_shebang_len(interpreter));
+                    .saturating_sub(crate::tool::tool_shebang_len(helper, interpreter));
                 crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), available)
                     .context("catalog exceeds mount byte limit")?;
                 (
-                    Executable::script(crate::tool::script(helper, interpreter, name, desc)),
+                    Executable::script(crate::tool::script(
+                        helper,
+                        interpreter,
+                        name,
+                        desc,
+                        read_only_filter,
+                    )),
                     b"text/x-shellscript",
                 )
             }
@@ -635,7 +642,13 @@ impl Paths {
     }
 
     /// Build an executable inode and retain Linux's wire schemas as extended attributes.
-    pub(crate) fn add_tool(&mut self, name: &str, desc: &Value, tools: &ToolForm) -> Result<()> {
+    pub(crate) fn add_tool(
+        &mut self,
+        name: &str,
+        desc: &Value,
+        tools: &ToolForm,
+        read_only_filter: bool,
+    ) -> Result<()> {
         let command = match self.naming {
             NamingPolicy::Posix => component(name),
             NamingPolicy::Windows => windows_names::tool(
@@ -643,7 +656,7 @@ impl Paths {
                 windows_names::MAX_PATH - self.windows_prefix - "tools/".len(),
             ),
         };
-        let entry = self.tool_entry(name, desc, tools, &command)?;
+        let entry = self.tool_entry(name, desc, tools, &command, read_only_filter)?;
         self.insert(vec!["tools".into(), command], entry)
     }
 
@@ -1664,8 +1677,8 @@ mod tests {
             ),
             ..Paths::default()
         };
-        assert!(short.tool_entry(name, &desc, &form, name).is_err());
-        let entry = paths.tool_entry(name, &desc, &form, name).unwrap();
+        assert!(short.tool_entry(name, &desc, &form, name, false).is_err());
+        let entry = paths.tool_entry(name, &desc, &form, name, false).unwrap();
         let Kind::Tool(tool) = &entry.kind else {
             unreachable!()
         };
@@ -1842,7 +1855,7 @@ mod tests {
         let form = ToolForm::bash("oxmcp-tool");
         let desc = json!({"inputSchema": {"type": "object"}, "description": "a tool"});
         for tool in tools {
-            paths.add_tool(tool, &desc, &form).unwrap();
+            paths.add_tool(tool, &desc, &form, false).unwrap();
         }
         for uri in uris {
             add_resource(paths, uri, Entry::resource(uri, &json!({}))).unwrap();

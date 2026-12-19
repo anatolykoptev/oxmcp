@@ -106,6 +106,13 @@ pub struct ParsedArguments {
 }
 
 impl Arguments {
+    /// Accept a complete local request under the same budget as chunked calls.
+    pub fn from_json(input: &[u8], budget: &ByteBudget) -> Result<Self, ProtocolError> {
+        let mut bytes = BufferedInput::default();
+        bytes.append(input, budget)?;
+        Ok(Self(bytes))
+    }
+
     fn bytes(&self) -> &[u8] {
         self.0.as_slice()
     }
@@ -144,7 +151,7 @@ struct Container {
 
 // The raw input has its own reservation. Account for the final allocations and
 // the largest old Vec allocation that might coexist with its replacement.
-fn parse_allocation(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn parse_allocation(bytes: &[u8]) -> Option<usize> {
     let mut containers = [Container {
         opening: 0,
         separators: 0,
@@ -366,6 +373,13 @@ impl Write for OutputBuffer {
 }
 
 impl Packet {
+    pub fn into_result(self) -> (Vec<u8>, i32) {
+        (
+            self.read(self.status.len() as u64, u32::MAX),
+            i32::from_le_bytes(self.status),
+        )
+    }
+
     pub fn error(bytes: &'static [u8]) -> Self {
         Self {
             status: RUN_FAILED.to_le_bytes(),
