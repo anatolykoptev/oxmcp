@@ -1220,7 +1220,8 @@ impl Live {
     // A background cache refresh can happen after a call. A shared group must instead
     // validate its pinned definitions before dispatch, on the very same leased link.
     #[cfg(target_os = "macos")]
-    pub(crate) async fn verify_member(&self, tool: &tree::Tool) -> Result<()> {
+    pub(crate) async fn verify_member(&self, name: &str, definition: Option<&[u8]>) -> Result<()> {
+        let expected = definition.context("missing shared tool definition")?;
         let members = self
             .members
             .get_or_try_init(|| async {
@@ -1249,7 +1250,7 @@ impl Live {
         // Membership was admitted only with explicit, non-destructive read-only hints.
         // The digest includes the full schema and annotations, including absent fields.
         ensure!(
-            members.get(tool.name.as_ref()) == Some(&tool.definition),
+            members.get(name).map(<[u8; 32]>::as_slice) == Some(expected),
             "shared tool definition changed. Restart the group with an updated catalog."
         );
         Ok(())
@@ -1774,6 +1775,7 @@ pub(crate) async fn start_servers(
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
+    mode: crate::ScriptMode,
 ) -> Result<Option<Mounted>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
@@ -1781,7 +1783,10 @@ pub(crate) async fn start_servers(
         "multiple MCP servers require names"
     );
     let names = servers.iter().filter_map(|server| server.name.as_deref());
-    let paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
+    let mut paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
+    for server in &mut paths {
+        server.mode = mode;
+    }
     let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
@@ -3323,6 +3328,7 @@ mod tests {
             NamingPolicy::Posix,
             ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
+            crate::ScriptMode::Bash,
         )
         .await
         .unwrap()

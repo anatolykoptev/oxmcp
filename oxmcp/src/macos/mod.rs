@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use nfs3_server::stream::NfsStreamServer;
-use oxmcp_vfs::{MountOptions, OpenLimits, ToolForm, Vfs, apply_default_cache_dir, parse_mount};
+use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, apply_default_cache_dir, parse_mount};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
@@ -130,11 +130,7 @@ fn helper_supports_script(helper: &std::path::Path) -> bool {
 }
 
 fn mount_options(helper: std::path::PathBuf, request_timeout: Duration) -> MountOptions {
-    let supported = helper_supports_script(&helper);
     let mut options = MountOptions::posix(helper);
-    if let ToolForm::Bash { script_helper, .. } = &mut options.tools {
-        *script_helper = supported;
-    }
     options.request_timeout = request_timeout;
     options.retry_failed = true;
     options
@@ -165,6 +161,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
         .context("binding the control socket")?;
     let nfs = runtime_dir.bind_nfs().context("binding the NFS socket")?;
     let source = MountSource::new(&runtime_dir.nfs_path())?;
+    let native = helper_supports_script(&helper);
     let options = mount_options(helper, request_timeout);
     let limits = OpenLimits {
         handles: 8192,
@@ -187,7 +184,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
     });
     let outcome = async {
         let Some((vfs, sessions)) =
-            Vfs::connect_cancellable(servers, options, Some(limits), stopped(&mut stop)).await?
+            Vfs::connect_macos(servers, options, limits, stopped(&mut stop), native).await?
         else {
             return Ok(());
         };

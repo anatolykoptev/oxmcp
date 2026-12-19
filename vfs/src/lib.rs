@@ -212,14 +212,25 @@ pub enum NamingPolicy {
     Windows,
 }
 
+/// How the adapter will use generated POSIX tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptMode {
+    /// Use Bash and the original helper invocation protocol.
+    Bash,
+    /// Use the helper directly when the interpreter path permits it.
+    #[cfg(target_os = "macos")]
+    Native,
+    /// Keep metadata for a logical, read-only group without executing its scripts.
+    #[cfg(target_os = "macos")]
+    Shared,
+}
+
 /// Bytes exposed by tool and search inodes.
 #[derive(Clone)]
 pub enum ToolForm {
     Bash {
         helper: PathBuf,
         interpreter: PathBuf,
-        /// The helper understands `script`, so macOS tools may use it as their interpreter.
-        script_helper: bool,
     },
     Executable(Arc<[u8]>),
 }
@@ -232,7 +243,6 @@ impl ToolForm {
         Self::Bash {
             helper: helper.into(),
             interpreter: DEFAULT_BASH.into(),
-            script_helper: false,
         }
     }
 }
@@ -444,9 +454,15 @@ impl Vfs {
         options: MountOptions,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
-        Self::connect_inner(servers, options, limits, std::future::pending(), false)
-            .await
-            .map(|mounted| mounted.expect("startup has no external stop signal"))
+        Self::connect_inner(
+            servers,
+            options,
+            limits,
+            std::future::pending(),
+            ScriptMode::Bash,
+        )
+        .await
+        .map(|mounted| mounted.expect("startup has no external stop signal"))
     }
 
     /// Cancel Windows discovery and shut down any sessions that have connected.
@@ -457,7 +473,24 @@ impl Vfs {
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
-        Self::connect_inner(servers, options, limits, stop, false).await
+        Self::connect_inner(servers, options, limits, stop, ScriptMode::Bash).await
+    }
+
+    /// Mount with the helper protocol detected by the macOS adapter.
+    #[cfg(target_os = "macos")]
+    pub async fn connect_macos(
+        servers: Vec<Server>,
+        options: MountOptions,
+        limits: OpenLimits,
+        stop: impl Future<Output = ()>,
+        native: bool,
+    ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
+        let mode = if native {
+            ScriptMode::Native
+        } else {
+            ScriptMode::Bash
+        };
+        Self::connect_inner(servers, options, Some(limits), stop, mode).await
     }
 
     /// A shared group binds its advertised read-only definitions to every new connection.
@@ -470,10 +503,7 @@ impl Vfs {
         // This logical catalog supplies metadata only. No scripts are executed.
         let mut options = MountOptions::posix("/oxmcp-tool");
         options.request_timeout = timeout;
-        if let ToolForm::Bash { script_helper, .. } = &mut options.tools {
-            *script_helper = true;
-        }
-        Self::connect_inner(servers, options, None, stop, true).await
+        Self::connect_inner(servers, options, None, stop, ScriptMode::Shared).await
     }
 
     async fn connect_inner(
@@ -481,7 +511,7 @@ impl Vfs {
         options: MountOptions,
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
-        _shared_group: bool,
+        mode: ScriptMode,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
@@ -512,7 +542,7 @@ impl Vfs {
             mut sessions,
             names,
             retries,
-        }) = session::start_servers(servers, options.naming, options.tools, stop).await?
+        }) = session::start_servers(servers, options.naming, options.tools, stop, mode).await?
         else {
             return Ok(None);
         };
@@ -540,7 +570,7 @@ impl Vfs {
             open_budget,
             policy,
             #[cfg(target_os = "macos")]
-            shared_group: _shared_group,
+            shared_group: mode == ScriptMode::Shared,
             next: AtomicU64::new(1),
             mounted,
         });
@@ -1029,10 +1059,19 @@ impl Vfs {
             #[cfg(target_os = "macos")]
             if self.shared_group {
                 let started = tokio::time::Instant::now();
-                tokio::time::timeout(budget, lease.verify_member(tool))
-                    .await
-                    .map_err(|_| "timed out checking shared tool definitions".to_owned())?
-                    .map_err(|error| error.to_string())?;
+                tokio::time::timeout(
+                    budget,
+                    lease.verify_member(
+                        &tool.name,
+                        node.entry
+                            .attrs
+                            .get(tree::GROUP_DEFINITION)
+                            .map(Vec::as_slice),
+                    ),
+                )
+                .await
+                .map_err(|_| "timed out checking shared tool definitions".to_owned())?
+                .map_err(|error| error.to_string())?;
                 let left = budget
                     .checked_sub(started.elapsed())
                     .filter(|left| !left.is_zero())
