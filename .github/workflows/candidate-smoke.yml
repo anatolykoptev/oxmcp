@@ -24,7 +24,8 @@ jobs:
         working-directory: candidate
         run: |
           cargo build --locked -p oxmcp
-          python3 ../.github/scripts/validate-local.py target/debug/oxmcp
+          python3 ../.github/scripts/validate-local.py target/debug/oxmcp node
+          python3 ../.github/scripts/validate-local.py target/debug/oxmcp python
       - name: Check assertion failures for selected regressions in a disposable checkout
         if: success() || failure()
         working-directory: candidate

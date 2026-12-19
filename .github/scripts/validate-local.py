@@ -1,10 +1,17 @@
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import json, os, secrets, socket, subprocess, sys, time
+import ctypes, json, os, secrets, socket, subprocess, sys, time
 
 binary = str(Path(sys.argv[1]).resolve())
 fixture = str(Path("tests/mcp_server.py").resolve())
+node = Path(__file__).resolve().with_name("lookup.cjs")
+use_node = sys.argv[2] == "node"
+def runtime(pid):
+    path = ctypes.create_string_buffer(4096)
+    assert ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, path, len(path)) > 0
+    return path.value.decode()
+
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
     cache = root / "catalog"
@@ -17,7 +24,8 @@ with TemporaryDirectory() as tmp:
         out.write(token + "\n")
     starts = root / "starts"
     server = root / "backend"
-    server.write_text('#!/bin/sh\necho $$ >> "' + str(starts) + '"\nexec python3 "' + fixture + '" --tools-only\n')
+    command = f'node "{node}"' if use_node else f'python3 "{fixture}" --tools-only'
+    server.write_text(f'#!/bin/sh\necho $$ >> "{starts}"\nexec {command}\n')
     server.chmod(0o700)
 
     def pids():
@@ -49,14 +57,23 @@ with TemporaryDirectory() as tmp:
                 except ConnectionRefusedError:
                     time.sleep(0.1)
             tools = rpc("tools/list", {})["tools"]
-            assert len(tools) == 6 and len(pids()) == 1, (len(tools), len(pids()))
+            assert len(tools) == (1 if use_node else 6) and len(pids()) == 1, (len(tools), len(pids()))
             if cycle == 0:
                 continue
+            expected = 3
             for n in [1, 2, 3]:
                 reply = rpc("tools/call", {"name": "lookup", "arguments": {"foo": n}})
                 assert reply["structuredContent"]["foo"] == n
-                assert len(pids()) == (3 if n == 3 else 2)
+                assert len(pids()) == (expected if n == 3 else 2)
                 if n == 2:
+                    exe = runtime(pids()[-1])
+                    print("Backend:", exe)
+                    if ".app/Contents/MacOS/" in exe:
+                        assert not use_node and "Python.app/Contents/MacOS/" in exe
+                        expected = 2
+                        time.sleep(5)
+                        assert runtime(pids()[-1]) == exe
+                        continue
                     for _ in range(100):
                         try:
                             os.kill(pids()[-1], 0)
@@ -68,4 +85,4 @@ with TemporaryDirectory() as tmp:
         finally:
             proc.terminate()
             assert proc.wait(timeout=10) == 0
-    print("PASS: cold list, cached list without start, lazy start, reuse, idle exit and restart")
+    print("PASS: cold list, cached list without start, lazy start, reuse,", "idle exit and restart" if expected == 3 else "app bundle held")
