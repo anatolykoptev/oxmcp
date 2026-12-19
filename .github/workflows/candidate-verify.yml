@@ -7,7 +7,7 @@ permissions:
 jobs:
   oxred:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -20,16 +20,16 @@ jobs:
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
           base: a3986e3cb709f54a065aa141257da4cc0040bfa5
-          head: a12fa5575586f463c4f2fc28c8dd6e20b770b269
+          head: 7c7cb4c41a85261cd087d21ac4c19d6945368a13
           args: --agent codex
           json-path: oxred-107.json
   packages:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a12fa5575586f463c4f2fc28c8dd6e20b770b269
+          ref: 7c7cb4c41a85261cd087d21ac4c19d6945368a13
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
