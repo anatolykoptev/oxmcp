@@ -1,5 +1,6 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+pub mod bm25;
 mod protocol;
 
 #[cfg(any(target_os = "macos", test))]
@@ -7,7 +8,13 @@ pub mod lookup;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::invoke_cli;
+pub use macos::{invoke_cli, serve_cli, serve_group_cli, session_cli, shared_group};
+#[cfg(any(target_os = "macos", test))]
+mod mcp;
+#[cfg(target_os = "macos")]
+pub use mcp::Group;
+#[cfg(any(target_os = "macos", test))]
+mod session;
 
 #[cfg(target_os = "linux")]
 mod linux;

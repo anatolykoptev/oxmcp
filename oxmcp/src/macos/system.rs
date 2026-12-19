@@ -52,7 +52,7 @@ impl Signals {
     }
 }
 
-fn uid() -> u32 {
+pub(super) fn uid() -> u32 {
     // SAFETY: geteuid takes no arguments.
     unsafe { libc::geteuid() }
 }

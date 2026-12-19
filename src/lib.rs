@@ -10,16 +10,29 @@ use anyhow::{Result, bail};
 const USAGE: &str = "\
 oxmcp-tool invoke TOOL_PATH [--pretty] [--no-spill] [JSON_OBJECT | -]
 oxmcp-tool search SEARCH_SCRIPT [--tools] [--resources] [--skills] [TERM...]";
+#[cfg(target_os = "macos")]
+const SESSION_USAGE: &str = "\noxmcp-tool session TOOL_PATH";
+#[cfg(not(target_os = "macos"))]
+const SESSION_USAGE: &str = "";
 
 /// Run the helper commands used by generated tool and search scripts.
 pub fn run_helper(args: &[OsString]) -> Result<bool> {
     match args {
         [op, file, rest @ ..] if op == "invoke" => oxmcp_ioctl::invoke_cli(Path::new(file), rest),
         [op, file, rest @ ..] if op == "search" => oxmcp_vfs::search_script(Path::new(file), rest),
-        [flag] if flag == "--help" || flag == "-h" => {
-            println!("{USAGE}");
+        #[cfg(target_os = "macos")]
+        [op, file] if op == "session" => {
+            oxmcp_ioctl::session_cli(
+                Path::new(file),
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )?;
             Ok(true)
         }
-        _ => bail!("{USAGE}"),
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}{SESSION_USAGE}");
+            Ok(true)
+        }
+        _ => bail!("{USAGE}{SESSION_USAGE}"),
     }
 }

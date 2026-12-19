@@ -1389,7 +1389,7 @@ pub(crate) async fn catalog(
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
         if tool_filter.includes(name, &desc) {
-            paths.add_tool(name, &desc, form)?;
+            paths.add_tool(name, &desc, form, tool_filter.read_only)?;
         }
     }
     Tree::build(paths)

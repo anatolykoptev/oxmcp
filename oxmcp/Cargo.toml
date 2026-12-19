@@ -13,7 +13,6 @@ description = "Mount MCP servers as a folder on Linux, macOS and Windows"
 [[bin]]
 name = "oxmcp"
 path = "src/main.rs"
-test = false
 
 [dependencies]
 serde_json.workspace = true

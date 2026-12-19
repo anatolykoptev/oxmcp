@@ -110,8 +110,9 @@ impl BoundedHttpClient {
     pub(crate) fn new(token_source: Option<TokenSource>) -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: reqwest::Client::builder()
-                // Match the SDK's defaults. Redirects can disclose caller-supplied headers.
-                .pool_max_idle_per_host(0)
+                // Each server has its own client. Reuse one idle socket between tool calls.
+                .pool_max_idle_per_host(1)
+                // Redirects can disclose caller-supplied headers.
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             catalog: Arc::default(),
@@ -781,6 +782,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consecutive_requests_reuse_the_open_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let client = BoundedHttpClient::new(None).unwrap();
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            for _ in 0..2 {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        return false;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                reader
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+                reader.flush().await.unwrap();
+            }
+            true
+        });
+        for _ in 0..2 {
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.dispatch(client.client.get(&url), None),
+            )
+            .await
+            .unwrap()
+            .expect("request must reach the server");
+            assert_eq!(reply.bytes().await.unwrap().as_ref(), b"ok");
+        }
+        assert!(serve.await.unwrap(), "client closed the first connection");
+    }
+
+    #[tokio::test]
     async fn only_a_refused_connection_sets_the_refusal() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -788,10 +829,14 @@ mod tests {
         let refused = client.refusal();
         let url = format!("http://{address}/mcp");
 
-        // A failed connect must end the test even if the listener never accepts a socket.
+        // Close the successful connection explicitly so the next request must connect
+        // again instead of racing a reset on a pooled socket.
         tokio::join!(
             async { client.send(client.client.get(&url), None).await.unwrap() },
-            serve_response(&listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            serve_response(
+                &listener,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            ),
         );
         assert!(!refused.load(Ordering::Relaxed));
 

@@ -50,7 +50,10 @@ pub use session::{
 };
 pub use share::{Caller, ShareUsers, user_name};
 pub use stdio::SHUTDOWN_GRACE;
-pub use tool::{Descriptor, SearchRow, input as tool_input};
+pub use tool::{Descriptor, SearchRow, ToolArgs, input as tool_input, parse_tool_args};
+
+#[cfg(target_os = "macos")]
+pub use tool::{ScriptTool, parse_script};
 
 pub const ROOT: u64 = tree::ROOT;
 pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
@@ -1468,8 +1471,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(loopback_connect(port).await.ends_with("succeeds"));
-        drop(listener);
-        let closed = loopback_connect(port).await;
+        // The probe dropped its client. Its ephemeral port has no listener.
+        // Keep the accepted socket alive so we never race to reclaim a freed listener port.
+        let (_peer, client) = listener.accept().await.unwrap();
+        let closed = loopback_connect(client.port()).await;
         assert!(closed.contains("ConnectionRefused"), "{closed}");
     }
 
