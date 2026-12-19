@@ -11,6 +11,9 @@ categories.workspace = true
 readme = "../README.md"
 description = "Tool invocation bridge shared by the oxmcp adapters"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

@@ -119,18 +119,31 @@ pub(crate) struct BufferedInput {
     permit: Option<OwnedSemaphorePermit>,
 }
 
+fn input_layout(
+    len: usize,
+    capacity: usize,
+    added: usize,
+) -> Result<(usize, usize), ProtocolError> {
+    let end = len + added;
+    if end > MAX_TOOL_INPUT {
+        return Err(ProtocolError::InputTooLarge);
+    }
+    let capacity = if end > capacity {
+        end.max(capacity * 2).min(MAX_TOOL_INPUT)
+    } else {
+        capacity
+    };
+    Ok((end, capacity))
+}
+
 impl BufferedInput {
     pub(crate) fn append(
         &mut self,
         bytes: &[u8],
         budget: &ByteBudget,
     ) -> Result<(), ProtocolError> {
-        let end = self.len + bytes.len();
-        if end > MAX_TOOL_INPUT {
-            return Err(ProtocolError::InputTooLarge);
-        }
-        if end > self.bytes.len() {
-            let capacity = end.max(self.bytes.len() * 2).min(MAX_TOOL_INPUT);
+        let (end, capacity) = input_layout(self.len, self.bytes.len(), bytes.len())?;
+        if capacity > self.bytes.len() {
             // Account for both buffers while copying into the larger allocation.
             let permit = budget.reserve(capacity)?;
             let mut buffer = vec![0; capacity].into_boxed_slice();
@@ -583,6 +596,74 @@ fn print_or_spill(
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(true)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn frame_accepts_exactly_the_declared_payload() {
+        // One extra byte separates the wire limit from the available data.
+        let bytes: [u8; FRAME + 1] = kani::any();
+        let available: usize = kani::any();
+        kani::assume(available <= bytes.len());
+        let declared = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let valid = declared <= PAYLOAD && available >= 4 + declared;
+
+        match payload(&bytes[..available]) {
+            Ok(body) => {
+                assert!(valid);
+                assert!(std::ptr::eq(body, &bytes[4..4 + declared]));
+                kani::cover!(declared == PAYLOAD, "full payload");
+                kani::cover!(declared == 0, "end of stream");
+            }
+            Err(error) => {
+                assert!(!valid);
+                assert!(error == ProtocolError::InvalidFrame);
+                kani::cover!(available < 4, "short header");
+                kani::cover!(
+                    available == FRAME - 1 && declared == PAYLOAD,
+                    "truncated payload"
+                );
+                kani::cover!(
+                    available > FRAME && declared == PAYLOAD + 1,
+                    "oversized payload"
+                );
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn input_growth_respects_the_tool_limit() {
+        let len: usize = kani::any();
+        let capacity: usize = kani::any();
+        let added: usize = kani::any();
+        kani::assume(len <= capacity && capacity <= MAX_TOOL_INPUT);
+        // Rust byte slices cannot exceed isize::MAX bytes.
+        kani::assume(added <= isize::MAX as usize);
+
+        let fits = added <= MAX_TOOL_INPUT - len;
+        match input_layout(len, capacity, added) {
+            Ok((end, new_capacity)) => {
+                assert!(fits);
+                assert!(end == len + added);
+                assert!(end <= new_capacity && new_capacity <= MAX_TOOL_INPUT);
+                if end <= capacity {
+                    assert!(new_capacity == capacity);
+                }
+                kani::cover!(
+                    end == MAX_TOOL_INPUT && capacity < end,
+                    "growth to the limit"
+                );
+            }
+            Err(error) => {
+                assert!(!fits);
+                assert!(error == ProtocolError::InputTooLarge);
+                kani::cover!(added == MAX_TOOL_INPUT - len + 1, "one byte over the limit");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,11 +1,12 @@
 # Modified in OxMCP.
 CARGO ?= cargo
 UNAME := $(shell uname -s)
-.PHONY: fmt lint test test-live preflight
+.PHONY: fmt lint test test-live preflight kani
 
 fmt: ; $(CARGO) fmt --all -- --check
 lint: ; $(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 test: ; $(CARGO) test --workspace --locked
+kani: ; $(CARGO) kani -p oxmcp-ioctl --lib --harness protocol::proofs
 test-live:
 ifeq ($(UNAME),Linux)
 	$(CARGO) test --locked -p oxmcp --test linux_mount -- --ignored
