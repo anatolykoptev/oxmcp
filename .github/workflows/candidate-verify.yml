@@ -20,7 +20,7 @@ jobs:
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
           base: a3986e3cb709f54a065aa141257da4cc0040bfa5
-          head: d62b620746c0dfc85ea08adcd6edc85da0f72f2f
+          head: b6ed5418657685bd104781f7adaa707e9356de3f
           args: --agent codex
           json-path: oxred-107.json
   packages:
@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d62b620746c0dfc85ea08adcd6edc85da0f72f2f
+          ref: b6ed5418657685bd104781f7adaa707e9356de3f
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
