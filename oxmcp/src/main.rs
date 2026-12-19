@@ -12,8 +12,12 @@ mod import;
 mod mount;
 #[cfg(windows)]
 mod reparse;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod result_search;
 #[cfg(windows)]
 mod security;
+#[cfg(target_os = "macos")]
+mod serve;
 #[cfg(windows)]
 mod stop_pipe;
 
@@ -44,6 +48,11 @@ fn main() -> ExitCode {
         {
             return import::run(rest);
         }
+        if let [command, rest @ ..] = args.as_slice()
+            && command == "result-search"
+        {
+            return result_search::run(rest);
+        }
     }
     // Before any thread or child process exists: nothing spawned later may inherit the token.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -56,6 +65,17 @@ fn main() -> ExitCode {
         && command == "defer"
     {
         return defer::run(rest);
+    }
+    #[cfg(target_os = "macos")]
+    if let [command, rest @ ..] = args.as_slice()
+        && command == "serve"
+    {
+        return serve::run(rest);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if args.first().is_some_and(|command| command == "serve") {
+        eprintln!("oxmcp serve: supported on macOS");
+        return ExitCode::FAILURE;
     }
     // Debug builds only: lets the startup test prove which variables a child would inherit.
     #[cfg(debug_assertions)]

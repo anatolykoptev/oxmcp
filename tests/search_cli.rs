@@ -63,3 +63,35 @@ fn search_matches_all_terms_and_prints_descriptions() {
         "tools/lookup\tReturn the arguments\n"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn session_answers_every_line_and_exits_at_eof() {
+    let path = std::env::temp_dir().join(format!("oxmcp-session-{}.sh", process::id()));
+    File::create_new(&path).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxmcp-tool"))
+        .arg("session")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"not json\n-\n{}\n{\"a\":1}")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    fs::remove_file(path).unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let bad = r#"{"ok":false,"error":"expected a JSON object: expected ident at line 1 column 2"}"#;
+    let dash = r#"{"ok":false,"error":"expected a JSON object: EOF while parsing a value at line 1 column 1"}"#;
+    let outside = r#"{"ok":false,"error":"tool is outside an NFS mount"}"#;
+    assert_eq!(
+        std::str::from_utf8(&output.stdout).unwrap(),
+        format!("{bad}\n{dash}\n{outside}\n{outside}\n")
+    );
+}

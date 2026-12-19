@@ -31,8 +31,10 @@ fn shell(desc: &Value, args: &[&str]) -> Output {
     let script = script(
         Path::new("/a b/c'd"),
         Path::new(DEFAULT_BASH),
+        false,
         desc["name"].as_str().unwrap(),
         desc,
+        false,
     );
     shell_script(&script, args)
 }
@@ -216,7 +218,15 @@ fn synopsis_shows_named_input_for_an_optional_argument_object() {
 fn script_starts_with_readable_metadata_comments() {
     let desc = descriptor();
     let bash = Path::new("/nix/store/example-bash/bin/bash");
-    let source = String::from_utf8(script(Path::new("/driver"), bash, "choose", &desc)).unwrap();
+    let source = String::from_utf8(script(
+        Path::new("/driver"),
+        bash,
+        false,
+        "choose",
+        &desc,
+        false,
+    ))
+    .unwrap();
     let (header, logic) = source
         .split_once("\n\n# --- Executable logic ---\n")
         .unwrap();
@@ -592,10 +602,11 @@ fn help_limit_counts_shell_comment_bytes_and_retains_named_options() {
         script_with_limits(
             Path::new("/a b/c'd"),
             Path::new(DEFAULT_BASH),
+            false,
             "choose",
             &desc,
-            limit,
-            OPTION_LIMIT,
+            (limit, OPTION_LIMIT),
+            false,
         )
     };
     let normal = generate(HELP_LIMIT);
@@ -630,10 +641,11 @@ fn option_limit_counts_escaped_bytes_and_falls_back_to_explicit_json() {
         script_with_limits(
             Path::new("/a b/c'd"),
             Path::new(DEFAULT_BASH),
+            false,
             "choose",
             &desc,
-            HELP_LIMIT,
-            limit,
+            (HELP_LIMIT, limit),
+            false,
         )
     };
     let normal = generate(OPTION_LIMIT);
@@ -681,7 +693,14 @@ fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself
         .map(|name| (name.clone(), json!({"type":"string"})))
         .collect();
     let desc = json!({"inputSchema":{"type":"object","properties":properties}});
-    let rendered = script(Path::new("/a b/c'd"), Path::new(DEFAULT_BASH), "t", &desc);
+    let rendered = script(
+        Path::new("/a b/c'd"),
+        Path::new(DEFAULT_BASH),
+        false,
+        "t",
+        &desc,
+        false,
+    );
     for name in &candidates {
         let flag = format!("--{name}");
         let joined = format!("{flag}=true");
@@ -707,4 +726,236 @@ fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself
             );
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_shebang_needs_an_absolute_plain_path_that_fits() {
+    let desc = descriptor();
+    let long = format!("/{}/oxmcp-tool", "a".repeat(SHEBANG_LIMIT));
+    for (helper, supported, first) in [
+        ("/opt/oxmcp-tool", true, "#!/opt/oxmcp-tool script\n"),
+        ("/opt/oxmcp-tool", false, "#!/bin/bash\n"),
+        ("oxmcp-tool", true, "#!/bin/bash\n"),
+        ("/a b/oxmcp-tool", true, "#!/bin/bash\n"),
+        ("/a\tb/oxmcp-tool", true, "#!/bin/bash\n"),
+        (long.as_str(), true, "#!/bin/bash\n"),
+    ] {
+        let bytes = script(
+            Path::new(helper),
+            Path::new(DEFAULT_BASH),
+            supported,
+            "choose",
+            &desc,
+            false,
+        );
+        assert!(bytes.starts_with(first.as_bytes()), "{helper}");
+        assert_eq!(
+            tool_shebang_len(Path::new(helper), Path::new(DEFAULT_BASH), supported),
+            first.len()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bash_fallback_keeps_metadata_and_the_legacy_helper_calls() {
+    let mut desc = descriptor();
+    desc["annotations"] = json!({"readOnlyHint": true});
+    let long = format!("/{}/oxmcp-tool", "a".repeat(SHEBANG_LIMIT));
+    for (helper, supported) in [
+        ("/opt/oxmcp-tool", false),
+        ("/a b/oxmcp-tool", true),
+        (long.as_str(), true),
+    ] {
+        let bytes = script(
+            Path::new(helper),
+            Path::new(DEFAULT_BASH),
+            supported,
+            "choose",
+            &desc,
+            true,
+        );
+        assert!(bytes.starts_with(b"#!/bin/bash\n"), "{helper}");
+        let tool = parse_script(&bytes).unwrap();
+        assert!(tool.read_only, "{helper}");
+        assert_eq!(tool.input_schema, Some(desc["inputSchema"].clone()));
+        assert_eq!(tool.fallback, "forbidden");
+        // The wrapper still ends in the legacy `invoke` call, which 0.4.5 helpers understand.
+        let words: Vec<_> = shell_script(&bytes, &["--count=2"])
+            .stdout
+            .split(|&byte| byte == 0)
+            .map(|word| String::from_utf8(word.to_vec()).unwrap())
+            .collect();
+        assert_eq!(&words[..2], [helper, "invoke"], "{helper}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_reads_the_same_options_and_errors_as_the_bash_script() {
+    let mut properties = descriptor()["inputSchema"]["properties"].clone();
+    for (name, kind) in [
+        ("it's", "string"),
+        ("a b", "integer"),
+        ("x|y", "boolean"),
+        ("two\nlines", "string"),
+    ] {
+        properties[name] = json!({"type": kind});
+    }
+    let cases = [
+        descriptor(),
+        json!({"name":"t", "inputSchema":{"type":"object"}}),
+        json!({"name":"t", "description":"-- Executable logic --\n\nx",
+            "inputSchema":{"type":"object", "properties":properties}}),
+    ];
+    let all: &[&[&str]] = &[
+        &[],
+        &["--help"],
+        &["--help=1"],
+        &["-"],
+        &["{}", "{}"],
+        &["{\"count\":1}"],
+        &["--pretty", "--spill=false", "--count", "3", "--size=small"],
+        &["--pretty", "false", "--count=1"],
+        &["--pretty=yes"],
+        &["--spill=false", "--spill"],
+        &["--", "--help", "--pretty"],
+        &["--count"],
+        &["--count", "--size", "x"],
+        &["--count=1", "{}"],
+        &["--=x"],
+        &["--it's", "a'b"],
+        &["--a b", "7"],
+        &["--x|y", "--ok=1"],
+        &["--two\nlines=x\ny"],
+        &["--help", "--bogus"],
+        &["--recursive=1"],
+        &["--other"],
+    ];
+    for desc in &cases {
+        let bytes = script(
+            Path::new("/a b/c'd"),
+            Path::new(DEFAULT_BASH),
+            true,
+            "t",
+            desc,
+            false,
+        );
+        let native = script(
+            Path::new("/opt/oxmcp-tool"),
+            Path::new(DEFAULT_BASH),
+            true,
+            "t",
+            desc,
+            false,
+        );
+        let tool = parse_script(&native).unwrap();
+        for args in all {
+            let output = shell_script(&bytes, args);
+            let os: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let parsed = parse_tool_args(
+                &os,
+                &tool.default_stdin,
+                &tool.options,
+                &tool.fallback,
+                false,
+            );
+            match parsed {
+                Ok(ToolArgs::Help) => {
+                    assert_eq!(output.status.code(), Some(0), "{args:?}");
+                    assert_eq!(stdout, tool.help, "{args:?}");
+                }
+                Ok(ToolArgs::Invoke {
+                    pretty,
+                    spill,
+                    input,
+                    ..
+                }) => {
+                    let mut expected = vec!["/a b/c'd", "invoke", "mounted tool"];
+                    expected.extend(pretty.then_some("--pretty"));
+                    expected.extend((!spill).then_some("--no-spill"));
+                    expected.extend(input.iter().map(|word| word.to_str().unwrap()));
+                    let words: Vec<_> = stdout.split_terminator('\0').collect();
+                    assert_eq!(output.status.code(), Some(0), "{args:?}");
+                    assert_eq!(words, expected, "{args:?}");
+                }
+                Err(message) => {
+                    let stderr = String::from_utf8(output.stderr).unwrap();
+                    assert_eq!(output.status.code(), Some(2), "{args:?}");
+                    assert_eq!(
+                        stderr,
+                        format!("{message}\nRun this tool with --help for usage.\n")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_a_filtered_unambiguous_read_only_tool_passes_the_hint_to_clients() {
+    for (filtered, annotations, expected) in [
+        (true, json!({"readOnlyHint":true}), true),
+        (
+            true,
+            json!({"readOnlyHint":true,"destructiveHint":false}),
+            true,
+        ),
+        (
+            true,
+            json!({"readOnlyHint":true,"destructiveHint":true}),
+            false,
+        ),
+        (false, json!({"readOnlyHint":true}), false),
+        (true, json!({}), false),
+    ] {
+        let mut desc = descriptor();
+        desc["annotations"] = annotations;
+        let bytes = script(
+            Path::new("/opt/oxmcp-tool"),
+            Path::new(DEFAULT_BASH),
+            true,
+            "choose",
+            &desc,
+            filtered,
+        );
+        assert_eq!(parse_script(&bytes).unwrap().read_only, expected);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_script_carries_the_original_schema_and_description_within_bounds() {
+    let desc = descriptor();
+    let bytes = script(
+        Path::new("/opt/oxmcp-tool"),
+        Path::new(DEFAULT_BASH),
+        true,
+        "choose",
+        &desc,
+        false,
+    );
+    let tool = parse_script(&bytes).unwrap();
+    assert_eq!(tool.input_schema, Some(desc["inputSchema"].clone()));
+    assert_eq!(
+        tool.description.as_deref(),
+        Some("Pick a size.\nReturn the result.")
+    );
+
+    let mut large = descriptor();
+    large["inputSchema"]["properties"]["size"]["description"] = json!("x".repeat(SCHEMA_LIMIT));
+    large["description"] = json!("y".repeat(DESCRIPTION_LIMIT + 1));
+    let tool = parse_script(&script(
+        Path::new("/opt/oxmcp-tool"),
+        Path::new(DEFAULT_BASH),
+        true,
+        "choose",
+        &large,
+        false,
+    ))
+    .unwrap();
+    assert_eq!((tool.input_schema, tool.description), (None, None));
 }

@@ -640,3 +640,177 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_sessions_keep_replies_separate_and_apply_policy() -> Result<()> {
+    use std::io::Write;
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // Best effort when a failed assertion interrupts normal shutdown.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let socket = root.join("group.sock");
+    let policy = root.join("policy");
+    let calls = root.join("calls");
+    let log = root.join("service.log");
+    fs::write(
+        &policy,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+call = json.load(sys.stdin)
+if call.get("uid") != os.geteuid() or call["arguments"].get("foo") == 99:
+    print("blocked by fixture")
+    sys.exit(1)
+"#,
+    )?;
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o700))?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let mut cmd = Command::new(ADAPTER);
+    cmd.args([
+        "shared",
+        "bundle",
+        "--select",
+        "lookup",
+        "/foo",
+        "fixture/lookup",
+        "fixture/fail",
+        "--",
+        "--cache-dir",
+    ])
+    .arg(root.join("cache"))
+    .arg("--policy-command")
+    .arg(&policy)
+    .arg(&socket)
+    .args([
+        "--server",
+        "fixture",
+        "stdio://",
+        "--read-only-tools",
+        "--command",
+        "python3",
+    ])
+    .arg(fixture)
+    .args(["--tools-only", "--call-log"])
+    .arg(&calls)
+    .arg("--writable-lookup")
+    .arg(root.join("writable"));
+    fs::write(&socket, "keep")?;
+    assert!(!run_command(&mut cmd)?.status.success());
+    assert_eq!(fs::read_to_string(&socket)?, "keep");
+    fs::remove_file(&socket)?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    assert!(!run_command(&mut cmd)?.status.success());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mut service = Process(
+        cmd.stdin(Stdio::null())
+            .stderr(File::create(&log)?)
+            .spawn()?,
+    );
+    eventually(COMMAND_TIMEOUT, || {
+        ensure!(
+            service.0.try_wait()?.is_none(),
+            "{}",
+            fs::read_to_string(&log)?
+        );
+        Ok(fs::read_to_string(&log)?.contains("Listening on"))
+    })?;
+    assert_eq!(socket.metadata()?.permissions().mode() & 0o777, 0o600);
+    let client = |path: &Path| -> Result<Process> {
+        Ok(Process(
+            Command::new(ADAPTER)
+                .arg("connect")
+                .arg(&socket)
+                .stdin(Stdio::piped())
+                .stdout(File::create(path)?)
+                .spawn()?,
+        ))
+    };
+    let send = |p: &mut Process, args: Value| -> Result<()> {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"bundle","arguments":args}});
+        writeln!(p.0.stdin.as_mut().context("missing stdin")?, "{req}")?;
+        Ok(())
+    };
+    let reply = |path: &Path, index: usize| -> Result<Value> {
+        eventually(COMMAND_TIMEOUT, || {
+            Ok(fs::read(path)?.iter().filter(|&&b| b == b'\n').count() > index)
+        })?;
+        let lines = fs::read_to_string(path)?;
+        let result: Value =
+            serde_json::from_str(lines.lines().nth(index).context("missing reply")?)?;
+        assert_eq!(result["id"], 1);
+        Ok(result["result"].clone())
+    };
+    let members = |result: Value| -> Result<Value> {
+        Ok(serde_json::from_str(
+            result["content"][0]["text"]
+                .as_str()
+                .context("missing text")?,
+        )?)
+    };
+    let (a, b) = (root.join("a"), root.join("b"));
+    let (mut first, mut second) = (client(&a)?, client(&b)?);
+    send(&mut first, json!({"lookup":{"foo":1}}))?;
+    send(&mut second, json!({"lookup":{"foo":2}}))?;
+    assert_eq!(members(reply(&a, 0)?)?["lookup"]["text"], "1");
+    assert_eq!(members(reply(&b, 0)?)?["lookup"]["text"], "2");
+    drop(first.0.stdin.take());
+    eventually(COMMAND_TIMEOUT, || Ok(first.0.try_wait()?.is_some()))?;
+    assert!(first.0.wait()?.success());
+    send(&mut second, json!({"lookup":{"foo":99}}))?;
+    let denied = members(reply(&b, 1)?)?;
+    assert_eq!(denied["lookup"]["isError"], true);
+    assert!(
+        denied["lookup"]["text"]
+            .as_str()
+            .context("missing policy error")?
+            .contains("blocked by fixture")
+    );
+    send(&mut second, json!({"unknown":{}, "lookup":{"foo":3}}))?;
+    assert_eq!(reply(&b, 2)?["isError"], true);
+    send(&mut second, json!({"lookup":{"foo":4}}))?;
+    assert_eq!(members(reply(&b, 3)?)?["lookup"]["text"], "4");
+    assert_eq!(fs::read_to_string(&calls)?, "lookup\nlookup\nlookup\n");
+    // SAFETY: the service is our unreaped child.
+    ensure!(unsafe { libc::kill(service.0.id() as i32, libc::SIGTERM) } == 0);
+    eventually(COMMAND_TIMEOUT, || Ok(service.0.try_wait()?.is_some()))?;
+    assert!(service.0.wait()?.success());
+    assert!(!socket.exists());
+    eventually(COMMAND_TIMEOUT, || Ok(second.0.try_wait()?.is_some()))?;
+
+    // Start with the saved read-only definition. The new backend no longer offers it.
+    fs::write(root.join("writable"), "")?;
+    let mut restarted = Process(cmd.stderr(File::create(&log)?).spawn()?);
+    eventually(COMMAND_TIMEOUT, || {
+        ensure!(
+            restarted.0.try_wait()?.is_none(),
+            "{}",
+            fs::read_to_string(&log)?
+        );
+        Ok(fs::read_to_string(&log)?.contains("Listening on"))
+    })?;
+    let mut third = client(&a)?;
+    send(&mut third, json!({"lookup":{"foo":5}}))?;
+    let changed = members(reply(&a, 0)?)?;
+    assert_eq!(changed["lookup"]["isError"], true);
+    assert!(
+        changed["lookup"]["text"]
+            .as_str()
+            .context("missing catalog error")?
+            .contains("definition changed")
+    );
+    assert_eq!(fs::read_to_string(&calls)?, "lookup\nlookup\nlookup\n");
+    // SAFETY: this is the second, unreaped service child.
+    ensure!(unsafe { libc::kill(restarted.0.id() as i32, libc::SIGTERM) } == 0);
+    eventually(COMMAND_TIMEOUT, || Ok(restarted.0.try_wait()?.is_some()))?;
+    assert!(restarted.0.wait()?.success());
+    Ok(())
+}

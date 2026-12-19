@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::catalog_budget::{CatalogBudget, Charged, Scoped};
-use crate::{NamingPolicy, ToolForm};
+use crate::{NamingPolicy, ScriptMode, ToolForm};
 
 pub(crate) const ROOT: u64 = 1;
 pub(crate) const MIME: &str = "user.mcp.mime_type";
@@ -48,6 +48,16 @@ pub(crate) struct Tool {
     // Exact-size, so a tool keeps the memory an entry cost before its image became `Bytes`.
     pub(crate) name: Box<str>,
     pub(crate) executable: Executable,
+}
+
+// Only tools from read-only mounts or groups carry this internal attribute. Keeping it out of Tool preserves
+// the size of every catalog entry, including unrelated resources and directories.
+#[cfg(target_os = "macos")]
+pub(crate) const GROUP_DEFINITION: &str = "oxmcp.group-definition";
+
+#[cfg(target_os = "macos")]
+pub(crate) fn tool_definition(descriptor: &Value) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(descriptor)?).into())
 }
 
 #[derive(Clone, Debug)]
@@ -329,6 +339,7 @@ pub(crate) struct Paths {
     nodes: Arc<Mutex<usize>>,
     projections: usize,
     naming: NamingPolicy,
+    pub(crate) mode: ScriptMode,
     windows_prefix: usize,
     windows_skill_roots: BTreeMap<usize, String>,
     start: Start,
@@ -431,6 +442,7 @@ impl Paths {
                 nodes: Arc::default(),
                 projections: if named { 2 } else { 1 },
                 naming: NamingPolicy::Posix,
+                mode: ScriptMode::Bash,
                 windows_prefix: 0,
                 windows_skill_roots: BTreeMap::new(),
                 start: Start {
@@ -463,6 +475,7 @@ impl Paths {
             nodes: Arc::default(),
             projections: self.projections,
             naming: self.naming,
+            mode: self.mode,
             windows_prefix: self.windows_prefix,
             windows_skill_roots: BTreeMap::new(),
             start: self.start,
@@ -483,6 +496,7 @@ impl Paths {
             nodes: Arc::default(),
             projections: self.projections,
             naming: self.naming,
+            mode: self.mode,
             windows_prefix: self.windows_prefix,
             windows_skill_roots: BTreeMap::new(),
             start: self.start,
@@ -585,6 +599,7 @@ impl Paths {
         desc: &Value,
         tools: &ToolForm,
         command: &str,
+        read_only_filter: bool,
     ) -> Result<Entry> {
         let (executable, mime): (_, &[u8]) = match tools {
             ToolForm::Bash {
@@ -595,11 +610,22 @@ impl Paths {
                     .bytes
                     .remaining()
                     .saturating_sub(include_bytes!("tool.sh").len())
-                    .saturating_sub(crate::tool::script_shebang_len(interpreter));
+                    .saturating_sub(crate::tool::tool_shebang_len(
+                        helper,
+                        interpreter,
+                        self.mode != ScriptMode::Bash,
+                    ));
                 crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), available)
                     .context("catalog exceeds mount byte limit")?;
                 (
-                    Executable::script(crate::tool::script(helper, interpreter, name, desc)),
+                    Executable::script(crate::tool::script(
+                        helper,
+                        interpreter,
+                        self.mode != ScriptMode::Bash,
+                        name,
+                        desc,
+                        read_only_filter,
+                    )),
                     b"text/x-shellscript",
                 )
             }
@@ -612,6 +638,10 @@ impl Paths {
             }
         };
         let mut attrs = BTreeMap::from([(NAME, name.as_bytes().to_vec()), (MIME, mime.to_vec())]);
+        #[cfg(target_os = "macos")]
+        if read_only_filter {
+            attrs.insert(GROUP_DEFINITION, tool_definition(desc)?.to_vec());
+        }
         if self.naming == NamingPolicy::Posix {
             attrs.insert(
                 "user.mcp.input_schema",
@@ -635,7 +665,13 @@ impl Paths {
     }
 
     /// Build an executable inode and retain Linux's wire schemas as extended attributes.
-    pub(crate) fn add_tool(&mut self, name: &str, desc: &Value, tools: &ToolForm) -> Result<()> {
+    pub(crate) fn add_tool(
+        &mut self,
+        name: &str,
+        desc: &Value,
+        tools: &ToolForm,
+        read_only_filter: bool,
+    ) -> Result<()> {
         let command = match self.naming {
             NamingPolicy::Posix => component(name),
             NamingPolicy::Windows => windows_names::tool(
@@ -643,7 +679,7 @@ impl Paths {
                 windows_names::MAX_PATH - self.windows_prefix - "tools/".len(),
             ),
         };
-        let entry = self.tool_entry(name, desc, tools, &command)?;
+        let entry = self.tool_entry(name, desc, tools, &command, read_only_filter)?;
         self.insert(vec!["tools".into(), command], entry)
     }
 
@@ -1664,8 +1700,8 @@ mod tests {
             ),
             ..Paths::default()
         };
-        assert!(short.tool_entry(name, &desc, &form, name).is_err());
-        let entry = paths.tool_entry(name, &desc, &form, name).unwrap();
+        assert!(short.tool_entry(name, &desc, &form, name, false).is_err());
+        let entry = paths.tool_entry(name, &desc, &form, name, false).unwrap();
         let Kind::Tool(tool) = &entry.kind else {
             unreachable!()
         };
@@ -1693,6 +1729,38 @@ mod tests {
             expected
         );
         assert_eq!(exact.remaining(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn script_helper_selects_the_direct_helper_shebang_and_keeps_fallback_metadata() {
+        let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
+        for (mode, first) in [
+            (ScriptMode::Native, &b"#!/opt/oxmcp-tool script\n"[..]),
+            (ScriptMode::Shared, &b"#!/opt/oxmcp-tool script\n"[..]),
+            (ScriptMode::Bash, &b"#!/bin/bash\n"[..]),
+        ] {
+            let form = ToolForm::Bash {
+                helper: "/opt/oxmcp-tool".into(),
+                interpreter: "/bin/bash".into(),
+            };
+            let entry = Paths {
+                mode,
+                ..Paths::default()
+            }
+            .tool_entry("lookup", &desc, &form, "lookup", true)
+            .unwrap();
+            assert_eq!(
+                entry.attrs[GROUP_DEFINITION],
+                tool_definition(&desc).unwrap()
+            );
+            let Kind::Tool(tool) = &entry.kind else {
+                unreachable!()
+            };
+            assert!(tool.executable.image.starts_with(first));
+            let parsed = crate::tool::parse_script(&tool.executable.image).unwrap();
+            assert_eq!(parsed.input_schema, Some(desc["inputSchema"].clone()));
+        }
     }
 
     fn inode_at(tree: &Tree, path: &str) -> u64 {
@@ -1842,7 +1910,7 @@ mod tests {
         let form = ToolForm::bash("oxmcp-tool");
         let desc = json!({"inputSchema": {"type": "object"}, "description": "a tool"});
         for tool in tools {
-            paths.add_tool(tool, &desc, &form).unwrap();
+            paths.add_tool(tool, &desc, &form, false).unwrap();
         }
         for uri in uris {
             add_resource(paths, uri, Entry::resource(uri, &json!({}))).unwrap();

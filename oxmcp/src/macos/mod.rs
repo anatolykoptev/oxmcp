@@ -1,7 +1,9 @@
 // Modified in OxMCP.
 mod calls;
 mod ids;
+mod local;
 mod nfs;
+mod shared;
 mod system;
 
 use std::ffi::OsString;
@@ -26,7 +28,14 @@ oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] stdio:// MOUNT
 oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--server NAME URI ...]...
 oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] MOUNTPOINT --server NAME stdio:// [OPTIONS] [TOOL FILTERS] --command PROGRAM [ARGS...]
 oxmcp unmount PID
+oxmcp shared NAME [--select MEMBER POINTER]... SERVER/TOOL SERVER/TOOL... -- [OPTIONS] SOCKET --server NAME URI [OPTIONS]...
+oxmcp connect SOCKET
+oxmcp local PORT TOKEN_COMMAND CACHE_DIR --idle-timeout SECONDS --server NAME --command PROGRAM [ARGS...] ...
 
+local serves static tool catalogs on authenticated IPv4 loopback only. TOKEN_COMMAND prints
+the same bearer credential that existing clients obtain from their credential helpers.
+
+SOCKET is an absolute path in a private directory. Use one shared process per read-only trust boundary.
 MOUNTPOINT is an empty directory owned by the current user or a new directory inside an existing directory.
 The mount runs in the foreground. Press Ctrl+C, use unmount PID, or run umount MOUNTPOINT to stop it.";
 
@@ -38,7 +47,7 @@ pub fn run() -> Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let help = |flag: &OsString| flag == "--help" || flag == "-h";
     if matches!(args.as_slice(), [flag] if help(flag))
-        || matches!(args.as_slice(), [op, flag] if op == "mount" && help(flag))
+        || matches!(args.as_slice(), [op, flag] if (op == "mount" || op == "shared" || op == "local" || op == "connect") && help(flag))
     {
         writeln!(io::stdout().lock(), "{}", usage())?;
         return Ok(());
@@ -49,9 +58,20 @@ pub fn run() -> Result<()> {
     }
 
     oxmcp_vfs::set_diagnostic_sink(report);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    if let [op, socket] = args.as_slice()
+        && op == "connect"
+    {
+        return shared::connect(socket.as_ref());
+    }
+    let mut builder = if args
+        .first()
+        .is_some_and(|op| op == "shared" || op == "local")
+    {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let runtime = builder.enable_all().build()?;
     let result = runtime.block_on(async {
         match args.as_slice() {
             [op, pid] if op == "unmount" => {
@@ -61,6 +81,8 @@ pub fn run() -> Result<()> {
                     .context("invalid mount process ID")?;
                 system::unmount_pid(pid).await
             }
+            [op, rest @ ..] if op == "local" => local::run(rest).await,
+            [op, rest @ ..] if op == "shared" => shared::run(rest).await,
             [op, rest @ ..] if op == "mount" => mount(rest).await,
             _ => bail!("{}", usage()),
         }
@@ -71,6 +93,41 @@ pub fn run() -> Result<()> {
 
 async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|requested| *requested).await;
+}
+
+/// Ask the installed helper whether it understands `script`, by an explicit flag rather than
+/// by parsing help text. An old helper rejects the flag, a hung one is killed after a moment.
+fn helper_supports_script(helper: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    if !helper.is_absolute() {
+        return false;
+    }
+    let Ok(mut child) = Command::new(helper)
+        .env_clear()
+        .arg(oxmcp_vfs::SCRIPT_PROBE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn mount_options(helper: std::path::PathBuf, request_timeout: Duration) -> MountOptions {
@@ -105,6 +162,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
         .context("binding the control socket")?;
     let nfs = runtime_dir.bind_nfs().context("binding the NFS socket")?;
     let source = MountSource::new(&runtime_dir.nfs_path())?;
+    let native = helper_supports_script(&helper);
     let options = mount_options(helper, request_timeout);
     let limits = OpenLimits {
         handles: 8192,
@@ -127,7 +185,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
     });
     let outcome = async {
         let Some((vfs, sessions)) =
-            Vfs::connect_cancellable(servers, options, Some(limits), stopped(&mut stop)).await?
+            Vfs::connect_macos(servers, options, limits, stopped(&mut stop), native).await?
         else {
             return Ok(());
         };
@@ -266,8 +324,9 @@ async fn serve(
     result.and(cleanup)
 }
 
+const CONNECTIONS: usize = 32;
+
 async fn serve_nfs(listener: UnixListener, fs: Arc<Adapter>) -> io::Result<()> {
-    const CONNECTIONS: usize = 32;
     let server = Arc::new(NfsStreamServer::read_only(NfsAdapter(fs)));
     let mut clients = JoinSet::new();
     loop {
@@ -306,4 +365,16 @@ fn report(message: std::fmt::Arguments<'_>) {
         sender
     });
     let _ = queue.try_send(message.to_string());
+}
+
+pub fn validate_name(name: &str) -> Result<()> {
+    const MAX_NAME: usize = 128;
+    ensure!(
+        (1..=MAX_NAME).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
+        "NAME must be 1 to {MAX_NAME} characters from A-Z, a-z, 0-9, _, - and ."
+    );
+    Ok(())
 }

@@ -9,10 +9,25 @@ mod helper_process;
 mod http;
 mod live;
 mod mcp;
+
+/// Negotiate the protocol for the stateless HTTP and stdio adapters.
+pub fn mcp_version(requested: &serde_json::Value) -> Option<&'static str> {
+    const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+    let version = requested.as_str()?;
+    Some(
+        VERSIONS
+            .into_iter()
+            .find(|v| *v == version)
+            .unwrap_or(VERSIONS[0]),
+    )
+}
+
 mod policy;
 mod recovery;
 mod search;
 mod session;
+#[cfg(target_os = "macos")]
+pub use session::local::{LocalServer, local_token};
 mod share;
 mod stdio;
 mod supervisor;
@@ -50,7 +65,10 @@ pub use session::{
 };
 pub use share::{Caller, ShareUsers, user_name};
 pub use stdio::SHUTDOWN_GRACE;
-pub use tool::{Descriptor, SearchRow, input as tool_input};
+pub use tool::{Descriptor, SearchRow, ToolArgs, input as tool_input, parse_tool_args};
+
+#[cfg(target_os = "macos")]
+pub use tool::{ScriptTool, parse_script};
 
 pub const ROOT: u64 = tree::ROOT;
 pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
@@ -194,6 +212,19 @@ pub enum NamingPolicy {
     Windows,
 }
 
+/// How the adapter will use generated POSIX tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptMode {
+    /// Use Bash and the original helper invocation protocol.
+    Bash,
+    /// Use the helper directly when the interpreter path permits it.
+    #[cfg(target_os = "macos")]
+    Native,
+    /// Keep metadata for a logical, read-only group without executing its scripts.
+    #[cfg(target_os = "macos")]
+    Shared,
+}
+
 /// Bytes exposed by tool and search inodes.
 #[derive(Clone)]
 pub enum ToolForm {
@@ -203,6 +234,10 @@ pub enum ToolForm {
     },
     Executable(Arc<[u8]>),
 }
+
+/// Private capability probe shared by the macOS adapter and its adjacent helper.
+#[cfg(target_os = "macos")]
+pub const SCRIPT_PROBE: &str = "--supports-script";
 
 pub(crate) const DEFAULT_BASH: &str = "/bin/bash";
 
@@ -410,6 +445,8 @@ pub struct Vfs {
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
+    #[cfg(target_os = "macos")]
+    pinned_servers: Vec<bool>,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -421,9 +458,15 @@ impl Vfs {
         options: MountOptions,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
-        Self::connect_inner(servers, options, limits, std::future::pending())
-            .await
-            .map(|mounted| mounted.expect("startup has no external stop signal"))
+        Self::connect_inner(
+            servers,
+            options,
+            limits,
+            std::future::pending(),
+            ScriptMode::Bash,
+        )
+        .await
+        .map(|mounted| mounted.expect("startup has no external stop signal"))
     }
 
     /// Cancel Windows discovery and shut down any sessions that have connected.
@@ -434,7 +477,37 @@ impl Vfs {
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
-        Self::connect_inner(servers, options, limits, stop).await
+        Self::connect_inner(servers, options, limits, stop, ScriptMode::Bash).await
+    }
+
+    /// Mount with the helper protocol detected by the macOS adapter.
+    #[cfg(target_os = "macos")]
+    pub async fn connect_macos(
+        servers: Vec<Server>,
+        options: MountOptions,
+        limits: OpenLimits,
+        stop: impl Future<Output = ()>,
+        native: bool,
+    ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
+        let mode = if native {
+            ScriptMode::Native
+        } else {
+            ScriptMode::Bash
+        };
+        Self::connect_inner(servers, options, Some(limits), stop, mode).await
+    }
+
+    /// A shared group binds its advertised read-only definitions to every new connection.
+    #[cfg(target_os = "macos")]
+    pub async fn connect_shared(
+        servers: Vec<Server>,
+        timeout: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
+        // This logical catalog supplies metadata only. No scripts are executed.
+        let mut options = MountOptions::posix("/oxmcp-tool");
+        options.request_timeout = timeout;
+        Self::connect_inner(servers, options, None, stop, ScriptMode::Shared).await
     }
 
     async fn connect_inner(
@@ -442,6 +515,7 @@ impl Vfs {
         options: MountOptions,
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
+        mode: ScriptMode,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
@@ -465,6 +539,8 @@ impl Vfs {
             .iter()
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
+        #[cfg(target_os = "macos")]
+        let pinned_servers = servers.iter().map(Server::pins_tools).collect();
         let policy = session::command_policy(&servers);
         let tools = options.tools.clone();
         let Some(session::Mounted {
@@ -472,7 +548,7 @@ impl Vfs {
             mut sessions,
             names,
             retries,
-        }) = session::start_servers(servers, options.naming, options.tools, stop).await?
+        }) = session::start_servers(servers, options.naming, options.tools, stop, mode).await?
         else {
             return Ok(None);
         };
@@ -499,6 +575,8 @@ impl Vfs {
             handles: Mutex::default(),
             open_budget,
             policy,
+            #[cfg(target_os = "macos")]
+            pinned_servers,
             next: AtomicU64::new(1),
             mounted,
         });
@@ -983,7 +1061,30 @@ impl Vfs {
             {
                 return Err(format!("denied by policy: {reason}"));
             }
-            self.lease(node.server).await
+            let (lease, budget) = self.lease(node.server).await?;
+            #[cfg(target_os = "macos")]
+            if self.pinned_servers[node.server] {
+                let started = tokio::time::Instant::now();
+                tokio::time::timeout(
+                    budget,
+                    lease.verify_member(
+                        &tool.name,
+                        node.entry
+                            .attrs
+                            .get(tree::GROUP_DEFINITION)
+                            .map(Vec::as_slice),
+                    ),
+                )
+                .await
+                .map_err(|_| "timed out checking shared tool definitions".to_owned())?
+                .map_err(|error| error.to_string())?;
+                let left = budget
+                    .checked_sub(started.elapsed())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| "timed out checking shared tool definitions".to_owned())?;
+                return Ok((lease, left));
+            }
+            Ok((lease, budget))
         };
         let acquired = tokio::select! {
             biased;
@@ -1468,8 +1569,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(loopback_connect(port).await.ends_with("succeeds"));
-        drop(listener);
-        let closed = loopback_connect(port).await;
+        // The probe dropped its client. Its ephemeral port has no listener.
+        // Keep the accepted socket alive so we never race to reclaim a freed listener port.
+        let (_peer, client) = listener.accept().await.unwrap();
+        let closed = loopback_connect(client.port()).await;
         assert!(closed.contains("ConnectionRefused"), "{closed}");
     }
 
@@ -3462,6 +3565,8 @@ mod tests {
             handles: Mutex::default(),
             open_budget: None,
             policy: None,
+            #[cfg(target_os = "macos")]
+            pinned_servers: Vec::new(),
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         }

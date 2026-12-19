@@ -56,14 +56,14 @@ The mount is five files in `tools/`. Each one is a command with `--help` and fla
 
 ## Why files, not schemas
 
-Many MCP clients load the full `tools/list`, every tool's JSON schema, into the model's context before the first call. OxMCP puts the tools in a folder. The agent lists it, reads one `--help` and runs one command. Results stay in the shell, so the agent can pipe them through `jq` or `head` and keep only the lines it needs.
+OxMCP puts tools in a folder. When the agent knows the command, it runs it directly and filters stdout with `jq`, `grep` or `head`. When it needs to discover a tool, it can search the catalog and read just that tool's `--help`. Several sessions can use the same mount.
 
 | Measured on one Mac, 2026-12-10: two servers, 49 tools | Tokens |
 | --- | --- |
 | Client that loads the full `tools/list` | ~22.5k |
 | OxMCP: discover and call one tool | ~0.33k |
 
-That is about 60x fewer tokens than a client that loads every schema up front. An agent with only a shell (Devin, for one) calls the mounted tools with no MCP configuration at all.
+The roughly 60-fold difference measures discovery against loading every schema up front. A full session also includes client instructions, model replies and any extra turns spent finding a tool. Clients that defer schemas can already keep most of the catalog out of context. [Use the folder with Claude Code or Codex](docs/macos.md#claude-code-and-codex).
 
 ## Features
 
@@ -176,6 +176,26 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/run.oxmcp.mount.plist
 ```
 
 Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details: [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md), [macOS](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md), [Windows](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
+
+## Search a saved result
+
+When a tool saves a large text response, pass the printed file path to `oxmcp result-search`. For example, to find timeout reports in a saved log, set `file` to that path and run
+
+```sh
+oxmcp result-search "$file" upstream timeout
+```
+
+The default search shows the best literal line and one BM25 passage from the same snapshot. The passage can match even when no line contains all the terms. The two sections have separate counts. A passage that duplicates the displayed line is omitted. Files over 32 MiB stream through literal search. If the text or query cannot be ranked, only the literal result is shown.
+
+For literal lines only, use `--literal` (20 lines) or set a count with `--limit 5`. In a session, omit both `limit` and `bm25` for combined search. Set `"bm25":false` or specify just a limit alongside the terms for literal lines.
+
+The command searches the local file without calling the server again. Literal search finds lines containing all the terms in any order. The exact phrase ranks first, followed by other matches in file order. The summary counts matching lines across the file even when only a few are shown. Long lines show an excerpt. For compact JSON, use a JSON parser to count individual records.
+
+Use `oxmcp result-search --bm25 "$file" upstream timeout` to rank passages when the words may appear on different lines. A passage can match any query word, including a word in its Markdown heading. The command prints the best three passages with their line ranges. Use `--limit` to change the count. This mode accepts UTF-8 files up to 32 MiB, 131072 passages and 64 distinct query words. It scans the snapshot on each request and saves no index. In a session, send `{"bm25":true,"terms":["upstream","timeout"]}` to rank a single request.
+
+For repeated literal searches, run `oxmcp result-search --session "$file"` and send one JSON object per line, for example `{"terms":["upstream","timeout"],"limit":5}`. Read one JSON reply per line. Check `ok` before reading `result` or `error`. The first query scans an in-memory snapshot. A subsequent query with a term of at least three bytes after lowercasing builds a trigram index if it fits the memory limits. After 60 seconds without a complete request, the session drops the index and starts the next search with a scan. It keeps the original snapshot until stdin closes. Restart the session to see file changes. Use the one-shot command for files over 32 MiB.
+
+On macOS, [connect Claude Code or Codex](docs/macos.md#claude-code-and-codex) to one mounted tool or [keep one helper process open](docs/macos.md#repeated-calls-to-one-tool) from your own application.
 
 ## Load stdio instructions on demand
 

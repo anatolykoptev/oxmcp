@@ -13,7 +13,6 @@ description = "Mount MCP servers as a folder on Linux, macOS and Windows"
 [[bin]]
 name = "oxmcp"
 path = "src/main.rs"
-test = false
 
 [dependencies]
 serde_json.workspace = true
@@ -34,6 +33,10 @@ tokio.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 anyhow.workspace = true
 libc = { workspace = true, features = ["extra_traits"] }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+subtle.workspace = true
 nfs3_server = { package = "oxmcp-nfs3-server", path = "../third_party/nfs3_server", version = "0.11.2" }
 oxmcp-ioctl.workspace = true
 oxmcp-vfs.workspace = true
