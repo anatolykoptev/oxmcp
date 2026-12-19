@@ -1,0 +1,52 @@
+name: OxMCP macOS build
+on:
+  push:
+    branches: [codex/oxmcp-macos-build]
+permissions:
+  contents: read
+concurrency:
+  group: oxmcp-candidate-macos
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_TEST_THREADS: '2'
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use the project toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Verify the native target
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = arm64
+          rustc -vV | grep '^host: aarch64-apple-darwin$'
+      - name: Run the existing macOS checks
+        run: make preflight
+      - name: Build and check the local server
+        run: |
+          cargo build --release --locked -p oxmcp -p oxmcp-tool
+          mkdir -p dist
+          cp target/release/oxmcp target/release/oxmcp-tool LICENSE NOTICE dist/
+          cd dist
+          ./oxmcp local --help | grep '^oxmcp local ' >/dev/null
+          codesign --verify ./oxmcp
+          codesign --verify ./oxmcp-tool
+          printf '%s\n' "$GITHUB_SHA" > REVISION
+          shasum -a 256 oxmcp oxmcp-tool > SHA256SUMS
+          cat SHA256SUMS
+      - name: Keep the test binaries for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxmcp-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
