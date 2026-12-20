@@ -184,6 +184,8 @@ setup=/path/to/oxmcp/scripts/oxmcp-files
 "$setup" codex --mount /path/to/mount --apply
 ```
 
+When equivalent native tools are available, name the reads that should use the folder. For example, run `"$setup" codex --mount /path/to/mount --read docs/lookup --apply`. Repeat `--read SERVER/TOOL` for additional commands. This replaces the general preference with exact paths for those reads only. The script checks the generated read-only label without calling the tool. A label is an upstream hint. Use a trusted mount with `--read-only-tools` and keep your usual approval policy. Reapply after the catalog or mount path changes.
+
 Start a new session in that project with shell access and project instructions enabled. Ask for a read without specifying a route. Check the tool transcript for a call under `SERVER/tools/`. The instructions prefer a known mounted command, use `search` for discovery and leave writes to the native client. The model chooses the route. Existing native tools remain registered and can still use context. No shell permissions, credentials or global settings change.
 
 Claude Code gets a project rule in `.claude/rules/oxmcp.md`. Codex gets a delimited block in a nonempty `AGENTS.override.md` if present, otherwise in `AGENTS.md`. The script checks the default 32 KiB limit for this file. Other project guides or a custom limit may reduce the available space. The block contains the local mount path. Keep machine-specific paths out of shared commits.

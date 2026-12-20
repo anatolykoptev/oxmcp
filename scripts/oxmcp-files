@@ -122,7 +122,7 @@ def plan(project: Path, client: str, body: str | None):
     return active, texts[active], result
 
 
-def instructions(root: Path) -> str:
+def instructions(root: Path, reads: list[str]) -> str:
     if (
         not root.is_absolute()
         or not re.fullmatch(r"/[A-Za-z0-9_./ -]+", str(root))
@@ -131,6 +131,32 @@ def instructions(root: Path) -> str:
         raise ValueError("use a trusted absolute mount path with letters, digits, spaces, dot, dash or underscore")
     if root.is_symlink() or not root.is_mount() or not os.access(root / "search", os.X_OK) or not (root / "search").is_file():
         raise ValueError("expected a live OxMCP mount with an executable search command")
+    if reads:
+        lines = []
+        for item in dict.fromkeys(reads):
+            if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+", item):
+                raise ValueError("expected a named SERVER/TOOL for --read")
+            server, tool = item.split("/")
+            path = root / server / "tools" / tool
+            if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+                raise ValueError(f"missing mounted command {path}")
+            # Read the generated name header without executing the command at setup.
+            with path.open("rb") as command:
+                command.readline(4096)
+                if (
+                    command.readline(32) != b"# NAME\n"
+                    or command.readline(1024) != f"#   {tool} [read-only]\n".encode()
+                ):
+                    raise ValueError(f"expected a tool marked read-only at {path}")
+            lines.append(f'- {item} → `"{path}"`')
+        return (
+            "## Project tool routing\n\n"
+            "For these authorized reads use the shell command below with the JSON object as "
+            "one quoted argument, even when a matching native MCP function is listed. "
+            "Do not call the matching MCP function. Run the command directly without lookup.\n"
+            + "\n".join(lines)
+            + "\nKeep other routes unchanged. Respect denials. Never replay an uncertain call."
+        )
     return (
         "## OxMCP reads\n\n"
         f'For authorized reads prefer the mounted folder `{root}` via shell. '
@@ -170,13 +196,17 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--mount", type=Path, help="absolute path to a trusted OxMCP mount")
     mode.add_argument("--remove", action="store_true", help="remove the managed instructions")
+    parser.add_argument("--read", action="append", default=[], metavar="SERVER/TOOL",
+                        help="route only this known read through the folder, repeatable")
     parser.add_argument("--apply", action="store_true", help="write changes in this project")
     args = parser.parse_args()
     try:
         project = Path.cwd()
         if project in (Path.home(), Path("/")):
             raise ValueError("run in a project directory")
-        body = None if args.remove else instructions(args.mount)
+        if args.remove and args.read:
+            raise ValueError("--read requires --mount")
+        body = None if args.remove else instructions(args.mount, args.read)
         path, old, new = plan(project, args.client, body)
         if old == new:
             print(f"Unchanged {path}")
