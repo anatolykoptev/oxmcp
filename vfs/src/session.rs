@@ -1409,6 +1409,35 @@ fn supervise(
     Supervisor::new(connect, initial, idle)
 }
 
+/// What a server's start settles before any live discovery: a catalog replayed from its cache,
+/// or the connection settings a live discovery needs.
+enum Prepared {
+    Ready(Started),
+    Cold(Cold),
+}
+
+struct Cold {
+    connector: Arc<Connector>,
+    paths: tree::Paths,
+    template: Option<tree::Paths>,
+}
+
+fn revalidation_for(
+    connector: &Arc<Connector>,
+    template: Option<tree::Paths>,
+    tools: &ToolForm,
+    mounted: Option<mcp::RecordingDigest>,
+) -> Option<Arc<Revalidation>> {
+    let cache = connector.cache.clone()?;
+    Some(Revalidation::new(
+        Arc::clone(connector),
+        cache,
+        mounted,
+        template?,
+        tools.clone(),
+    ))
+}
+
 async fn start_server(
     server: Server,
     token_envs: Arc<[String]>,
@@ -1416,8 +1445,20 @@ async fn start_server(
     tools: &ToolForm,
     paths: tree::Paths,
 ) -> Result<Started> {
-    let bytes = paths.bytes.clone();
-    let naming = paths.naming();
+    match prepare_server(server, token_envs, tools, paths).await? {
+        Prepared::Ready(started) => Ok(started),
+        Prepared::Cold(cold) => discover_server(cold, &mut cancelled, tools).await,
+    }
+}
+
+// Replays the server's validated cache entry, if it has one. A missing or rejected entry never
+// makes a tool callable: the server stays `Cold` for a live discovery.
+async fn prepare_server(
+    server: Server,
+    token_envs: Arc<[String]>,
+    tools: &ToolForm,
+    paths: tree::Paths,
+) -> Result<Prepared> {
     let name = server.name.clone();
     let cache = server.cache(&server.bearer_token());
     let replay = cache.as_ref().map(|_| paths.for_replay());
@@ -1428,39 +1469,28 @@ async fn start_server(
         cache: cache.clone(),
     });
     let label = connector.label();
-    let revalidation = {
-        let (connector, cache, tools) = (Arc::clone(&connector), cache.clone(), tools.clone());
-        move |mounted| {
-            cache.zip(template).map(|(cache, template)| {
-                Revalidation::new(connector, cache, mounted, template, tools)
-            })
-        }
-    };
-    if let (Some(cache), Some(paths)) = (&cache, replay)
+    if let (Some(cache), Some(replay)) = (&cache, replay)
         && let Some(recording) = connector.replayable(cache).await
     {
-        let replayed = paths.reservation();
+        let replayed = replay.reservation();
         let mounted = recording.digest();
         match mcp::catalog(
             &mcp::Source::replay(recording),
             &connector.server.resources,
             &connector.server.tool_filter,
             tools,
-            paths,
+            replay,
         )
         .await
         {
             Ok(tree) => {
-                return Ok(Started {
+                let revalidation = revalidation_for(&connector, template, tools, Some(mounted));
+                return Ok(Prepared::Ready(Started {
                     tree,
                     name,
-                    supervisor: supervise(
-                        Arc::clone(&connector),
-                        Ok(None),
-                        revalidation(Some(mounted)),
-                    ),
+                    supervisor: supervise(Arc::clone(&connector), Ok(None), revalidation),
                     retry: None,
-                });
+                }));
             }
             Err(replay_error) => {
                 replayed.release();
@@ -1470,10 +1500,62 @@ async fn start_server(
             }
         }
     }
+    Ok(Prepared::Cold(Cold {
+        connector,
+        paths,
+        template,
+    }))
+}
+
+// A server the mount does not wait for: an empty directory, and a supervisor that shows
+// `starting` until its first discovery installs the catalog or fails into the retries.
+fn pending_server(cold: Cold, tools: &ToolForm) -> Result<Started> {
+    let Cold {
+        connector,
+        paths,
+        template,
+    } = cold;
+    let tree = tree::Tree::empty(paths.bytes.clone(), paths.naming())?;
+    let revalidation = revalidation_for(&connector, template, tools, None);
+    let supervisor = supervise(
+        Arc::clone(&connector),
+        Err(String::new()),
+        revalidation.clone(),
+    );
+    supervisor.begin_retry();
+    Ok(Started {
+        tree,
+        name: connector.server.name.clone(),
+        supervisor,
+        retry: Some(Retry {
+            connector,
+            paths: paths.for_replay(),
+            revalidation,
+            access: Arc::default(),
+            first: AtomicBool::new(true),
+        }),
+    })
+}
+
+async fn discover_server(
+    cold: Cold,
+    cancelled: &mut watch::Receiver<()>,
+    tools: &ToolForm,
+) -> Result<Started> {
+    let Cold {
+        connector,
+        paths,
+        template,
+    } = cold;
+    let bytes = paths.bytes.clone();
+    let naming = paths.naming();
+    let name = connector.server.name.clone();
+    let cache = connector.cache.clone();
+    let label = connector.label();
     let live = paths.reservation();
     let retry_paths = (naming == NamingPolicy::Posix).then(|| paths.for_replay());
     let ledger = connector.ledger();
-    let discovered = connect_server(&connector, &mut cancelled, tools, paths, ledger.clone()).await;
+    let discovered = connect_server(&connector, cancelled, tools, paths, ledger.clone()).await;
     let (tree, initial, mounted) = match discovered {
         Ok((tree, connected, recording)) => {
             if let Some(cache) = &cache {
@@ -1498,12 +1580,13 @@ async fn start_server(
             (tree::Tree::empty(bytes, naming)?, Err(text), None)
         }
     };
-    let revalidation = revalidation(mounted);
+    let revalidation = revalidation_for(&connector, template, tools, mounted);
     let retry = retry_paths.filter(|_| initial.is_err()).map(|paths| Retry {
         connector: Arc::clone(&connector),
         paths,
         revalidation: revalidation.clone(),
         access: Arc::default(),
+        first: AtomicBool::new(false),
     });
     Ok(Started {
         tree,
@@ -1571,6 +1654,33 @@ pub(crate) struct Retry {
     paths: tree::Paths,
     revalidation: Option<Arc<Revalidation>>,
     pub(crate) access: Arc<Access>,
+    // Set for a server the mount published while its first discovery was still to run, until
+    // that discovery begins.
+    first: AtomicBool,
+}
+
+impl Retry {
+    pub(crate) fn is_first(&self) -> bool {
+        self.first.load(Ordering::Relaxed)
+    }
+}
+
+// The first discovery of a published server that fails gives up its place among the mount's
+// initial outcomes. The retries after it are ordinary recovery.
+fn discovery_failed(
+    first: bool,
+    server: usize,
+    vfs: Option<&Vfs>,
+    tools: &ToolForm,
+    detail: String,
+) -> Attempt {
+    if first {
+        report(format_args!("{detail}"));
+        if let Some(vfs) = vfs {
+            vfs.resolve_initial(server, tools);
+        }
+    }
+    Attempt::Failed(detail)
 }
 
 // A successful attempt installs the catalog it found and hands the connected session to the
@@ -1585,6 +1695,7 @@ async fn rediscover(
     tools: &ToolForm,
     cancelled: &mut watch::Receiver<()>,
 ) -> Attempt {
+    let first = retry.first.swap(false, Ordering::Relaxed);
     let connector = &retry.connector;
     let label = connector.label();
     let paths = retry.paths.for_replay();
@@ -1601,7 +1712,8 @@ async fn rediscover(
             if error.downcast_ref::<StartupCancelled>().is_some() {
                 return Attempt::Cancelled;
             }
-            return Attempt::Failed(redact_endpoint(format!("{error:#}"), &connector.server.uri));
+            let detail = redact_endpoint(format!("{error:#}"), &connector.server.uri);
+            return discovery_failed(first, server, vfs.upgrade().as_deref(), tools, detail);
         }
     };
     let credential = connector
@@ -1629,7 +1741,9 @@ async fn rediscover(
                     ));
                 }
             }
-            report(format_args!("{label}: discovery succeeded after a retry"));
+            if !first {
+                report(format_args!("{label}: discovery succeeded after a retry"));
+            }
             Attempt::Done
         }
         Err(Refusal::ShuttingDown(live)) => {
@@ -1640,7 +1754,8 @@ async fn rediscover(
         Err(Refusal::Graft(live, error)) => {
             reservation.release();
             stop_link(&live).await;
-            Attempt::Failed(format!("adding the catalog of {label}: {error:#}"))
+            let detail = format!("adding the catalog of {label}: {error:#}");
+            discovery_failed(first, server, Some(&*vfs), tools, detail)
         }
     }
 }
@@ -1711,6 +1826,7 @@ async fn connect_server(
 /// stops it at shutdown. It also runs the background retries of the servers that failed at
 /// mount.
 pub struct Sessions {
+    mount: Weak<Vfs>,
     pub(crate) supervisors: Vec<Arc<Supervisor<Live>>>,
     cancel: watch::Sender<()>,
     retries: JoinSet<()>,
@@ -1720,6 +1836,7 @@ impl Sessions {
     fn new(supervisors: Vec<Arc<Supervisor<Live>>>) -> Self {
         Self {
             supervisors,
+            mount: Weak::new(),
             cancel: watch::channel(()).0,
             retries: JoinSet::new(),
         }
@@ -1728,14 +1845,16 @@ impl Sessions {
     /// Retry each failed server's discovery in the background until it succeeds or the mount
     /// shuts down. Dropping the sessions ends the retries too.
     pub(crate) fn retry(&mut self, vfs: &Arc<Vfs>, tools: &ToolForm, retries: Vec<Option<Retry>>) {
+        self.mount = Arc::downgrade(vfs);
         for (server, retry) in retries.into_iter().enumerate() {
             let Some(retry) = retry else { continue };
             let supervisor = Arc::clone(&self.supervisors[server]);
-            let vfs = Arc::downgrade(vfs);
+            let vfs = self.mount.clone();
             let tools = tools.clone();
             let cancelled = self.cancel.subscribe();
             let retry = Arc::new(retry);
             let access = Arc::clone(&retry.access);
+            let first = retry.is_first();
             let attempt = {
                 let cancelled = cancelled.clone();
                 move || -> BoxFuture<'static, Attempt> {
@@ -1748,11 +1867,21 @@ impl Sessions {
                     })
                 }
             };
-            recovery::spawn(&mut self.retries, supervisor, access, cancelled, attempt);
+            recovery::spawn(
+                &mut self.retries,
+                supervisor,
+                access,
+                cancelled,
+                first,
+                attempt,
+            );
         }
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
+        if let Some(mount) = self.mount.upgrade() {
+            mount.publishing.lock().unwrap().closed = true;
+        }
         self.cancel.send_replace(());
         let mut stopped = Ok(());
         while let Some(result) = self.retries.join_next().await {
@@ -1792,6 +1921,7 @@ pub(crate) async fn start_servers(
     tools: ToolForm,
     stop: impl Future<Output = ()>,
     mode: crate::ScriptMode,
+    early: bool,
 ) -> Result<Option<Mounted>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
@@ -1811,38 +1941,62 @@ pub(crate) async fn start_servers(
         let cancelled = cancelled.clone();
         let tools = tools.clone();
         pending.spawn(async move {
-            (
-                index,
-                start_server(server, token_envs, cancelled, &tools, paths).await,
-            )
+            let prepared = if early {
+                prepare_server(server, token_envs, &tools, paths).await
+            } else {
+                start_server(server, token_envs, cancelled, &tools, paths)
+                    .await
+                    .map(Prepared::Ready)
+            };
+            (index, prepared)
         });
     }
     let mut started = Vec::new();
+    let mut cold = Vec::new();
     let mut failure = None;
     let mut stop_requested = false;
     tokio::pin!(stop);
     loop {
-        let result = tokio::select! {
-            biased;
-            _ = &mut stop, if !stop_requested => {
-                stop_requested = true;
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = &mut stop, if !stop_requested => {
+                    stop_requested = true;
+                    cancel.send_replace(());
+                    continue;
+                }
+                result = pending.join_next() => result,
+            };
+            let Some(result) = result else { break };
+            let error = match result {
+                Ok((index, Ok(Prepared::Ready(server)))) => {
+                    started.push((index, server));
+                    continue;
+                }
+                Ok((index, Ok(Prepared::Cold(server)))) => {
+                    cold.push((index, server));
+                    continue;
+                }
+                Ok((_, Err(error))) => error,
+                Err(error) => error.into(),
+            };
+            if failure.is_none() {
+                failure = Some(error);
                 cancel.send_replace(());
-                continue;
             }
-            result = pending.join_next() => result,
-        };
-        let Some(result) = result else { break };
-        let error = match result {
-            Ok((index, Ok(server))) => {
-                started.push((index, server));
-                continue;
-            }
-            Ok((_, Err(error))) => error,
-            Err(error) => error.into(),
-        };
-        if failure.is_none() {
-            failure = Some(error);
-            cancel.send_replace(());
+        }
+        // A mount with a validated cached catalog does not wait for the servers that have none:
+        // they are published as pending. Without one, every server is discovered before the
+        // mount shows anything, as a mount without a cache is.
+        if stop_requested || failure.is_some() || cold.is_empty() || !started.is_empty() {
+            break;
+        }
+        for (index, server) in cold.drain(..) {
+            let (mut cancelled, tools) = (cancelled.clone(), tools.clone());
+            pending.spawn(async move {
+                let found = discover_server(server, &mut cancelled, &tools).await;
+                (index, found.map(Prepared::Ready))
+            });
         }
     }
     if stop_requested || failure.is_some() {
@@ -1856,6 +2010,18 @@ pub(crate) async fn start_servers(
         }
         return Err(failure.unwrap());
     }
+    let qualified_only = !cold.is_empty();
+    for (index, server) in cold {
+        match pending_server(server, &tools) {
+            Ok(server) => started.push((index, server)),
+            Err(error) => {
+                let supervisors = started.into_iter().map(|(_, s)| s.supervisor).collect();
+                // The tree error is the one that surfaces; a failed stop adds nothing to it.
+                let _ = stop_servers(supervisors).await;
+                return Err(error);
+            }
+        }
+    }
     // The merged tree records each backend by its position in the supervisors slice.
     started.sort_unstable_by_key(|(index, _)| *index);
     let mut catalogs = Vec::with_capacity(started.len());
@@ -1868,7 +2034,11 @@ pub(crate) async fn start_servers(
         names.push(server.name);
         retries.push(server.retry);
     }
-    let tree = finalize(catalogs, &tools);
+    let tree = if qualified_only {
+        qualified(catalogs)
+    } else {
+        finalize(catalogs, &tools)
+    };
     match tree {
         Ok(tree) => Ok(Some(Mounted {
             tree,
@@ -1893,16 +2063,27 @@ fn finalize(
     let mut tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
         catalogs.pop().unwrap().1
     } else {
-        tree::Tree::merge(
-            catalogs
-                .into_iter()
-                .map(|(name, tree)| (name.expect("server names in a named mount"), tree))
-                .collect(),
-        )?
+        tree::Tree::merge(named(catalogs))?
     };
     tree.add_status()?;
     tree.finish(tools)?;
     Ok(tree)
+}
+
+/// The namespace of a mount that publishes before every server has discovered its catalog:
+/// each server's directory and `status`. The merged namespaces and `search` follow once every
+/// server's first outcome is known.
+fn qualified(catalogs: Vec<(Option<String>, tree::Tree)>) -> Result<tree::Tree> {
+    let mut tree = tree::Tree::import(named(catalogs))?;
+    tree.add_status()?;
+    Ok(tree)
+}
+
+fn named(catalogs: Vec<(Option<String>, tree::Tree)>) -> Vec<(String, tree::Tree)> {
+    catalogs
+        .into_iter()
+        .map(|(name, tree)| (name.expect("server names in a named mount"), tree))
+        .collect()
 }
 
 /// Drop userinfo, query and fragment from every copy of the server URL in an error text: the
@@ -3375,6 +3556,7 @@ mod tests {
             ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
             crate::ScriptMode::Bash,
+            false,
         )
         .await
         .unwrap()
