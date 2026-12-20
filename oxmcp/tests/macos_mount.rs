@@ -635,11 +635,12 @@ END"#,
                 continue;
             }
             "warm" => {
+                let adapter_path = adapter.to_str().context("non-UTF-8 test adapter path")?;
                 let running = |marker: &Path| -> Result<bool> {
                     let ps = run_command(Command::new("/bin/ps").args(["-ax", "-o", "command="]))?;
                     // The mount daemon's own command line carries the marker too.
                     Ok(stdout(&ps)?.lines().any(|line| {
-                        line.contains(marker.to_str().unwrap()) && !line.contains(ADAPTER)
+                        line.contains(marker.to_str().unwrap()) && !line.contains(adapter_path)
                     }))
                 };
                 // The first mount is cold: it starts the server and records its catalog.
