@@ -126,7 +126,31 @@ def plan(project: Path, client: str, body: str | None):
     return active, texts[active], result
 
 
-def instructions(root: Path, reads: list[str]) -> str:
+def _command(root: Path, item: str, flag: str) -> Path:
+    """Validate one SERVER/TOOL as a live read-only mounted command and return its path."""
+    component = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
+    if not re.fullmatch(rf"{component}/{component}", item):
+        raise ValueError(f"expected a named SERVER/TOOL for {flag}")
+    server, tool = item.split("/")
+    path = root / server / "tools" / tool
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"missing mounted command {path}")
+    # Read the generated name header without executing the command at setup.
+    with path.open("rb") as command:
+        command.readline(4096)
+        if (
+            command.readline(32) != b"# NAME\n"
+            or command.readline(1024) != f"#   {tool} [read-only]\n".encode()
+        ):
+            raise ValueError(f"expected a tool marked read-only at {path}")
+    return path
+
+
+def instructions(root: Path, reads: list[str], large: list[str], adaptive: bool) -> str:
+    if large and not adaptive:
+        raise ValueError("--large-read requires --adaptive")
+    if adaptive and not (reads or large):
+        raise ValueError("--adaptive requires at least one --read or --large-read")
     if (
         not root.is_absolute()
         or not re.fullmatch(r"/[A-Za-z0-9_./ -]+", str(root))
@@ -136,25 +160,27 @@ def instructions(root: Path, reads: list[str]) -> str:
     if root.is_symlink() or not root.is_mount() or not os.access(root / "search", os.X_OK) or not (root / "search").is_file():
         raise ValueError("expected a live OxMCP mount with an executable search command")
     arguments = "Pass only the requested tool arguments. Include oxmcp_search only if the command declares it."
+    ordinary = dict.fromkeys(reads)
+    big = dict.fromkeys(large)
+    if ordinary.keys() & big.keys():
+        raise ValueError("--read and --large-read must not repeat a tool")
+    lines = [f'- {item} → `"{_command(root, item, "--read")}"`' for item in ordinary]
+    if adaptive:
+        lines.extend(f'- {item} [large] → `"{_command(root, item, "--large-read")}"`' for item in big)
+        selection = (
+            "For a subset of a [large] result, use the mounted command even if native MCP is available. "
+            "In one shell call pipe `COMMAND --spill=false 'JSON_OBJECT'` to a local filter such as jq. "
+            "In other cases, " if big else "By default, "
+        )
+        return (
+            "## Adaptive OxMCP reads\n\n"
+            "For these authorized reads only. " + selection
+            + "prefer the equivalent native MCP function when exposed. "
+            "If absent, run the listed command with one quoted JSON object.\n"
+            + "\n".join(lines)
+            + f"\n{arguments} Keep other routes and permissions unchanged. Respect denials. Never replay an uncertain call."
+        )
     if reads:
-        lines = []
-        component = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
-        for item in dict.fromkeys(reads):
-            if not re.fullmatch(rf"{component}/{component}", item):
-                raise ValueError("expected a named SERVER/TOOL for --read")
-            server, tool = item.split("/")
-            path = root / server / "tools" / tool
-            if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
-                raise ValueError(f"missing mounted command {path}")
-            # Read the generated name header without executing the command at setup.
-            with path.open("rb") as command:
-                command.readline(4096)
-                if (
-                    command.readline(32) != b"# NAME\n"
-                    or command.readline(1024) != f"#   {tool} [read-only]\n".encode()
-                ):
-                    raise ValueError(f"expected a tool marked read-only at {path}")
-            lines.append(f'- {item} → `"{path}"`')
         return (
             "## Project tool routing\n\n"
             "For these authorized reads use the shell command below with the JSON object as "
@@ -203,7 +229,11 @@ def main() -> None:
     mode.add_argument("--mount", type=Path, help="absolute path to a trusted OxMCP mount")
     mode.add_argument("--remove", action="store_true", help="remove the managed instructions")
     parser.add_argument("--read", action="append", default=[], metavar="SERVER/TOOL",
-                        help="route only this known read through the folder, repeatable")
+                        help="pin this read to the folder, or prefer native MCP with --adaptive (repeatable)")
+    parser.add_argument("--adaptive", action="store_true",
+                        help="prefer native MCP when exposed, else the mounted path. Needs --read or --large-read")
+    parser.add_argument("--large-read", action="append", default=[], metavar="SERVER/TOOL",
+                        help="with --adaptive, a read whose output is filtered locally via the folder, repeatable")
     parser.add_argument("--apply", action="store_true", help="write changes in this project")
     args = parser.parse_args()
     try:
@@ -212,7 +242,9 @@ def main() -> None:
             raise ValueError("run in a project directory")
         if args.remove and args.read:
             raise ValueError("--read requires --mount")
-        body = None if args.remove else instructions(args.mount, args.read)
+        if args.remove and (args.adaptive or args.large_read):
+            raise ValueError("--adaptive and --large-read require --mount")
+        body = None if args.remove else instructions(args.mount, args.read, args.large_read, args.adaptive)
         path, old, new = plan(project, args.client, body)
         if old == new:
             print(f"Unchanged {path}")
