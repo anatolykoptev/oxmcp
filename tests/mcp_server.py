@@ -643,6 +643,13 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
     # A restart on the same --port binds while the old socket is in TIME_WAIT.
     allow_reuse_address = True
 
+    def server_activate(self):
+        if "--wait-listen" in sys.argv:
+            print(self.server_port, flush=True)
+            if sys.stdin.buffer.read(1) != b"1":
+                raise SystemExit("fixture activation cancelled")
+        super().server_activate()
+
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
@@ -655,7 +662,8 @@ if __name__ == "__main__":
         with LoopbackHTTPServer(
             ("127.0.0.1", int(flag_value("--port")) if "--port" in sys.argv else 0), Handler
         ) as server:
-            print(server.server_port, flush=True)
+            if "--wait-listen" not in sys.argv:
+                print(server.server_port, flush=True)
             server.serve_forever()
     else:
         serve_stdio()

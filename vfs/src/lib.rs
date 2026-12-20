@@ -1548,6 +1548,7 @@ mod tests {
             .arg(fixture)
             .arg("--http")
             .args(args)
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -1651,11 +1652,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        // The port is free again, so the first connection to it is refused.
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let (mut http, port) = spawn_http_fixture(&[OsStr::new("--wait-listen")]).await;
         let uri = format!("http://127.0.0.1:{port}/mcp");
         let args: Vec<std::ffi::OsString> = [
             OsStr::new("--cache-dir"),
@@ -1679,9 +1676,7 @@ mod tests {
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
-        let (_http, reported) =
-            spawn_http_fixture(&[OsStr::new("--port"), OsStr::new(&port.to_string())]).await;
-        assert_eq!(reported, port);
+        activate_http_fixture(&mut http).await;
         let mut changes = vfs.watch_view();
         let view = vfs.view();
         assert_eq!(view.number(), 0);
@@ -1851,33 +1846,25 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
-    // Mounts an HTTP server that sends a bearer token while nothing listens at `port`, then
-    // starts the fixture there and brings the retry forward.
+    // A bound socket refuses connections until we tell the fixture to listen. Keeping it
+    // bound prevents another concurrent test from taking its port.
+    async fn activate_http_fixture(server: &mut tokio::process::Child) {
+        use tokio::io::AsyncWriteExt as _;
+        server.stdin.take().unwrap().write_all(b"1").await.unwrap();
+    }
+
     #[cfg(unix)]
     async fn mount_before_it_is_up(
-        port: u16,
         args: &[std::ffi::OsString],
-        flags: &[&OsStr],
-    ) -> (Arc<Vfs>, Sessions, tokio::process::Child) {
+        server: &mut tokio::process::Child,
+    ) -> (Arc<Vfs>, Sessions) {
         let (_, servers, _, _) = parse_mount(args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
-        let port = port.to_string();
-        let mut fixture = vec![OsStr::new("--port"), OsStr::new(&port)];
-        fixture.extend_from_slice(flags);
-        let (server, _) = spawn_http_fixture(&fixture).await;
+        activate_http_fixture(server).await;
         vfs.lookup(&vfs.view(), ROOT, OsStr::new("api")).unwrap();
-        (vfs, sessions, server)
-    }
-
-    #[cfg(unix)]
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        (vfs, sessions)
     }
 
     // The retry's requests all carry the token file's token, so its catalog is cached for that
@@ -1892,19 +1879,16 @@ mod tests {
         let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
         write_token(&required, "synthetic-one synthetic-two");
         write_token(&token, "synthetic-one");
-        let port = free_port();
-        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-        let (vfs, sessions, mut server) = mount_before_it_is_up(
-            port,
-            &args,
-            &[
-                OsStr::new("--require-token-file"),
-                required.as_os_str(),
-                OsStr::new("--token-log"),
-                log.as_os_str(),
-            ],
-        )
+        let (mut server, port) = spawn_http_fixture(&[
+            OsStr::new("--wait-listen"),
+            OsStr::new("--require-token-file"),
+            required.as_os_str(),
+            OsStr::new("--token-log"),
+            log.as_os_str(),
+        ])
         .await;
+        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+        let (vfs, sessions) = mount_before_it_is_up(&args, &mut server).await;
         let mut changes = vfs.watch_view();
         next_view(&vfs, &mut changes, 1).await;
         sessions.shutdown().await.unwrap();
@@ -1942,21 +1926,18 @@ mod tests {
         write_token(&required, "synthetic-one synthetic-two");
         write_token(&token, "synthetic-one");
         write_token(&next, "synthetic-two");
-        let port = free_port();
-        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-        let (vfs, sessions, _server) = mount_before_it_is_up(
-            port,
-            &args,
-            &[
-                OsStr::new("--require-token-file"),
-                required.as_os_str(),
-                OsStr::new("--swap-after"),
-                OsStr::new("initialize"),
-                next.as_os_str(),
-                token.as_os_str(),
-            ],
-        )
+        let (mut server, port) = spawn_http_fixture(&[
+            OsStr::new("--wait-listen"),
+            OsStr::new("--require-token-file"),
+            required.as_os_str(),
+            OsStr::new("--swap-after"),
+            OsStr::new("initialize"),
+            next.as_os_str(),
+            token.as_os_str(),
+        ])
         .await;
+        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+        let (vfs, sessions) = mount_before_it_is_up(&args, &mut server).await;
         let mut changes = vfs.watch_view();
         next_view(&vfs, &mut changes, 1).await;
         sessions.shutdown().await.unwrap();
@@ -1975,15 +1956,10 @@ mod tests {
             let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
             write_token(&required, "synthetic-one synthetic-two");
             write_token(&token, "synthetic-one");
-            let port = free_port();
+            let (mut seeding, port) =
+                spawn_http_fixture(&[OsStr::new("--require-token-file"), required.as_os_str()])
+                    .await;
             let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-            let (mut seeding, _) = spawn_http_fixture(&[
-                OsStr::new("--port"),
-                OsStr::new(&port.to_string()),
-                OsStr::new("--require-token-file"),
-                required.as_os_str(),
-            ])
-            .await;
             assert!(mounted_tools(&args).await);
             seeding.kill().await.unwrap();
             assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
@@ -1992,19 +1968,19 @@ mod tests {
             // is down.
             std::fs::write(&marker, b"").unwrap();
             write_token(&token, "synthetic-two");
-            let (_vfs, sessions, _server) = mount_before_it_is_up(
-                port,
-                &args,
-                &[
-                    OsStr::new("--require-token-file"),
-                    required.as_os_str(),
-                    OsStr::new("--refuse"),
-                    OsStr::new("notifications/initialized"),
-                    OsStr::new(status),
-                    marker.as_os_str(),
-                ],
-            )
+            let (mut server, _) = spawn_http_fixture(&[
+                OsStr::new("--wait-listen"),
+                OsStr::new("--port"),
+                OsStr::new(&port.to_string()),
+                OsStr::new("--require-token-file"),
+                required.as_os_str(),
+                OsStr::new("--refuse"),
+                OsStr::new("notifications/initialized"),
+                OsStr::new(status),
+                marker.as_os_str(),
+            ])
             .await;
+            let (_vfs, sessions) = mount_before_it_is_up(&args, &mut server).await;
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !cached_catalogs(&cache).is_empty() {
                     tokio::task::yield_now().await;
