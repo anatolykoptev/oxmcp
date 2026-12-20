@@ -34,6 +34,10 @@ def digest(body: str, lead: str) -> str:
     return hashlib.sha256((lead + "\n" + body).encode()).hexdigest()
 
 
+def separator(lead: str, eol: str) -> str:
+    return "" if lead == "n" else eol * int(lead)
+
+
 def _find(path: Path, text: str | None):
     """Return (begin, end) matches of the owned block, or None."""
     if text is None:
@@ -88,7 +92,7 @@ def plan(project: Path, client: str, body: str | None):
         eol = "\r\n" if begin.group(3) else "\n"
         before = text[: begin.start()]
         after = text[end.end() + 1 :]
-        joiner = {"n": "", "0": "", "1": eol, "2": eol + eol}[begin.group(2)]
+        joiner = separator(begin.group(2), eol)
         if not after and joiner and before.endswith(joiner):
             before = before[: -len(joiner)]
         restored = before + after
@@ -109,7 +113,7 @@ def plan(project: Path, client: str, body: str | None):
             lead = "1" if text.endswith("\n") else "2"
         else:
             lead = "n" if texts[active] is None else "0"
-        before = text + {"n": "", "0": "", "1": eol, "2": eol + eol}[lead]
+        before = text + separator(lead, eol)
         after = ""
     block = (
         f"<!-- oxmcp-files:begin v1 sha256={digest(body, lead)} lead={lead} -->{eol}"
@@ -133,8 +137,9 @@ def instructions(root: Path, reads: list[str]) -> str:
         raise ValueError("expected a live OxMCP mount with an executable search command")
     if reads:
         lines = []
+        component = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
         for item in dict.fromkeys(reads):
-            if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+", item):
+            if not re.fullmatch(rf"{component}/{component}", item):
                 raise ValueError("expected a named SERVER/TOOL for --read")
             server, tool = item.split("/")
             path = root / server / "tools" / tool

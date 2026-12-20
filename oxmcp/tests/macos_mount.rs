@@ -93,6 +93,15 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         assert!(installed.contains(&format!("{path}/SERVER/tools/TOOL")));
         stdout(&run(&apply)?)?;
         assert_eq!(fs::read_to_string(&file)?, installed);
+        let select = |name: &str| run(&["--mount", path, "--read", name, "--apply"]);
+        stdout(&select("docs.v2/lookup")?)?;
+        let installed = fs::read_to_string(&file)?;
+        assert!(installed.contains(&format!("\"{path}/docs.v2/tools/lookup\"")));
+        assert!(!installed.contains("SERVER/tools/TOOL"));
+        for name in ["docs.v2/do_stuff", "../lookup", "docs.v2/.."] {
+            assert!(!select(name)?.status.success(), "{name}");
+            assert_eq!(fs::read_to_string(&file)?, installed);
+        }
         let edited = installed.replace("authorized reads", "edited reads");
         fs::write(&file, &edited)?;
         let remove = ["--remove", "--apply"];
@@ -185,6 +194,17 @@ impl RunningMount {
         } else {
             &root
         };
+        let target_args = if work.ends_with("clients") {
+            vec![
+                target.as_os_str(),
+                "--server".as_ref(),
+                "docs.v2".as_ref(),
+                "stdio://".as_ref(),
+                "--command".as_ref(),
+            ]
+        } else {
+            vec!["stdio://".as_ref(), target.as_os_str(), "--".as_ref()]
+        };
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let log = work.join("mount.log");
         let exit_marker = work.join("exited");
@@ -194,9 +214,8 @@ impl RunningMount {
             .env("TMPDIR", &runtime_base)
             .args(["mount", "--cache-dir"])
             .arg(work.join("cache"))
-            .arg("stdio://")
-            .arg(target)
-            .args(["--", "python3"])
+            .args(target_args)
+            .arg("python3")
             .arg(fixture)
             .args(["--wide-directory", "--exit-marker"])
             .arg(&exit_marker)
@@ -488,6 +507,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     assert_eq!(fs::read_to_string(replacement.join("keep"))?, "keep\n");
 
     for (test, existing) in [
+        ("clients", false),
         ("pid", false),
         ("interrupt", false),
         ("external", true),
@@ -503,8 +523,11 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         fs::create_dir(&dir)?;
         let mut mount = RunningMount::start(&dir, existing, test == "case")?;
         match test {
-            "pid" => {
+            "clients" => {
                 check_client_instructions(&dir, &mount.root)?;
+                stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
+            }
+            "pid" => {
                 let listing = run_command(Command::new("/bin/ls").args(["-1"]).arg(&mount.root))?;
                 assert_eq!(
                     stdout(&listing)?.lines().collect::<Vec<_>>(),
