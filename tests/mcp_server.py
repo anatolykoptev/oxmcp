@@ -249,6 +249,13 @@ def dispatch(method, params):
                 for name in names
             ],
         }
+        if "--session-options" in sys.argv and params.get("cursor"):
+            for name, fields in (
+                ("explicit_session", {"properties": {"session": {"type": "boolean"}}}),
+                ("extra_session", {"additionalProperties": {"type": ["boolean", "string"]}}),
+                ("string_session", {"properties": {"session": {"type": "string"}}}),
+            ):
+                result["tools"].append({"name": name, "inputSchema": {"type": "object", **fields}})
         if names == ["do_stuff"]:
             result["nextCursor"] = "t2"
         return result
