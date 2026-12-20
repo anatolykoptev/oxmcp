@@ -103,6 +103,69 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
             assert!(!select(name)?.status.success(), "{name}");
             assert_eq!(fs::read_to_string(&file)?, installed);
         }
+        assert!(!installed.contains("## Adaptive OxMCP reads"));
+        let lookup = format!("\"{path}/docs.v2/tools/lookup\"");
+        let fail = format!("\"{path}/docs.v2/tools/fail\"");
+        let adaptive = |extra: &[&str]| {
+            let mut args = vec!["--mount", path, "--apply"];
+            args.extend_from_slice(extra);
+            run(&args)
+        };
+        stdout(&adaptive(&[
+            "--adaptive",
+            "--read",
+            "docs.v2/lookup",
+            "--read",
+            "docs.v2/lookup",
+            "--large-read",
+            "docs.v2/fail",
+            "--large-read",
+            "docs.v2/fail",
+        ])?)?;
+        let adaptive_text = fs::read_to_string(&file)?;
+        assert!(adaptive_text.as_bytes().starts_with(baseline));
+        assert!(adaptive_text.contains("## Adaptive OxMCP reads"));
+        assert!(adaptive_text.contains("native MCP"));
+        assert!(adaptive_text.contains("--spill=false"));
+        assert_eq!(adaptive_text.matches(&lookup).count(), 1);
+        assert_eq!(adaptive_text.matches(&fail).count(), 1);
+        assert!(adaptive_text.contains(&format!("docs.v2/fail [large] → `{fail}`")));
+        assert!(!adaptive_text.contains("docs.v2/lookup [large]"));
+        stdout(&adaptive(&["--adaptive", "--large-read", "docs.v2/fail"])?)?;
+        let large_only = fs::read_to_string(&file)?;
+        assert!(large_only.contains("## Adaptive OxMCP reads"));
+        assert!(large_only.contains(&fail) && !large_only.contains(&lookup));
+        stdout(&adaptive(&["--adaptive", "--read", "docs.v2/lookup"])?)?;
+        let ordinary_only = fs::read_to_string(&file)?;
+        assert!(ordinary_only.contains(&lookup) && !ordinary_only.contains("[large]"));
+        assert!(!ordinary_only.contains("--spill=false"));
+        for args in [
+            &["--adaptive"][..],
+            &["--large-read", "docs.v2/fail"],
+            &["--adaptive", "--large-read", "docs.v2/do_stuff"],
+            &["--adaptive", "--large-read", "../fail"],
+            &["--adaptive", "--read", "docs.v2/do_stuff"],
+            &[
+                "--adaptive",
+                "--read",
+                "docs.v2/lookup",
+                "--large-read",
+                "docs.v2/lookup",
+            ],
+        ] {
+            assert!(!adaptive(args)?.status.success(), "{args:?}");
+            assert_eq!(fs::read_to_string(&file)?, ordinary_only, "{args:?}");
+        }
+        for flag in ["--adaptive", "--large-read"] {
+            let mut args = vec!["--remove", "--apply", flag];
+            if flag == "--large-read" {
+                args.push("docs.v2/fail");
+            }
+            assert!(!run(&args)?.status.success(), "{args:?}");
+            assert_eq!(fs::read_to_string(&file)?, ordinary_only, "{args:?}");
+        }
+        stdout(&select("docs.v2/lookup")?)?;
+        assert_eq!(fs::read_to_string(&file)?, installed);
         let edited = installed.replace("authorized reads", "edited reads");
         fs::write(&file, &edited)?;
         let remove = ["--remove", "--apply"];
