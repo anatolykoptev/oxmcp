@@ -38,7 +38,7 @@ mod tool_filter;
 mod tree;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -431,11 +431,43 @@ pub(crate) enum Refusal {
     Graft(Arc<session::Live>, anyhow::Error),
 }
 
+#[derive(Default)]
+struct Publication {
+    // Some(empty) keeps a failed final merge qualified-only.
+    pending: Option<BTreeSet<usize>>,
+    closed: bool,
+}
+
+// The first outcome of `server`, if the mount waits for it. The last outcome publishes the merged
+// namespaces and `search` from every catalog admitted by then. If they cannot be added, the view
+// stays qualified-only and so do the recoveries after it.
+fn settled(
+    first_outcomes: &mut Option<BTreeSet<usize>>,
+    server: usize,
+    view: &View,
+    tools: &ToolForm,
+) -> Option<View> {
+    let waiting = first_outcomes.as_mut()?;
+    if !waiting.remove(&server) || !waiting.is_empty() {
+        return None;
+    }
+    match view.aliased(tools) {
+        Ok(merged) => {
+            *first_outcomes = None;
+            Some(merged)
+        }
+        Err(error) => {
+            report(format_args!("adding the merged namespaces: {error:#}"));
+            None
+        }
+    }
+}
+
 /// An MCP namespace with live clients, cached resource reads and open handles. A server that
 /// failed at mount gains its catalog when a background retry discovers it.
 pub struct Vfs {
     catalog: watch::Sender<Arc<View>>,
-    publishing: Mutex<()>,
+    publishing: Mutex<Publication>,
     supervisors: Vec<Arc<supervisor::Supervisor<session::Live>>>,
     // The directory inode of each server, and the retry that a first access to it moves forward.
     roots: Vec<u64>,
@@ -464,6 +496,7 @@ impl Vfs {
             limits,
             std::future::pending(),
             ScriptMode::Bash,
+            false,
         )
         .await
         .map(|mounted| mounted.expect("startup has no external stop signal"))
@@ -477,10 +510,12 @@ impl Vfs {
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
-        Self::connect_inner(servers, options, limits, stop, ScriptMode::Bash).await
+        Self::connect_inner(servers, options, limits, stop, ScriptMode::Bash, false).await
     }
 
-    /// Mount with the helper protocol detected by the macOS adapter.
+    /// Mount with the helper protocol detected by the macOS adapter. With
+    /// [`MountOptions::retry_failed`] a named mount that has a validated cached catalog shows
+    /// its qualified paths before the servers without one have been discovered.
     #[cfg(target_os = "macos")]
     pub async fn connect_macos(
         servers: Vec<Server>,
@@ -494,7 +529,7 @@ impl Vfs {
         } else {
             ScriptMode::Bash
         };
-        Self::connect_inner(servers, options, Some(limits), stop, mode).await
+        Self::connect_inner(servers, options, Some(limits), stop, mode, true).await
     }
 
     /// A shared group binds its advertised read-only definitions to every new connection.
@@ -507,7 +542,7 @@ impl Vfs {
         // This logical catalog supplies metadata only. No scripts are executed.
         let mut options = MountOptions::posix("/oxmcp-tool");
         options.request_timeout = timeout;
-        Self::connect_inner(servers, options, None, stop, ScriptMode::Shared).await
+        Self::connect_inner(servers, options, None, stop, ScriptMode::Shared, false).await
     }
 
     async fn connect_inner(
@@ -516,6 +551,7 @@ impl Vfs {
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
         mode: ScriptMode,
+        early: bool,
     ) -> anyhow::Result<Option<(Arc<Self>, Sessions)>> {
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
@@ -543,12 +579,14 @@ impl Vfs {
         let pinned_servers = servers.iter().map(Server::pins_tools).collect();
         let policy = session::command_policy(&servers);
         let tools = options.tools.clone();
+        let early = early && options.retry_failed;
         let Some(session::Mounted {
             tree,
             mut sessions,
             names,
             retries,
-        }) = session::start_servers(servers, options.naming, options.tools, stop, mode).await?
+        }) = session::start_servers(servers, options.naming, options.tools, stop, mode, early)
+            .await?
         else {
             return Ok(None);
         };
@@ -557,6 +595,12 @@ impl Vfs {
         } else {
             retries.into_iter().map(|_| None).collect()
         };
+        let first_outcomes: BTreeSet<usize> = retries
+            .iter()
+            .enumerate()
+            .filter(|(_, retry)| retry.as_ref().is_some_and(session::Retry::is_first))
+            .map(|(server, _)| server)
+            .collect();
         let mounted = SystemTime::now();
         let view = View::new(tree, mounted);
         let vfs = Arc::new(Self {
@@ -568,7 +612,10 @@ impl Vfs {
                 .map(|retry| retry.as_ref().map(|retry| Arc::clone(&retry.access)))
                 .collect(),
             catalog: watch::channel(Arc::new(view)).0,
-            publishing: Mutex::new(()),
+            publishing: Mutex::new(Publication {
+                pending: (!first_outcomes.is_empty()).then_some(first_outcomes),
+                closed: false,
+            }),
             supervisors: sessions.supervisors.clone(),
             request_timeouts: timeouts,
             names,
@@ -586,6 +633,7 @@ impl Vfs {
 
     /// Adds the catalog a failed server has discovered, and hands its connected session to the
     /// supervisor. The two happen together, so a tool never shows without a session to call.
+    /// While the mount still waits for a first outcome, only the qualified paths are added.
     pub(crate) fn install(
         &self,
         server: usize,
@@ -594,16 +642,33 @@ impl Vfs {
         live: Arc<session::Live>,
     ) -> Result<(), Refusal> {
         // One publisher at a time, so no catalog is built from a view another one replaces.
-        let _publishing = self.publishing.lock().unwrap();
-        let next = match self.view().grafted(server, source, tools) {
+        let mut publication = self.publishing.lock().unwrap();
+        if publication.closed {
+            return Err(Refusal::ShuttingDown(live));
+        }
+        let merged = publication.pending.is_none().then_some(tools);
+        let next = match self.view().grafted(server, source, merged) {
             Ok(next) => next,
             Err(error) => return Err(Refusal::Graft(live, error)),
         };
         self.supervisors[server]
             .adopt(live)
             .map_err(Refusal::ShuttingDown)?;
+        let next = settled(&mut publication.pending, server, &next, tools).unwrap_or(next);
         self.catalog.send_replace(Arc::new(next));
         Ok(())
+    }
+
+    /// The first discovery of a server the mount published as pending has failed: the server no
+    /// longer holds back the merged namespaces. Its retries are ordinary recoveries.
+    pub(crate) fn resolve_initial(&self, server: usize, tools: &ToolForm) {
+        let mut publication = self.publishing.lock().unwrap();
+        if publication.closed {
+            return;
+        }
+        if let Some(next) = settled(&mut publication.pending, server, &self.view(), tools) {
+            self.catalog.send_replace(Arc::new(next));
+        }
     }
 
     /// The first access to a failed server's directory moves its next retry forward.
@@ -1586,11 +1651,10 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        // The port is free again, so the first connection to it is refused.
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let offline = cache.path().join("offline");
+        std::fs::write(&offline, b"").unwrap();
+        let (_http, port) =
+            spawn_http_fixture(&[OsStr::new("--offline-while"), offline.as_os_str()]).await;
         let uri = format!("http://127.0.0.1:{port}/mcp");
         let args: Vec<std::ffi::OsString> = [
             OsStr::new("--cache-dir"),
@@ -1614,9 +1678,6 @@ mod tests {
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
-        let (_http, reported) =
-            spawn_http_fixture(&[OsStr::new("--port"), OsStr::new(&port.to_string())]).await;
-        assert_eq!(reported, port);
         let mut changes = vfs.watch_view();
         let view = vfs.view();
         assert_eq!(view.number(), 0);
@@ -1632,12 +1693,13 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("down\tfailed\t"))
             .unwrap_or_else(|| panic!("{before}"));
-        assert!(down_row.contains(&uri), "{down_row}");
+        assert!(down_row.contains("connecting to down: "), "{down_row}");
         assert!(down_row.contains(" (next retry 20"), "{down_row}");
         // The first access to the failed server's directory retries it at once.
         let access = vfs.accesses[1].clone().expect("down failed at mount");
         assert!(vfs.accesses[0].is_none());
         assert!(!access.touched());
+        resume_http_fixture(&offline);
         let down = vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap();
         assert!(access.touched());
         let view = match await_view(&vfs, &mut changes, 1).await {
@@ -1786,33 +1848,25 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
-    // Mounts an HTTP server that sends a bearer token while nothing listens at `port`, then
-    // starts the fixture there and brings the retry forward.
+    // Keep a listening socket throughout. A bound but non-listening port can time out
+    // instead of refusing a connection on macOS. The marker records the rejected request.
+    fn resume_http_fixture(offline: &std::path::Path) {
+        assert_eq!(std::fs::read_to_string(offline).unwrap(), "/mcp");
+        std::fs::remove_file(offline).unwrap();
+    }
+
     #[cfg(unix)]
     async fn mount_before_it_is_up(
-        port: u16,
         args: &[std::ffi::OsString],
-        flags: &[&OsStr],
-    ) -> (Arc<Vfs>, Sessions, tokio::process::Child) {
+        offline: &std::path::Path,
+    ) -> (Arc<Vfs>, Sessions) {
         let (_, servers, _, _) = parse_mount(args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
-        let port = port.to_string();
-        let mut fixture = vec![OsStr::new("--port"), OsStr::new(&port)];
-        fixture.extend_from_slice(flags);
-        let (server, _) = spawn_http_fixture(&fixture).await;
+        resume_http_fixture(offline);
         vfs.lookup(&vfs.view(), ROOT, OsStr::new("api")).unwrap();
-        (vfs, sessions, server)
-    }
-
-    #[cfg(unix)]
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        (vfs, sessions)
     }
 
     // The retry's requests all carry the token file's token, so its catalog is cached for that
@@ -1827,19 +1881,19 @@ mod tests {
         let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
         write_token(&required, "synthetic-one synthetic-two");
         write_token(&token, "synthetic-one");
-        let port = free_port();
-        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-        let (vfs, sessions, mut server) = mount_before_it_is_up(
-            port,
-            &args,
-            &[
-                OsStr::new("--require-token-file"),
-                required.as_os_str(),
-                OsStr::new("--token-log"),
-                log.as_os_str(),
-            ],
-        )
+        let offline = dir.path().join("offline");
+        std::fs::write(&offline, b"").unwrap();
+        let (mut server, port) = spawn_http_fixture(&[
+            OsStr::new("--offline-while"),
+            offline.as_os_str(),
+            OsStr::new("--require-token-file"),
+            required.as_os_str(),
+            OsStr::new("--token-log"),
+            log.as_os_str(),
+        ])
         .await;
+        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+        let (vfs, sessions) = mount_before_it_is_up(&args, &offline).await;
         let mut changes = vfs.watch_view();
         next_view(&vfs, &mut changes, 1).await;
         sessions.shutdown().await.unwrap();
@@ -1877,21 +1931,21 @@ mod tests {
         write_token(&required, "synthetic-one synthetic-two");
         write_token(&token, "synthetic-one");
         write_token(&next, "synthetic-two");
-        let port = free_port();
-        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-        let (vfs, sessions, _server) = mount_before_it_is_up(
-            port,
-            &args,
-            &[
-                OsStr::new("--require-token-file"),
-                required.as_os_str(),
-                OsStr::new("--swap-after"),
-                OsStr::new("initialize"),
-                next.as_os_str(),
-                token.as_os_str(),
-            ],
-        )
+        let offline = dir.path().join("offline");
+        std::fs::write(&offline, b"").unwrap();
+        let (_server, port) = spawn_http_fixture(&[
+            OsStr::new("--offline-while"),
+            offline.as_os_str(),
+            OsStr::new("--require-token-file"),
+            required.as_os_str(),
+            OsStr::new("--swap-after"),
+            OsStr::new("initialize"),
+            next.as_os_str(),
+            token.as_os_str(),
+        ])
         .await;
+        let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+        let (vfs, sessions) = mount_before_it_is_up(&args, &offline).await;
         let mut changes = vfs.watch_view();
         next_view(&vfs, &mut changes, 1).await;
         sessions.shutdown().await.unwrap();
@@ -1910,36 +1964,35 @@ mod tests {
             let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
             write_token(&required, "synthetic-one synthetic-two");
             write_token(&token, "synthetic-one");
-            let port = free_port();
-            let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-            let (mut seeding, _) = spawn_http_fixture(&[
-                OsStr::new("--port"),
-                OsStr::new(&port.to_string()),
+            let offline = dir.path().join("offline");
+            let (_server, port) = spawn_http_fixture(&[
+                OsStr::new("--offline-while"),
+                offline.as_os_str(),
                 OsStr::new("--require-token-file"),
                 required.as_os_str(),
+                OsStr::new("--refuse"),
+                OsStr::new("notifications/initialized"),
+                OsStr::new(status),
+                marker.as_os_str(),
             ])
             .await;
+            let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
             assert!(mounted_tools(&args).await);
-            seeding.kill().await.unwrap();
             assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
 
-            // The entry is for the first token, so the mount cannot replay it, and the server
-            // is down.
+            // Keep the same bound socket from seeding through the outage and token refusal.
+            std::fs::write(&offline, b"").unwrap();
             std::fs::write(&marker, b"").unwrap();
             write_token(&token, "synthetic-two");
-            let (_vfs, sessions, _server) = mount_before_it_is_up(
-                port,
-                &args,
-                &[
-                    OsStr::new("--require-token-file"),
-                    required.as_os_str(),
-                    OsStr::new("--refuse"),
-                    OsStr::new("notifications/initialized"),
-                    OsStr::new(status),
-                    marker.as_os_str(),
-                ],
-            )
-            .await;
+            let (_, servers, _, _) = parse_mount(&args).unwrap();
+            let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
+            assert_eq!(
+                cached_catalogs(&cache).len(),
+                1,
+                "outage must not revoke the catalog"
+            );
+            resume_http_fixture(&offline);
+            vfs.lookup(&vfs.view(), ROOT, OsStr::new("api")).unwrap();
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !cached_catalogs(&cache).is_empty() {
                     tokio::task::yield_now().await;
@@ -1970,6 +2023,177 @@ mod tests {
             .unwrap();
         assert!(!changes.has_changed().unwrap());
         assert_eq!(vfs.view().number(), 0);
+    }
+
+    #[cfg(unix)]
+    fn named_fixture(name: &str) -> Vec<std::ffi::OsString> {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        ["--server", name, "stdio://", "--command", "python3"]
+            .into_iter()
+            .map(Into::into)
+            .chain([fixture.into_os_string(), "--modern".into()])
+            .collect()
+    }
+
+    // Mounts `good` from its catalog cache beside `slow`, which has none and whose process
+    // writes its PID to `dir/pid`, then waits for the marker `dir/gate` before it serves.
+    #[cfg(unix)]
+    async fn mount_with_a_gated_server(dir: &std::path::Path) -> (Arc<Vfs>, Sessions) {
+        let (cache, gate, pid) = (dir.join("cache"), dir.join("gate"), dir.join("pid"));
+        std::fs::create_dir(&cache).unwrap();
+        let mut args: Vec<std::ffi::OsString> =
+            vec!["--cache-dir".into(), cache.into(), "/mount".into()];
+        args.extend(named_fixture("good"));
+        args.extend(["--fixture-name", "good"].map(std::ffi::OsString::from));
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        let (_, seeding) = Vfs::connect(servers, retrying(), None).await.unwrap();
+        seeding.shutdown().await.unwrap();
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let script = r#"echo $$ > "$3"; until test -f "$1"; do sleep 0.05; done; exec python3 "$2" --modern --fixture-name slow"#;
+        args.extend(
+            [
+                "--server",
+                "slow",
+                "stdio://",
+                "--command",
+                "sh",
+                "-c",
+                script,
+                "sh",
+            ]
+            .map(std::ffi::OsString::from),
+        );
+        args.extend([
+            gate.into_os_string(),
+            fixture.into_os_string(),
+            pid.into_os_string(),
+        ]);
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            Vfs::connect_inner(
+                servers,
+                retrying(),
+                None,
+                std::future::pending(),
+                ScriptMode::Bash,
+                true,
+            ),
+        )
+        .await
+        .expect("the mount must not wait for the server that is still discovering")
+        .unwrap()
+        .expect("startup has no external stop signal")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_tool_is_callable_before_another_server_finishes_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vfs, sessions) = mount_with_a_gated_server(dir.path()).await;
+        let gate = dir.path().join("gate");
+        let mut changes = vfs.watch_view();
+        let view = vfs.view();
+        // Only the qualified paths: a name that looks unique could still collide with `slow`.
+        assert_eq!(listing(&view, ROOT), [".", "..", "good", "slow", "status"]);
+        let slow = vfs.lookup(&view, ROOT, OsStr::new("slow")).unwrap().ino;
+        assert_eq!(listing(&view, slow), [".", ".."]);
+        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+        let text = String::from_utf8(read_all(&vfs, status).await).unwrap();
+        let states: Vec<_> = text
+            .lines()
+            .map(|line| line.split('\t').take(2).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(states, [["good", "cold"], ["slow", "starting"]]);
+        let good = vfs.lookup(&view, ROOT, OsStr::new("good")).unwrap().ino;
+        let good_tools = vfs.lookup(&view, good, OsStr::new("tools")).unwrap().ino;
+        let good_tool = vfs
+            .lookup(&view, good_tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert_eq!(
+            call(&vfs, &view, good_tool).await.bytes,
+            br#"{"fixture":"good:do_stuff"}"#
+        );
+
+        tokio::fs::write(&gate, b"go\n").await.unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_secs(30),
+            changes.wait_for(|view| view.number() > 0),
+        )
+        .await
+        .expect("the gated server must be installed");
+        let view = waited.unwrap().clone();
+        // What was listed keeps its place; the merged names follow it.
+        let names = listing(&view, ROOT);
+        assert_eq!(names[..5], [".", "..", "good", "slow", "status"]);
+        for namespace in ["tools", "resources", "skills", "search"] {
+            assert!(names.iter().any(|name| name == namespace), "{names:?}");
+        }
+        assert_eq!(
+            vfs.lookup(&view, good_tools, OsStr::new("do_stuff"))
+                .unwrap()
+                .ino,
+            good_tool
+        );
+        // Both servers have `do_stuff`, so neither keeps the short name.
+        let merged = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert_eq!(
+            vfs.lookup(&view, merged, OsStr::new("do_stuff")).err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(
+            vfs.lookup(&view, merged, OsStr::new("good:do_stuff"))
+                .unwrap()
+                .ino,
+            good_tool
+        );
+        let late = vfs
+            .lookup(&view, merged, OsStr::new("slow:do_stuff"))
+            .unwrap()
+            .ino;
+        assert_eq!(
+            call(&vfs, &view, late).await.bytes,
+            br#"{"fixture":"slow:do_stuff"}"#
+        );
+        assert_eq!(
+            call(&vfs, &view, good_tool).await.bytes,
+            br#"{"fixture":"good:do_stuff"}"#
+        );
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutting_down_stops_a_first_discovery_that_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vfs, sessions) = mount_with_a_gated_server(dir.path()).await;
+        let pid = dir.path().join("pid");
+        let child = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid)
+                    && let Ok(child) = text.trim().parse::<libc::pid_t>()
+                {
+                    break child;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the gated server must start");
+        assert!(running(child));
+        tokio::time::timeout(Duration::from_secs(10), sessions.shutdown())
+            .await
+            .expect("shutdown waits for no discovery")
+            .unwrap();
+        gone(child).await;
+        let view = vfs.view();
+        assert_eq!(view.number(), 0);
+        assert_eq!(listing(&view, ROOT), [".", "..", "good", "slow", "status"]);
+        let slow = vfs.lookup(&view, ROOT, OsStr::new("slow")).unwrap().ino;
+        assert_eq!(listing(&view, slow), [".", ".."]);
     }
 
     #[tokio::test]
@@ -3560,7 +3784,7 @@ mod tests {
     fn vfs_over(view: View) -> Vfs {
         Vfs {
             catalog: watch::channel(Arc::new(view)).0,
-            publishing: Mutex::new(()),
+            publishing: Mutex::default(),
             supervisors: Vec::new(),
             roots: Vec::new(),
             accesses: Vec::new(),

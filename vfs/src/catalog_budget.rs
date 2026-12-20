@@ -64,6 +64,10 @@ impl CatalogBudget {
         Ok(())
     }
 
+    pub(crate) fn charged(&self) -> usize {
+        *self.ledger.lock().unwrap()
+    }
+
     pub(crate) fn refund(&self) {
         let mut pool = self.pool.lock().unwrap();
         let mut ledger = self.ledger.lock().unwrap();
