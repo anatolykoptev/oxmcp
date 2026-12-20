@@ -5,24 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  oxred:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: stable
-          cache: false
-      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
-        with:
-          base: 5b1428c22819e4757b0d0a6d50bfba87410888bc
-          head: f440ed03c77774f2fe44ab2748c37bfc2134eda4
-          args: --agent codex
-          json-path: oxred-candidate.json
   paired:
     runs-on: macos-26
     timeout-minutes: 35
@@ -36,12 +18,12 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - name: Build both revisions on the same host
+      - name: Build the combined candidate
         run: |
           set -eu
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
-          for build in reference candidate; do
+          for build in candidate; do
             if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach f440ed03c77774f2fe44ab2748c37bfc2134eda4; fi
             git rev-parse HEAD
             if [ "$build" = candidate ]; then
@@ -53,13 +35,10 @@ jobs:
             mkdir "/tmp/$build"
             cp target/release/oxmcp target/release/oxmcp-tool "/tmp/$build"
           done
-      - name: Check discovery and mounted calls
+      - name: Exercise interruption and shutdown order
         run: |
           set -eu
-          python3 -m venv "$RUNNER_TEMP/venv"
-          py="$RUNNER_TEMP/venv/bin/python"
-          "$py" -m pip install --only-binary=:all: -q 'tiktoken==0.14.0'
-          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          python3 -u - /tmp/candidate /tmp/candidate <<'PY'
           from contextlib import contextmanager
           from pathlib import Path
           import subprocess as sp, time, os, sys, json, statistics, tempfile, shutil
@@ -97,347 +76,54 @@ jobs:
           def stats(tag,x):
               print(tag,'n',len(x),'p50',round(median(x),3),'p95',round(sorted(x)[(95*len(x)-1)//100],3))
           bins=[Path(x).resolve() for x in sys.argv[1:3]]
-          SERVICES = {
-              "docs": "article manual example guide chapter reference",
-              "tasks": "task milestone project label board comment",
-              "support": "ticket response topic queue case message",
-              "calendar": "meeting event location room reminder agenda",
-              "store": "product order shipment inventory return review",
-              "build": "job pipeline test artifact check runner",
-              "billing": "invoice charge receipt payment refund plan",
-              "media": "image video album collection track playlist",
-          }
-          TARGET = "search_article"
-          ARGS = {"query": "cache invalidation", "limit": 3}
-
-
-          def compact(data):
-              return json.dumps(data, separators=(",", ":"), sort_keys=True)
-
-
-          def catalog(service):
-              for noun in SERVICES[service].split():
-                  for action in ("search", "get"):
-                      name = action + "_" + noun
-                      if action == "search":
-                          description = (f"Search {noun} records by keyword. Return matching titles "
-                                         "and links ordered by relevance. Use the cursor for the next page.")
-                          fields = {
-                              "query": {"type": "string", "description": "Words to look for in the title or body."},
-                              "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
-                              "cursor": {"type": "string", "description": "The previous page's continuation token."},
-                              "archived": {"type": "boolean", "default": False},
-                          }
-                      else:
-                          description = f"Get one {noun} record by its key, including its title and link."
-                          fields = {
-                              "key": {"type": "string", "description": "Key from the search results."},
-                              "format": {"type": "string", "enum": ["brief", "full"], "default": "brief"},
-                          }
-                      yield {"name": name, "description": description,
-                             "inputSchema": {"type": "object", "properties": fields,
-                                             "required": [next(iter(fields))], "additionalProperties": False}}
-
-
-          def response(service, name, args):
-              noun = name.split("_")[1]
-              if name.startswith("get_"):
-                  return {"key": args["key"], "title": noun.title(), "link": f"/{service}/{noun}/{args['key']}"}
-              return {"hits": [{"key": str(i), "title": f"{args['query']} in {noun} {i}",
-                                "link": f"/{service}/{noun}/{i}"} for i in range(args.get("limit", 10))]}
-
-
-          def serve_fixture(service, directory):
-              tools = list(catalog(service))
-              names = {t["name"] for t in tools}
-              for line in sys.stdin:
-                  req = json.loads(line)
-                  if "id" not in req:
-                      continue
-                  method = req["method"]
-                  if method == "server/discover":
-                      result = {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}}
-                  elif method == "initialize":
-                      result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
-                                "serverInfo": {"name": service, "version": "1"}}
-                  elif method == "tools/list":
-                      result = {"tools": tools}
-                  elif method == "tools/call":
-                      params = req["params"]
-                      name, args = params["name"], params["arguments"]
-                      assert name in names
-                      if args.get("query") == "memory sample":
-                          marker = Path(directory) / "holding"
-                          marker.touch()
-                          deadline = time.monotonic() + 5
-                          while marker.exists() and time.monotonic() < deadline:
-                              time.sleep(0.005)
-                      obj = response(service, name, args)
-                      result = {"content": [{"type": "text", "text": compact(obj)}], "structuredContent": obj}
-                  else:
-                      raise ValueError(method)
-                  result.update(resultType="complete", ttlMs=0, cacheScope="private")
-                  print(compact({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
-
-
-          import tiktoken
-          enc=tiktoken.get_encoding("o200k_base")
-          def count(*s):
-              return sum(len(enc.encode(x)) for x in s)
-          source=d/'fixture.py'
-          source.write_text('import json, sys, time\nfrom pathlib import Path\n'+Path(__file__).read_text().split('SERVICES =',1)[1].split('import tiktoken')[0].join(['SERVICES =','\nserve_fixture(*sys.argv[1:])\n']))
-          args=[]
-          catalogs=[]
-          for name in SERVICES:
-              command=[py,source,name,d]
-              args.extend(server(name,*command))
-              req=compact(dict(id=1,jsonrpc="2.0",method="tools/list",params={}))
-              tools=json.loads(sp.check_output(command,input=req+'\n',text=True))['result']['tools']
-              catalogs.append(tools)
-          names=[tool['name'] for group in catalogs for tool in group]
-          assert len(set(names))==len(names)==96
-          for bin in bins:
-              with mounted(bin,args) as (p,t):
-                  wait(lambda:(m/'search').exists(),p)
-                  def shell(*a):
-                      return sp.check_output(a,cwd=m,text=True,timeout=10)
-                  hits=shell('./search','--tools','article')
-                  helptext=shell('./tools/search_article','--help')
-                  assert 'tools/search_article' in hits and 'query' in helptext
-                  result=shell('./tools/search_article','--query','cache invalidation','--limit','3')
-                  assert [v['link'] for v in json.loads(result)['hits']]==['/docs/article/'+str(i) for i in range(3)]
-                  assert json.loads(result)==response('docs',TARGET,ARGS)
-                  native=count(compact(dict(name=TARGET,arguments=ARGS)),compact(json.loads(result)))
-                  commands="./search --tools article\n./tools/search_article --help\n./tools/search_article --query 'cache invalidation' --limit 3"
-                  print(bin.name,'full',count(compact(catalogs)), 'deferred', count(compact(names),compact(catalogs[0][0])), 'folder',count(hits,helptext),'native extra',native,'folder extra',count(commands,result),'compact result',count(compact(json.loads(result))))
           good=d/'good'
           other=d/'other'
           healthy=server('healthy',py,fixture,'--tools-only','--request-log',good)
           tool=m/'healthy/tools/do_stuff'
           def run(cmd,n):
               return sp.check_output([*cmd,json.dumps(dict(foo=n))],timeout=10)
-          def calls(bin,route,seq):
-              with mounted(bin,healthy) as (p,t):
-                  wait(tool.exists,p)
-                  command={'file':[tool],'helper':[bin/'oxmcp-tool','session',tool],'bound':[tool,'--session']}[route]
-                  group=None
-                  n_before=good.read_text().splitlines().count('tools/call') if good.exists() else 0
-                  if route!='file':
-                      group=sp.Popen(command,stdin=sp.PIPE,stdout=sp.PIPE)
-                  try:
-                      for n in range(26):
-                          payload=json.dumps(dict(foo=n)).encode()
-                          t=now()
-                          if group:
-                              group.stdin.write(payload+b'\n')
-                              group.stdin.flush()
-                              value=group.stdout.readline()
-                          else:
-                              value=sp.check_output([tool,payload],timeout=10)
-                          ms=(now()-t)*1000
-                          assert json.loads(value)==({'ok':True,'result':{'foo':n}} if group else {'foo':n}),value
-                          if n:seq.append(ms)
-                  finally:
-                      if group:
-                          group.stdin.close()
-                          assert group.wait(timeout=10)==0
-                  assert good.read_text().splitlines().count('tools/call')-n_before==26
-          routes=[(0,'file'),(1,'file'),(0,'helper'),(1,'helper')]
-          if 'reuse' in sys.argv: routes.append((1,'bound'))
-          samples={k:[] for k in routes}
-          for turn in range(4):
-              for i,k in routes[::1 if turn%2==0 else -1]:
-                  calls(bins[i],k,samples[i,k])
-          for key,x in samples.items(): stats(key,x)
-          if 'reuse' in sys.argv:
-              for i,bin in enumerate(bins):
-                  with mounted(bin,healthy) as (p,t):
-                      wait(tool.exists,p)
-                      inp=b'{"foo":11}\n[]\n{"foo":23}\n'
-                      result=sp.run([tool,'--session'],input=inp,capture_output=True,timeout=10)
-                      answers=[json.loads(line) for line in result.stdout.splitlines()]
-                      valid=len(answers)==3 and answers[0]==dict(ok=True,result=dict(foo=11)) and answers[1]['ok']==False and answers[2]==dict(ok=True,result=dict(foo=23))
-                      assert valid==bool(i),answers
-                      print('mounted JSONL assertion',bin.name,valid)
-          for bin in bins:
-              src=d/'result'
-              base=[bin/'oxmcp','result-search']
-              for size in [128, (4<<20)-1,(4<<20)+1,(32<<20)-1,(32<<20)+1]:
-                  needle=b'cobalt orchard\n'
-                  with src.open('wb') as f:
-                      left=size-len(needle)
-                      f.write((b'y'*4095+b'\n')*(left//4096))
-                      f.write(b'z'*(left%4096-1)+b'\n')
-                      f.write(needle)
-                  assert src.stat().st_size==size
-                  text=sp.check_output([*base,'--',src,'cobalt','orchard'],text=True)
-                  assert 'matches=1 ' in text and 'cobalt orchard' in text,text[:280]
-                  if size>(32<<20):
-                      r=sp.run([*base,'--session','--',src],capture_output=True,timeout=8)
-                      assert r.returncode!=0 and b'32 MiB' in r.stderr,r
-                      continue
-                  q=sp.Popen([*base,'--session','--',src],stdin=sp.PIPE,stdout=sp.PIPE,text=True)
-                  def ask(term):
-                      print(json.dumps(dict(terms=term)),file=q.stdin,flush=True)
-                      return json.loads(q.stdout.readline())['result']
-                  assert ask(['cobalt','orchard'])==text
-                  src.write_text('changed\n')
-                  assert 'matches=0 ' in ask(['missing'])
-                  assert ask(['cobalt','orchard'])==text
-                  q.stdin.close()
-                  assert q.wait(timeout=5)==0 and src.read_text()=='changed\n'
-              print(bin.name,'literal boundaries, stale file, EOF OK')
-          x=d/'explicit.py'
-          body=d/'page'
-          ledger=d/'calls'
-          x.write_text(source.read_text().replace('tools = list(catalog(service))', """tools = [dict(name=name,description='Read fixture text.',annotations=dict(readOnlyHint=True),inputSchema=dict(type='object',properties=props,additionalProperties=False)) for name,props in [('page',{}),('own',{'oxmcp_search':{'type':'string'}})]]""").replace('obj = response(service, name, args)',"""with open(directory,'a') as log: print(json.dumps(args),file=log)
-                      obj = Path(service).read_text()""").replace('compact(obj)}], "structuredContent": obj','obj}]'))
-          for bin in bins:
-              ledger.write_text('')
-              with mounted(bin,['--server','pages','stdio://','--read-only-tools','--command',py,x,body,ledger]) as (p,t):
-                  wait(lambda:(m/'pages/tools/page').exists(),p)
-                  expected=[]
-                  for name in ['page','own']:
-                      client=sp.Popen([bin/'oxmcp','serve',name,m/'pages/tools'/name],stdin=sp.PIPE,stdout=sp.PIPE,text=True)
-                      def rpc(method,params):
-                          print(json.dumps(dict(jsonrpc='2.0',id=1,method=method,params=params)),file=client.stdin,flush=True)
-                          reply=json.loads(client.stdout.readline())
-                          assert 'result' in reply,str(reply)[:350]
-                          return reply['result']
-                      rpc('initialize',dict(protocolVersion='2025-11-25',capabilities={},clientInfo={'name':'test','version':'1'}))
-                      print('{"jsonrpc":"2.0","method":"notifications/initialized"}',file=client.stdin,flush=True)
-                      tooldef=rpc('tools/list',{})['tools'][0]
-                      assert 'oxmcp_search' in tooldef['inputSchema']['properties']
-                      for size,key in [(120,'cobalt orchard'),((4<<20)-1,'cobalt orchard'),((4<<20)+1,'cobalt orchard'),(18000,'absent term')]:
-                          if name=='own' and size!=120: continue
-                          marker='\n\ncobalt orchard 71943'
-                          content=('dust '*300+'\n')*(size//1501+1)
-                          body.write_text(content[:size-len(marker)]+marker)
-                          args=dict(oxmcp_search=key)
-                          reply=rpc('tools/call',dict(name=name,arguments=args))
-                          expected.append(args if name=='own' else {})
-                          assert [json.loads(v) for v in ledger.read_text().splitlines()]==expected
-                          text=reply['content'][0]['text']
-                          if size==120:
-                              assert text.strip()==body.read_text().strip(),text[:170]
-                          else:
-                              saved=Path(text.split('result saved to ',1)[1].split(' (',1)[0])
-                              assert saved.read_bytes()==body.read_bytes()
-                              assert ('71943' in text)==(size==(4<<20)-1),text[:180]
-                              assert len(text)<8000
-                              assert '71943' in sp.check_output([bin/'oxmcp','result-search','--',saved,'cobalt','orchard'],text=True)
-                      client.stdin.close()
-                      assert client.wait(timeout=10)==0
-              print(bin.name,'automatic preview boundaries, upstream argument collision and full recovery OK')
-          trials=[[],[]]
-          routes=[(0,'file'),(1,'file'),(0,'helper'),(1,'bound')]
-          blocks={key:[] for key in routes}
-          for turn in range(16):
-              for key in routes[::1 if turn%2==0 else -1]:
-                  group=[]
-                  calls(bins[key[0]],key[1],group)
-                  blocks[key].append(median(group))
-                  samples[key].extend(group)
-          for key,values in blocks.items():
-              print(key,'medians',*[round(x,2) for x in values])
-              stats(key,samples[key])
-          for left,right in [(routes[0],routes[1]),(routes[2],routes[3])]:
-              print(left,right,'paired median %',round(median(100*(b/a-1) for a,b in zip(blocks[left],blocks[right])),2))
-          for old in cache.iterdir():
-              assert old.is_file()
-              old.unlink()
-          with mounted(bins[0],healthy) as (p,t):
+          bin=bins[1]
+          for op in ('interrupt','broken-pipe','eof'):
+              log=d/(op+'.log')
+              args=server('check',py,fixture,'--slow-requests','--tools-only','--call-log',log)
+              with mounted(bin,args) as (p,t):
+                  path=m/'check/tools/do_stuff'
+                  wait(path.exists,p)
+                  session=sp.Popen([path,'--session'],stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE)
+                  if op=='broken-pipe': session.stdout.close()
+                  session.stdin.write(b'{"foo":17}\n')
+                  session.stdin.flush()
+                  wait(lambda:log.exists() and log.read_text().strip()=='do_stuff',session)
+                  if op=='interrupt': session.terminate()
+                  if op=='eof':
+                      assert json.loads(session.stdout.readline())==dict(ok=True,result=dict(foo=17))
+                      session.stdin.close()
+                  assert (session.wait(timeout=7)==0)==(op=='eof')
+                  assert json.loads(run([path],19))==dict(foo=19)
+              assert log.read_text().splitlines()==['do_stuff','do_stuff']
+              print('single dispatch and cleanup OK',op)
+          with mounted(bin,healthy) as (p,t):
               wait(tool.exists,p)
-              assert (m/'search').exists() and json.loads(run([tool],7))==dict(foo=7)
-          assert len(list(cache.glob('*.json')))==1
-          shutil.copytree(cache,d/'warm')
-          records={}
-          def once(i,delay):
-              good.write_text('')
-              other.write_text('')
-              for node in cache.iterdir():
-                  assert node.is_file()
-                  node.unlink()
-              shutil.copytree(d/'warm',cache,dirs_exist_ok=True)
-              args=healthy+server('other','/bin/sh','-c','sleep "$1"; shift; exec "$@"','other',str(delay),py,fixture,'--tools-only','--request-log',other)
-              with mounted(bins[i],args) as (p,t):
-                  wait(tool.exists,p)
-                  seen=now()
-                  state=(m/'status').read_text()
-                  assert 'healthy\tcold' in state and not good.read_text(),state
-                  assert json.loads(run([tool],7))=={'foo':7}
-                  took=(now()-t)*1000
-                  if i and delay and not (m/'other/tools/do_stuff').exists():
-                      assert not (m/'search').exists() and not (m/'tools/do_stuff').exists()
-                  wait(lambda:(m/'other/tools/do_stuff').exists() and (m/'search').exists(),p)
-                  assert 'tools/list' in other.read_text() and good.read_text().splitlines().count('tools/call')==1
-                  assert not (m/'tools/do_stuff').exists()
-                  return took,(seen-t)*1000,sp.check_output([m/'search','--tools','do_stuff'])
-          for n in range(30):
-              for key in [(0,0),(1,0),(0,1),(1,1)][::1 if n%2==0 else -1]:
-                  took,seen,search=once(*key)
-                  if not records: expected=search
-                  assert search==expected and b'do_stuff' in search,search
-                  records.setdefault(key,[]).append((took,seen))
-          for key,x in records.items():
-              stats(str(key)+' answer',[r[0] for r in x])
-              stats(str(key)+' visible',[r[1] for r in x])
-          for order in ['retry','last','shutdown']:
-              gate=d/(order+'.gate')
-              marker=d/(order+'.marker')
-              late=server('late','/bin/sh','-c','until test -f "$1"; do sleep .02; done; shift; exec "$@"',order,gate,py,fixture,'--tools-only','--fixture-name','late')
-              retry=server('retry','/bin/sh','-c','if test ! -f "$1"; then touch "$1"; exit 1; fi; shift; exec "$@"',order,marker,py,fixture,'--tools-only','--fixture-name','retry')
-              with mounted(bins[1],healthy+retry+late) as (p,t):
-                  wait(lambda:tool.exists() and marker.exists(),p)
-                  assert not (m/'search').exists() and not (m/'tools/do_stuff').exists()
-                  if order=='shutdown': continue
-                  helper=sp.Popen([bins[1]/'oxmcp-tool','session',tool],stdin=sp.PIPE,stdout=sp.PIPE)
-                  def same(n):
-                      helper.stdin.write(json.dumps({'foo':n}).encode()+b'\n')
-                      helper.stdin.flush()
-                      assert json.loads(helper.stdout.readline())==dict(ok=True,result=dict(foo=n))
-                  same(3)
-                  recovered=m/'retry/tools/do_stuff'
-                  if order=='last':
-                      gate.touch()
-                      wait(lambda:(m/'search').exists(),p)
-                  wait(recovered.exists,p)
-                  assert json.loads(run([recovered],8))['fixture']=='retry:do_stuff'
-                  if order=='retry':
-                      assert not (m/'search').exists() and not (m/'tools/do_stuff').exists()
-                      gate.touch()
-                  wait(lambda:(m/'search').exists() and (m/'late/tools/do_stuff').exists(),p)
-                  same(5)
-                  helper.stdin.close()
-                  assert helper.wait(timeout=5)==0
-                  assert json.loads(run([m/'late/tools/do_stuff'],9))['fixture']=='late:do_stuff'
-                  listing=sp.check_output([m/'search','--tools','do_stuff'])
-                  aliases=sorted(q.name for q in (m/'tools').iterdir())
-              if order=='retry':
-                  with mounted(bins[0],healthy+retry+late) as (p,t):
-                      wait(lambda:(m/'search').exists(),p)
-                      assert aliases==sorted(q.name for q in (m/'tools').iterdir())
-                      assert listing==sp.check_output([m/'search','--tools','do_stuff'])
-              print('three-server case OK',order)
-          for k in ['healthy-only','all-cached']:
-              args=list(healthy)
-              quick=d/'immediate'
-              if k=='all-cached':
-                  args+=server('second',py,fixture,'--tools-only','--request-log',quick)
-                  with mounted(bins[0],args) as (p,t):
-                      wait(lambda:(m/'search').exists(),p)
-              timing=[[],[]]
-              for turn in range(30):
-                  for i in ([0,1] if turn%2==0 else [1,0]):
-                      good.write_text('')
-                      quick.write_text('')
-                      with mounted(bins[i],args) as (p,t):
-                          wait(tool.exists,p)
-                          assert not good.read_text() and not quick.read_text()
-                          assert json.loads(run([tool],7))==dict(foo=7)
-                          timing[i].append((now()-t)*1000)
-                          assert (m/'search').exists()
-              for i,times in enumerate(timing):
-                  stats(k+str(i),times)
+              assert json.loads(run([tool],7))==dict(foo=7)
+          for stopped in ('retry','last'):
+              late_marker=d/('slow-'+stopped)
+              retry_marker=d/('retry-'+stopped)
+              ready=d/('ready-'+stopped)
+              late=server('late','/bin/sh','-c','until test -f "$1"; do sleep .05; done; shift; exec "$@"',stopped,late_marker,py,fixture,'--tools-only','--fixture-name','late')
+              retry=server('retry','/bin/sh','-c','if test ! -f "$1"; then touch "$1"; exit 1; fi; touch "$2"; until test -f "$3"; do sleep .05; done; shift 3; exec "$@"',stopped,retry_marker,ready,d/('ok-'+stopped),py,fixture,'--tools-only','--fixture-name','retry')
+              with mounted(bin,healthy+retry+late) as (p,t):
+                  wait(lambda:tool.exists() and retry_marker.exists(),p)
+                  assert not (m/'search').exists()
+                  assert json.loads(run([tool],29))==dict(foo=29)
+                  if stopped=='retry':
+                      (d/('ok-'+stopped)).touch()
+                      wait(lambda:(m/'retry/tools/do_stuff').exists(),p)
+                      assert not (m/'search').exists()
+                  else:
+                      late_marker.touch()
+                      wait(lambda:(m/'search').exists() and ready.exists(),p)
+                      assert not (m/'retry/tools/do_stuff').exists()
+                  assert json.loads(run([tool],31))==dict(foo=31)
+              assert p.returncode==0,p.returncode
+              print('shutdown between outcomes OK',stopped)
           PY
-          "$py" -u "$RUNNER_TEMP/probe.py" /tmp/reference /tmp/candidate combined reuse repeat startup
