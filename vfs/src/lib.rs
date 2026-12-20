@@ -1570,6 +1570,7 @@ mod tests {
         let port = line
             .parse()
             .unwrap_or_else(|_| panic!("the HTTP fixture's first line is not a port: {line:?}"));
+        server.stdout = Some(lines.into_inner().into_inner());
         (server, port)
     }
 
@@ -1849,8 +1850,15 @@ mod tests {
     // A bound socket refuses connections until we tell the fixture to listen. Keeping it
     // bound prevents another concurrent test from taking its port.
     async fn activate_http_fixture(server: &mut tokio::process::Child) {
-        use tokio::io::AsyncWriteExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
         server.stdin.take().unwrap().write_all(b"1").await.unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("fixture did not activate")
+            .unwrap()
+            .expect("fixture exited");
+        ready.parse::<u16>().expect("listening port");
     }
 
     #[cfg(unix)]
@@ -1956,22 +1964,10 @@ mod tests {
             let (token, marker) = (dir.path().join("token"), dir.path().join("refuse"));
             write_token(&required, "synthetic-one synthetic-two");
             write_token(&token, "synthetic-one");
-            let (mut seeding, port) =
-                spawn_http_fixture(&[OsStr::new("--require-token-file"), required.as_os_str()])
-                    .await;
-            let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-            assert!(mounted_tools(&args).await);
-            seeding.kill().await.unwrap();
-            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
-
-            // The entry is for the first token, so the mount cannot replay it, and the server
-            // is down.
-            std::fs::write(&marker, b"").unwrap();
-            write_token(&token, "synthetic-two");
-            let (mut server, _) = spawn_http_fixture(&[
-                OsStr::new("--wait-listen"),
-                OsStr::new("--port"),
-                OsStr::new(&port.to_string()),
+            let offline = dir.path().join("offline");
+            let (_server, port) = spawn_http_fixture(&[
+                OsStr::new("--offline-while"),
+                offline.as_os_str(),
                 OsStr::new("--require-token-file"),
                 required.as_os_str(),
                 OsStr::new("--refuse"),
@@ -1980,7 +1976,23 @@ mod tests {
                 marker.as_os_str(),
             ])
             .await;
-            let (_vfs, sessions) = mount_before_it_is_up(&args, &mut server).await;
+            let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
+            assert!(mounted_tools(&args).await);
+            assert_eq!(cached_catalogs(&cache).len(), 1, "{status}");
+
+            // Keep the same bound socket from seeding through the outage and token refusal.
+            std::fs::write(&offline, b"").unwrap();
+            std::fs::write(&marker, b"").unwrap();
+            write_token(&token, "synthetic-two");
+            let (_, servers, _, _) = parse_mount(&args).unwrap();
+            let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
+            assert_eq!(
+                cached_catalogs(&cache).len(),
+                1,
+                "outage must not revoke the catalog"
+            );
+            std::fs::remove_file(&offline).unwrap();
+            vfs.lookup(&vfs.view(), ROOT, OsStr::new("api")).unwrap();
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !cached_catalogs(&cache).is_empty() {
                     tokio::task::yield_now().await;
@@ -2025,27 +2037,21 @@ mod tests {
     }
 
     // Mounts `good` from its catalog cache beside `slow`, which has none and whose process
-    // writes its PID to `dir/pid`, then waits for a line on the FIFO `dir/gate` before it serves.
+    // writes its PID to `dir/pid`, then waits for the marker `dir/gate` before it serves.
     #[cfg(unix)]
     async fn mount_with_a_gated_server(dir: &std::path::Path) -> (Arc<Vfs>, Sessions) {
         let (cache, gate, pid) = (dir.join("cache"), dir.join("gate"), dir.join("pid"));
         std::fs::create_dir(&cache).unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&gate)
-                .status()
-                .unwrap()
-                .success()
-        );
         let mut args: Vec<std::ffi::OsString> =
             vec!["--cache-dir".into(), cache.into(), "/mount".into()];
         args.extend(named_fixture("good"));
+        args.extend(["--fixture-name", "good"].map(std::ffi::OsString::from));
         let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (_, seeding) = Vfs::connect(servers, retrying(), None).await.unwrap();
         seeding.shutdown().await.unwrap();
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        let script = "echo $$ > \"$3\"; read _ < \"$1\"; exec python3 \"$2\" --modern";
+        let script = r#"echo $$ > "$3"; until test -f "$1"; do sleep 0.05; done; exec python3 "$2" --modern --fixture-name slow"#;
         args.extend(
             [
                 "--server",
@@ -2107,7 +2113,10 @@ mod tests {
             .lookup(&view, good_tools, OsStr::new("do_stuff"))
             .unwrap()
             .ino;
-        assert_ne!(call(&vfs, &view, good_tool).await.status, ToolStatus::Error);
+        assert_eq!(
+            call(&vfs, &view, good_tool).await.bytes,
+            br#"{"fixture":"good:do_stuff"}"#
+        );
 
         tokio::fs::write(&gate, b"go\n").await.unwrap();
         let waited = tokio::time::timeout(
@@ -2145,7 +2154,14 @@ mod tests {
             .lookup(&view, merged, OsStr::new("slow:do_stuff"))
             .unwrap()
             .ino;
-        assert_ne!(call(&vfs, &view, late).await.status, ToolStatus::Error);
+        assert_eq!(
+            call(&vfs, &view, late).await.bytes,
+            br#"{"fixture":"slow:do_stuff"}"#
+        );
+        assert_eq!(
+            call(&vfs, &view, good_tool).await.bytes,
+            br#"{"fixture":"good:do_stuff"}"#
+        );
         sessions.shutdown().await.unwrap();
     }
 

@@ -424,6 +424,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
+        if "--offline-while" in sys.argv and Path(flag_value("--offline-while")).exists():
+            self.send_error(503)
+            return
         if "--token-log" in sys.argv:
             # The first 12 hex digits of the SHA-256 of the bearer token, never the token.
             sent = self.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -662,8 +665,7 @@ if __name__ == "__main__":
         with LoopbackHTTPServer(
             ("127.0.0.1", int(flag_value("--port")) if "--port" in sys.argv else 0), Handler
         ) as server:
-            if "--wait-listen" not in sys.argv:
-                print(server.server_port, flush=True)
+            print(server.server_port, flush=True)
             server.serve_forever()
     else:
         serve_stdio()
