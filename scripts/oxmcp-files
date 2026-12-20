@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Set up automatic OxMCP folder reads in one trusted project. Python 3.10+."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+MAX_BYTES = 32768
+BEGIN = re.compile(
+    r"^<!-- oxmcp-files:begin v1 sha256=([0-9a-f]{64}) lead=([012n]) -->(\r?)$",
+    re.MULTILINE,
+)
+END = re.compile(r"^<!-- oxmcp-files:end -->\r?$", re.MULTILINE)
+
+
+def _read(path: Path) -> str | None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"{path} is not a single-link regular file")
+    return path.read_bytes().decode("utf-8")
+
+
+def digest(body: str, lead: str) -> str:
+    # Protect the separator and original file-presence metadata as well as the text.
+    return hashlib.sha256((lead + "\n" + body).encode()).hexdigest()
+
+
+def separator(lead: str, eol: str) -> str:
+    return "" if lead == "n" else eol * int(lead)
+
+
+def _find(path: Path, text: str | None):
+    """Return (begin, end) matches of the owned block, or None."""
+    if text is None:
+        return None
+    begins = list(BEGIN.finditer(text))
+    ends = list(END.finditer(text))
+    if text.count("oxmcp-files:") != len(begins) + len(ends) or len(begins) != len(ends) or len(begins) > 1:
+        raise ValueError(f"{path} has an ambiguous oxmcp-files block")
+    if not begins:
+        return None
+    begin, end = begins[0], ends[0]
+    if end.start() <= begin.end():
+        raise ValueError(f"{path} has an ambiguous oxmcp-files block")
+    inner = text[begin.end() + 1 : end.start()].replace("\r\n", "\n")
+    if not inner.endswith("\n") or digest(inner[:-1], begin.group(2)) != begin.group(1):
+        raise ValueError(f"{path} has an edited oxmcp-files block")
+    return begin, end
+
+
+def _check_path(project: Path, target: Path) -> None:
+    current = project
+    for part in target.relative_to(project).parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"{current} is a symlink")
+        if not current.exists():
+            return
+        if not current.is_dir():
+            raise ValueError(f"{current} is not a directory")
+
+
+def plan(project: Path, client: str, body: str | None):
+    if client == "claude":
+        paths = [project / ".claude" / "rules" / "oxmcp.md"]
+        _check_path(project, paths[0])
+    else:
+        paths = [project / "AGENTS.override.md", project / "AGENTS.md"]
+    texts = {path: _read(path) for path in paths}
+    active = paths[0] if (texts[paths[0]] or "").strip() else paths[-1]
+    blocks = {path: _find(path, text) for path, text in texts.items()}
+    owners = [path for path in paths if blocks[path]]
+    if len(owners) > 1:
+        raise ValueError("multiple OxMCP blocks in this project")
+    if client == "claude" and texts[active] is not None and not owners:
+        raise ValueError(f"{active} already exists outside OxMCP")
+    if body is None:
+        if not owners:
+            return active, texts[active], texts[active]
+        path = owners[0]
+        text = texts[path]
+        begin, end = blocks[path]
+        eol = "\r\n" if begin.group(3) else "\n"
+        before = text[: begin.start()]
+        after = text[end.end() + 1 :]
+        joiner = separator(begin.group(2), eol)
+        if not after and joiner and before.endswith(joiner):
+            before = before[: -len(joiner)]
+        restored = before + after
+        return path, text, None if not restored and begin.group(2) == "n" else restored
+
+    if owners and active not in owners:
+        raise ValueError(f"remove the block in {owners[0]} first, {active} takes precedence")
+    text = texts[active] or ""
+    existing = blocks[active]
+    if existing:
+        begin, end = existing
+        eol = "\r\n" if begin.group(3) else "\n"
+        lead = begin.group(2)
+        before, after = text[: begin.start()], text[end.end() + 1 :]
+    else:
+        eol = "\r\n" if "\r\n" in text else "\n"
+        if text:
+            lead = "1" if text.endswith("\n") else "2"
+        else:
+            lead = "n" if texts[active] is None else "0"
+        before = text + separator(lead, eol)
+        after = ""
+    block = (
+        f"<!-- oxmcp-files:begin v1 sha256={digest(body, lead)} lead={lead} -->{eol}"
+        f"{body.replace(chr(10), eol)}{eol}"
+        f"<!-- oxmcp-files:end -->{eol}"
+    )
+    result = before + block + after
+    if client == "codex" and len(result.encode()) > MAX_BYTES:
+        raise ValueError(f"{active} would exceed the Codex project_doc_max_bytes default of {MAX_BYTES}")
+    return active, texts[active], result
+
+
+def instructions(root: Path, reads: list[str]) -> str:
+    if (
+        not root.is_absolute()
+        or not re.fullmatch(r"/[A-Za-z0-9_./ -]+", str(root))
+        or ".." in root.parts
+    ):
+        raise ValueError("use a trusted absolute mount path with letters, digits, spaces, dot, dash or underscore")
+    if root.is_symlink() or not root.is_mount() or not os.access(root / "search", os.X_OK) or not (root / "search").is_file():
+        raise ValueError("expected a live OxMCP mount with an executable search command")
+    arguments = "Pass only the requested tool arguments. Include oxmcp_search only if the command declares it."
+    if reads:
+        lines = []
+        component = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
+        for item in dict.fromkeys(reads):
+            if not re.fullmatch(rf"{component}/{component}", item):
+                raise ValueError("expected a named SERVER/TOOL for --read")
+            server, tool = item.split("/")
+            path = root / server / "tools" / tool
+            if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+                raise ValueError(f"missing mounted command {path}")
+            # Read the generated name header without executing the command at setup.
+            with path.open("rb") as command:
+                command.readline(4096)
+                if (
+                    command.readline(32) != b"# NAME\n"
+                    or command.readline(1024) != f"#   {tool} [read-only]\n".encode()
+                ):
+                    raise ValueError(f"expected a tool marked read-only at {path}")
+            lines.append(f'- {item} → `"{path}"`')
+        return (
+            "## Project tool routing\n\n"
+            "For these authorized reads use the shell command below with the JSON object as "
+            "one quoted argument, even when a matching native MCP function is listed. "
+            "Do not call the matching MCP function. Run the command directly without lookup.\n"
+            + "\n".join(lines)
+            + f"\n{arguments} Keep other routes unchanged. Respect denials. Never replay an uncertain call."
+        )
+    return (
+        "## OxMCP reads\n\n"
+        f'For authorized reads prefer the mounted folder `{root}` via shell. '
+        f'Run a known tool directly as `"{root}/SERVER/tools/TOOL" \'JSON_OBJECT\'`. '
+        f'For unknown names use `"{root}/search" --tools TERM`, then the selected tool with --help if needed. '
+        f"{arguments} Keep only relevant output. Use native tools for missing paths and authorized writes. "
+        "Honor denials and never repeat a request after uncertain delivery."
+    )
+
+
+def apply_change(path: Path, old: str | None, new: str | None) -> None:
+    if new is None:
+        if _read(path) != old:
+            raise ValueError("instructions changed during removal")
+        path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        tmp = Path(staged.name)
+        try:
+            staged.write(new.encode())
+            staged.flush()
+            if old is None:
+                os.link(tmp, path)
+            else:
+                if _read(path) != old:
+                    raise ValueError("instructions changed during setup")
+                tmp.chmod(stat.S_IMODE(path.stat().st_mode))
+                tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("client", choices=["claude", "codex"])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--mount", type=Path, help="absolute path to a trusted OxMCP mount")
+    mode.add_argument("--remove", action="store_true", help="remove the managed instructions")
+    parser.add_argument("--read", action="append", default=[], metavar="SERVER/TOOL",
+                        help="route only this known read through the folder, repeatable")
+    parser.add_argument("--apply", action="store_true", help="write changes in this project")
+    args = parser.parse_args()
+    try:
+        project = Path.cwd()
+        if project in (Path.home(), Path("/")):
+            raise ValueError("run in a project directory")
+        if args.remove and args.read:
+            raise ValueError("--read requires --mount")
+        body = None if args.remove else instructions(args.mount, args.read)
+        path, old, new = plan(project, args.client, body)
+        if old == new:
+            print(f"Unchanged {path}")
+        elif args.apply:
+            apply_change(path, old, new)
+            print(f"Updated {path}")
+        else:
+            print(f"Preview for {path}")
+            print(body if body else "Remove the OxMCP block")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
