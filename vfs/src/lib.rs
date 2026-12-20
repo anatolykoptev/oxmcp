@@ -1654,6 +1654,16 @@ mod tests {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let (mut http, port) = spawn_http_fixture(&[OsStr::new("--wait-listen")]).await;
+        // Check the actual endpoint independently. The HTTP worker can close its channel
+        // before the failed request carrying the URL reaches the caller.
+        let refused = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .expect("connect timed out")
+        .expect_err("fixture already listening");
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
         let uri = format!("http://127.0.0.1:{port}/mcp");
         let args: Vec<std::ffi::OsString> = [
             OsStr::new("--cache-dir"),
@@ -1693,7 +1703,11 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("down\tfailed\t"))
             .unwrap_or_else(|| panic!("{before}"));
-        assert!(down_row.contains(&uri), "{down_row}");
+        assert!(down_row.contains("connecting to down: "), "{down_row}");
+        assert!(
+            down_row.contains(&uri) || down_row.contains("Transport channel closed"),
+            "{down_row}"
+        );
         assert!(down_row.contains(" (next retry 20"), "{down_row}");
         // The first access to the failed server's directory retries it at once.
         let access = vfs.accesses[1].clone().expect("down failed at mount");
