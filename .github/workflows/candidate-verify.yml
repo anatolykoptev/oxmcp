@@ -5,125 +5,21 @@ on:
 permissions:
   contents: read
 jobs:
-  paired:
-    runs-on: macos-26
-    timeout-minutes: 35
+  oxred:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f440ed03c77774f2fe44ab2748c37bfc2134eda4
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          toolchain: 1.100.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - name: Build the combined candidate
-        run: |
-          set -eu
-          sw_vers
-          sysctl hw.memsize machdep.cpu.brand_string
-          for build in candidate; do
-            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach f440ed03c77774f2fe44ab2748c37bfc2134eda4; fi
-            git rev-parse HEAD
-            if [ "$build" = candidate ]; then
-              git diff 5b1428c22819e4757b0d0a6d50bfba87410888bc 4ffb588e860e1e352552f7427491125c5498d578 | git apply --index
-              test "$(git write-tree)" = "c8163d0f43027d11c739310910cf73ce143b1dd6"
-              echo "Combined tree c8163d0f43027d11c739310910cf73ce143b1dd6"
-            fi
-            cargo build --release --locked -p oxmcp -p oxmcp-tool
-            mkdir "/tmp/$build"
-            cp target/release/oxmcp target/release/oxmcp-tool "/tmp/$build"
-          done
-      - name: Exercise interruption and shutdown order
-        run: |
-          set -eu
-          python3 -u - /tmp/candidate /tmp/candidate <<'PY'
-          from contextlib import contextmanager
-          from pathlib import Path
-          import subprocess as sp, time, os, sys, json, statistics, tempfile, shutil
-          from statistics import median
-          d=Path(tempfile.mkdtemp(dir='/tmp'))
-          fixture=Path('tests/mcp_server.py').resolve()
-          py=sys.executable
-          m=d/'mnt'
-          m.mkdir()
-          cache=d/'cache'
-          cache.mkdir(mode=0o700)
-          now=time.monotonic
-          def wait(predicate,p):
-              until=now()+15
-              while not predicate():
-                  assert p.poll() is None and now()<until, list(m.iterdir())
-                  time.sleep(.003)
-          @contextmanager
-          def mounted(bin,args):
-              assert not os.path.ismount(m)
-              t=now()
-              p=sp.Popen([bin/'oxmcp','mount','--cache-dir',cache,m,*args],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE)
-              try:
-                  yield p,t
-              except:
-                  if p.poll() is not None: print(p.stderr.read().decode()[-700:])
-                  raise
-              finally:
-                  if p.poll() is None:
-                      sp.run([bin/'oxmcp','unmount',str(p.pid)],check=True,timeout=15,capture_output=True)
-                  p.wait(timeout=15)
-                  assert not os.path.ismount(m)
-          def server(name,*args):
-              return ['--server',name,'stdio://','--command',*args]
-          def stats(tag,x):
-              print(tag,'n',len(x),'p50',round(median(x),3),'p95',round(sorted(x)[(95*len(x)-1)//100],3))
-          bins=[Path(x).resolve() for x in sys.argv[1:3]]
-          good=d/'good'
-          other=d/'other'
-          healthy=server('healthy',py,fixture,'--tools-only','--request-log',good)
-          tool=m/'healthy/tools/do_stuff'
-          def run(cmd,n):
-              return sp.check_output([*cmd,json.dumps(dict(foo=n))],timeout=10)
-          bin=bins[1]
-          for op in ('interrupt','broken-pipe','eof'):
-              log=d/(op+'.log')
-              args=server('check',py,fixture,'--slow-requests','--tools-only','--call-log',log)
-              with mounted(bin,args) as (p,t):
-                  path=m/'check/tools/do_stuff'
-                  wait(path.exists,p)
-                  session=sp.Popen([path,'--session'],stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE)
-                  if op=='broken-pipe': session.stdout.close()
-                  session.stdin.write(b'{"foo":17}\n')
-                  session.stdin.flush()
-                  wait(lambda:log.exists() and log.read_text().strip()=='do_stuff',session)
-                  if op=='interrupt': session.terminate()
-                  if op=='eof':
-                      assert json.loads(session.stdout.readline())==dict(ok=True,result=dict(foo=17))
-                      session.stdin.close()
-                  assert (session.wait(timeout=7)==0)==(op=='eof')
-                  assert json.loads(run([path],19))==dict(foo=19)
-              assert log.read_text().splitlines()==['do_stuff','do_stuff']
-              print('single dispatch and cleanup OK',op)
-          with mounted(bin,healthy) as (p,t):
-              wait(tool.exists,p)
-              assert json.loads(run([tool],7))==dict(foo=7)
-          for stopped in ('retry','last'):
-              late_marker=d/('slow-'+stopped)
-              retry_marker=d/('retry-'+stopped)
-              ready=d/('ready-'+stopped)
-              late=server('late','/bin/sh','-c','until test -f "$1"; do sleep .05; done; shift; exec "$@"',stopped,late_marker,py,fixture,'--tools-only','--fixture-name','late')
-              retry=server('retry','/bin/sh','-c','if test ! -f "$1"; then touch "$1"; exit 1; fi; touch "$2"; until test -f "$3"; do sleep .05; done; shift 3; exec "$@"',stopped,retry_marker,ready,d/('ok-'+stopped),py,fixture,'--tools-only','--fixture-name','retry')
-              with mounted(bin,healthy+retry+late) as (p,t):
-                  wait(lambda:tool.exists() and retry_marker.exists(),p)
-                  assert not (m/'search').exists()
-                  assert json.loads(run([tool],29))==dict(foo=29)
-                  if stopped=='retry':
-                      (d/('ok-'+stopped)).touch()
-                      wait(lambda:(m/'retry/tools/do_stuff').exists(),p)
-                      assert not (m/'search').exists()
-                  else:
-                      late_marker.touch()
-                      wait(lambda:(m/'search').exists() and ready.exists(),p)
-                      assert not (m/'retry/tools/do_stuff').exists()
-                  assert json.loads(run([tool],31))==dict(foo=31)
-              assert p.returncode==0,p.returncode
-              print('shutdown between outcomes OK',stopped)
-          PY
+          go-version: stable
+          cache: false
+      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
+        with:
+          base: 5b1428c22819e4757b0d0a6d50bfba87410888bc
+          head: 969dbad2c4cd86188aa2662b1e8713f325da63aa
+          args: --agent codex
+          json-path: oxred-candidate.json
