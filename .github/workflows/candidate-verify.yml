@@ -57,7 +57,7 @@ jobs:
                   assert p.poll() is None and now()<until, list(m.iterdir())
                   time.sleep(.003)
           @contextmanager
-          def mounted(bin,args,m=m):
+          def mounted(bin,args,m=m,cache=cache):
               assert not os.path.ismount(m)
               t=now()
               p=sp.Popen([bin/'oxmcp','mount','--cache-dir',cache,m,*args],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE)
@@ -182,7 +182,11 @@ jobs:
           changed.unlink()
           second=d/'second'
           second.mkdir()
-          with mounted(bin,args) as (p,t), mounted(bin,args,second) as (r,u):
+          # Do not reuse the catalog that correctly excluded lookup after its annotation changed.
+          copy_a,copy_b=d/'copy-a',d/'copy-b'
+          copy_a.mkdir(mode=0o700)
+          copy_b.mkdir(mode=0o700)
+          with mounted(bin,args,m,copy_a) as (p,t), mounted(bin,args,second,copy_b) as (r,u):
               other=second/'safe/tools/lookup'
               wait(path.exists,p)
               wait(other.exists,r)
