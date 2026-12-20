@@ -20,6 +20,6 @@ jobs:
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
           base: 5b1428c22819e4757b0d0a6d50bfba87410888bc
-          head: 969dbad2c4cd86188aa2662b1e8713f325da63aa
+          head: b0543939310952eb181b705891f7c2b68f348ba1
           args: --agent codex
           json-path: oxred-candidate.json
