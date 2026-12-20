@@ -56,6 +56,60 @@ fn stdout(output: &Output) -> Result<&str> {
     Ok(std::str::from_utf8(&output.stdout)?)
 }
 
+fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
+    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/oxmcp-files");
+    let project = dir.join("project");
+    fs::create_dir(&project)?;
+    let guide = project.join("AGENTS.md");
+    let original = b"# Existing\r\nKeep this.";
+    fs::write(&guide, original)?;
+    for (client, file) in [
+        ("claude", project.join(".claude/rules/oxmcp.md")),
+        ("codex", project.join("AGENTS.override.md")),
+    ] {
+        if client == "codex" {
+            fs::write(&file, original)?;
+        }
+        let run = |args: &[&str]| {
+            run_command(
+                Command::new(&setup)
+                    .current_dir(&project)
+                    .arg(client)
+                    .args(args),
+            )
+        };
+        let path = root.to_str().context("fixture mount path")?;
+        let baseline = if client == "codex" {
+            &original[..]
+        } else {
+            &[]
+        };
+        stdout(&run(&["--mount", path])?)?;
+        assert_eq!(file.try_exists()?, client == "codex");
+        let apply = ["--mount", path, "--apply"];
+        stdout(&run(&apply)?)?;
+        let installed = fs::read_to_string(&file)?;
+        assert!(installed.as_bytes().starts_with(baseline));
+        assert!(installed.contains(&format!("{path}/SERVER/tools/TOOL")));
+        stdout(&run(&apply)?)?;
+        assert_eq!(fs::read_to_string(&file)?, installed);
+        let edited = installed.replace("authorized reads", "edited reads");
+        fs::write(&file, &edited)?;
+        let remove = ["--remove", "--apply"];
+        assert!(!run(&remove)?.status.success());
+        assert_eq!(fs::read_to_string(&file)?, edited);
+        fs::write(&file, installed)?;
+        stdout(&run(&remove)?)?;
+        if client == "codex" {
+            assert_eq!(fs::read(&file)?, original);
+        } else {
+            assert!(!file.try_exists()?);
+        }
+        assert_eq!(fs::read(&guide)?, original);
+    }
+    Ok(())
+}
+
 fn eventually(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     let start = Instant::now();
     loop {
@@ -450,6 +504,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         let mut mount = RunningMount::start(&dir, existing, test == "case")?;
         match test {
             "pid" => {
+                check_client_instructions(&dir, &mount.root)?;
                 let listing = run_command(Command::new("/bin/ls").args(["-1"]).arg(&mount.root))?;
                 assert_eq!(
                     stdout(&listing)?.lines().collect::<Vec<_>>(),

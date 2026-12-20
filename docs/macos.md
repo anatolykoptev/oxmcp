@@ -173,6 +173,23 @@ The helper opens the script, takes its file ID and the mount root from `fstat` a
 
 A mount allows 128 sessions and 8 running calls. A running call whose helper stops waiting for 2 seconds, for example after Ctrl+C, is cancelled. A finished or idle session expires after 10 seconds. Tool calls use their server's request timeout, independently of the NFS retry window. Output formatting, `--pretty` and exit codes come from the shared Linux helper code.
 
+### Automatic folder reads in a project
+
+From a trusted project root, use the script from an OxMCP checkout with Python 3.10 or newer. Supply the absolute path of a trusted, named mount. Preview first and apply to the client you use.
+
+```sh
+setup=/path/to/oxmcp/scripts/oxmcp-files
+"$setup" claude --mount /path/to/mount
+"$setup" claude --mount /path/to/mount --apply
+"$setup" codex --mount /path/to/mount --apply
+```
+
+Start a new session in that project with shell access and project instructions enabled. Ask for a read without specifying a route. Check the tool transcript for a call under `SERVER/tools/`. The instructions prefer a known mounted command, use `search` for discovery and leave writes to the native client. The model chooses the route. Existing native tools remain registered and can still use context. No shell permissions, credentials or global settings change.
+
+Claude Code gets a project rule in `.claude/rules/oxmcp.md`. Codex gets a delimited block in a nonempty `AGENTS.override.md` if present, otherwise in `AGENTS.md`. The script checks the default 32 KiB limit for this file. Other project guides or a custom limit may reduce the available space. The block contains the local mount path. Keep machine-specific paths out of shared commits.
+
+Remove just the generated instructions with `"$setup" claude --remove --apply` or `"$setup" codex --remove --apply`. The mount can be offline. Edits inside the block stop automatic replacement or removal.
+
 ### Claude Code and Codex
 
 #### Use commands from one shared folder
