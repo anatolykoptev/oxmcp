@@ -118,7 +118,7 @@ struct RunningMount {
 }
 
 impl RunningMount {
-    fn start(work: &Path, existing: bool, case_variant: bool) -> Result<Self> {
+    fn start(adapter: &Path, work: &Path, existing: bool, case_variant: bool) -> Result<Self> {
         let parent = work.join("parent");
         fs::create_dir(&parent)?;
         let root = parent.join("Mount point");
@@ -136,7 +136,7 @@ impl RunningMount {
         let exit_marker = work.join("exited");
         let runtime_base = work.join("runtime");
         fs::create_dir(&runtime_base)?;
-        let child = Command::new(ADAPTER)
+        let child = Command::new(adapter)
             .env("TMPDIR", &runtime_base)
             .args(["mount", "--cache-dir"])
             .arg(work.join("cache"))
@@ -144,7 +144,7 @@ impl RunningMount {
             .arg(target)
             .args(["--", "python3"])
             .arg(fixture)
-            .args(["--wide-directory", "--exit-marker"])
+            .args(["--wide-directory", "--session-options", "--exit-marker"])
             .arg(&exit_marker)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -358,6 +358,13 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     }
     let temp = tempfile::tempdir_in("/tmp")?;
     let work = temp.path().canonicalize()?;
+    // The direct shebang needs a short helper path without spaces.
+    let adapter = work.join("oxmcp");
+    fs::copy(ADAPTER, &adapter)?;
+    fs::copy(
+        Path::new(ADAPTER).with_file_name("oxmcp-tool"),
+        work.join("oxmcp-tool"),
+    )?;
     let link = work.join("link");
     let target = work.join("directory");
     fs::create_dir(&target)?;
@@ -447,7 +454,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     ] {
         let dir = work.join(test);
         fs::create_dir(&dir)?;
-        let mut mount = RunningMount::start(&dir, existing, test == "case")?;
+        let mut mount = RunningMount::start(&adapter, &dir, existing, test == "case")?;
         match test {
             "pid" => {
                 let listing = run_command(Command::new("/bin/ls").args(["-1"]).arg(&mount.root))?;
@@ -480,6 +487,42 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     serde_json::from_str::<Value>(stdout(&flags)?)?,
                     json!({"value":"shell 'words'","foo":7,"enabled":true})
                 );
+                for path in ["tools/explicit_session", "tools/extra_session"] {
+                    let reply = mount.run(path, &["--session"])?;
+                    assert_eq!(
+                        serde_json::from_str::<Value>(stdout(&reply)?)?,
+                        json!({"session":true})
+                    );
+                }
+                let missing = mount.run("tools/string_session", &["--session"])?;
+                assert_eq!(missing.status.code(), Some(2));
+                assert!(missing.stdout.is_empty());
+                let session = run_command(
+                    Command::new("/bin/sh")
+                        .args([
+                            "-c",
+                            r#"exec "$1" --session <<'END'
+{"foo":7}
+[]
+{"foo":19}
+END"#,
+                            "session",
+                        ])
+                        .arg(mount.root.join("tools/do_stuff")),
+                )?;
+                let replies = stdout(&session)?
+                    .lines()
+                    .map(serde_json::from_str::<Value>)
+                    .collect::<serde_json::Result<Vec<_>>>()?;
+                assert_eq!(replies.len(), 3);
+                assert_eq!(replies[0], json!({"ok":true,"result":{"foo":7}}));
+                assert_eq!(replies[1]["ok"], false);
+                assert!(
+                    replies[1]["error"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("expected a JSON object"))
+                );
+                assert_eq!(replies[2], json!({"ok":true,"result":{"foo":19}}));
                 let args = mount.run("tools/do_stuff", &[r#"{"foo":17}"#])?;
                 assert_eq!(
                     serde_json::from_str::<Value>(stdout(&args)?)?,
@@ -592,11 +635,12 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 continue;
             }
             "warm" => {
+                let adapter_path = adapter.to_str().context("non-UTF-8 test adapter path")?;
                 let running = |marker: &Path| -> Result<bool> {
                     let ps = run_command(Command::new("/bin/ps").args(["-ax", "-o", "command="]))?;
                     // The mount daemon's own command line carries the marker too.
                     Ok(stdout(&ps)?.lines().any(|line| {
-                        line.contains(marker.to_str().unwrap()) && !line.contains(ADAPTER)
+                        line.contains(marker.to_str().unwrap()) && !line.contains(adapter_path)
                     }))
                 };
                 // The first mount is cold: it starts the server and records its catalog.
@@ -610,7 +654,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     fs::remove_dir_all(dir.join("parent"))?;
                     fs::remove_dir_all(dir.join("runtime"))?;
                     fs::remove_file(dir.join("exited"))?;
-                    let mut warm = RunningMount::start(&dir, false, false)?;
+                    let mut warm = RunningMount::start(&adapter, &dir, false, false)?;
                     let status = fs::read_to_string(warm.root.join("status"))?;
                     ensure!(status.starts_with("-\tcold\t"), "{status:?}");
                     ensure!(warm.root.join("tools/do_stuff").is_file());

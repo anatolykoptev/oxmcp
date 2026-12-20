@@ -277,6 +277,17 @@ oxmcp-tool session ~/openai-docs/tools/search_openai_docs <<'JSONL'
 JSONL
 ```
 
+A mounted tool that runs the helper directly (see [Tool calls](#tool-calls)) opens the same session when `--session` is its only argument, so the client needs no helper path.
+
+```sh
+~/openai-docs/tools/search_openai_docs --session <<'JSONL'
+{"query":"Responses API streaming","limit":1}
+{"query":"Responses API tools","limit":1}
+JSONL
+```
+
+Check the tool's options first. A declared `session` option or a boolean fallback keeps its usual meaning and can invoke the tool once. Use `oxmcp-tool session TOOL_PATH` for those tools, for unfamiliar schemas and for Bash wrappers. The wrapper is used with older helpers and some long helper paths or paths containing spaces.
+
 npm puts only `oxmcp` on `PATH`. For a global npm install, use `"$(npm root -g)/oxmcp/vendor/oxmcp-tool" session TOOL_PATH`. For a project install, use `./node_modules/oxmcp/vendor/oxmcp-tool`. If the package directory is read-only, the installer places both binaries in `~/Library/Caches/oxmcp/<version>/`. A mount probes the helper once with `--supports-script` and selects the Bash wrapper for older helpers. Update both binaries to use `session`.
 
 Send one JSON object per line on stdin. Read one JSON line from stdout per request, in order. The helper flushes each reply before reading the next request. A successful reply has `ok` set to `true` and a `result` value. A failed request has `ok` set to `false` and an `error` string. Check each reply even when the process exits successfully. An invalid request leaves the session available for the next line.
