@@ -5,13 +5,31 @@ on:
 permissions:
   contents: read
 jobs:
+  oxred:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: stable
+          cache: false
+      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
+        with:
+          base: 5b1428c22819e4757b0d0a6d50bfba87410888bc
+          head: 856d853fd7d447262770bd84ae12634210ffa72e
+          args: --agent codex
+          json-path: oxred-candidate.json
   paired:
     runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: dfab32f59ad69fd726d87f7c564464adb2945cbc
+          ref: 856d853fd7d447262770bd84ae12634210ffa72e
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -24,7 +42,7 @@ jobs:
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
           for build in candidate; do
-            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach dfab32f59ad69fd726d87f7c564464adb2945cbc; fi
+            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 856d853fd7d447262770bd84ae12634210ffa72e; fi
             git rev-parse HEAD
             cargo build --release --locked -p oxmcp -p oxmcp-tool
             mkdir "/tmp/$build"
@@ -95,6 +113,13 @@ jobs:
                   assert str(m).encode() in before
                   check(client,install)
                   assert path.read_bytes()==before
+                  check(client,install+['--read','demo/do_stuff'],False)
+                  assert path.read_bytes()==before
+                  check(client,install+['--read','demo/lookup'])
+                  pinned=path.read_text()
+                  assert str(m/'demo/tools/lookup') in pinned and 'demo/do_stuff' not in pinned
+                  check(client,install+['--read','demo/lookup'])
+                  assert path.read_text()==pinned
                   check(client,remove)
                   assert not path.exists()
                   untouched=project/'untouched'
