@@ -5,13 +5,31 @@ on:
 permissions:
   contents: read
 jobs:
+  oxred:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: stable
+          cache: false
+      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
+        with:
+          base: 5b1428c22819e4757b0d0a6d50bfba87410888bc
+          head: f440ed03c77774f2fe44ab2748c37bfc2134eda4
+          args: --agent codex
+          json-path: oxred-candidate.json
   paired:
     runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f9b2e9628ee91c2f51192d01a154cffe0bb4a18e
+          ref: f440ed03c77774f2fe44ab2748c37bfc2134eda4
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -24,12 +42,12 @@ jobs:
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
           for build in reference candidate; do
-            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach f9b2e9628ee91c2f51192d01a154cffe0bb4a18e; fi
+            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach f440ed03c77774f2fe44ab2748c37bfc2134eda4; fi
             git rev-parse HEAD
             if [ "$build" = candidate ]; then
               git diff 5b1428c22819e4757b0d0a6d50bfba87410888bc 4ffb588e860e1e352552f7427491125c5498d578 | git apply --index
-              test "$(git write-tree)" = "7d5f9388e669d6e0aba8d41d11d605e4216bc31a"
-              echo "Combined tree 7d5f9388e669d6e0aba8d41d11d605e4216bc31a"
+              test "$(git write-tree)" = "c8163d0f43027d11c739310910cf73ce143b1dd6"
+              echo "Combined tree c8163d0f43027d11c739310910cf73ce143b1dd6"
             fi
             cargo build --release --locked -p oxmcp -p oxmcp-tool
             mkdir "/tmp/$build"
