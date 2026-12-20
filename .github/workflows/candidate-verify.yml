@@ -20,7 +20,7 @@ jobs:
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
           base: 5b1428c22819e4757b0d0a6d50bfba87410888bc
-          head: 77c60660b6ca89baa8d0a07e003ee51f0f32de40
+          head: 71f30ded68bd8816199f468dcba14928bb312a62
           args: --agent codex
           json-path: oxred-candidate.json
   paired:
@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 77c60660b6ca89baa8d0a07e003ee51f0f32de40
+          ref: 71f30ded68bd8816199f468dcba14928bb312a62
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -42,7 +42,7 @@ jobs:
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
           for build in reference candidate; do
-            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 77c60660b6ca89baa8d0a07e003ee51f0f32de40; fi
+            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 71f30ded68bd8816199f468dcba14928bb312a62; fi
             git rev-parse HEAD
             cargo build --release --locked -p oxmcp -p oxmcp-tool
             mkdir "/tmp/$build"
@@ -142,7 +142,7 @@ jobs:
                                 "link": f"/{service}/{noun}/{i}"} for i in range(args.get("limit", 10))]}
 
 
-          def server(service, directory):
+          def serve_fixture(service, directory):
               tools = list(catalog(service))
               names = {t["name"] for t in tools}
               for line in sys.stdin:
@@ -180,7 +180,7 @@ jobs:
           def count(*s):
               return sum(len(enc.encode(x)) for x in s)
           source=d/'fixture.py'
-          source.write_text('import json, sys, time\nfrom pathlib import Path\n'+Path(__file__).read_text().split('SERVICES =',1)[1].split('import tiktoken')[0].join(['SERVICES =','\nserver(*sys.argv[1:])\n']))
+          source.write_text('import json, sys, time\nfrom pathlib import Path\n'+Path(__file__).read_text().split('SERVICES =',1)[1].split('import tiktoken')[0].join(['SERVICES =','\nserve_fixture(*sys.argv[1:])\n']))
           args=[]
           catalogs=[]
           for name in SERVICES:
@@ -244,5 +244,43 @@ jobs:
               for i,k in routes[::1 if turn%2==0 else -1]:
                   calls(bins[i],k,samples[i,k])
           for key,x in samples.items(): stats(key,x)
+          if 'reuse' in sys.argv:
+              for i,bin in enumerate(bins):
+                  with mounted(bin,healthy) as (p,t):
+                      wait(tool.exists,p)
+                      inp=b'{"foo":11}\n[]\n{"foo":23}\n'
+                      result=sp.run([tool,'--session'],input=inp,capture_output=True,timeout=10)
+                      answers=[json.loads(line) for line in result.stdout.splitlines()]
+                      valid=len(answers)==3 and answers[0]==dict(ok=True,result=dict(foo=11)) and answers[1]['ok']==False and answers[2]==dict(ok=True,result=dict(foo=23))
+                      assert valid==bool(i),answers
+                      print('mounted JSONL assertion',bin.name,valid)
+          for bin in bins:
+              src=d/'result'
+              base=[bin/'oxmcp','result-search']
+              for size in [128, (4<<20)-1,(4<<20)+1,(32<<20)-1,(32<<20)+1]:
+                  needle=b'cobalt orchard\n'
+                  with src.open('wb') as f:
+                      left=size-len(needle)
+                      f.write((b'y'*4095+b'\n')*(left//4096))
+                      f.write(b'z'*(left%4096-1)+b'\n')
+                      f.write(needle)
+                  assert src.stat().st_size==size
+                  text=sp.check_output([*base,'--',src,'cobalt','orchard'],text=True)
+                  assert 'matches=1 ' in text and 'cobalt orchard' in text,text[:280]
+                  if size>(32<<20):
+                      r=sp.run([*base,'--session','--',src],capture_output=True,timeout=8)
+                      assert r.returncode!=0 and b'32 MiB' in r.stderr,r
+                      continue
+                  q=sp.Popen([*base,'--session','--',src],stdin=sp.PIPE,stdout=sp.PIPE,text=True)
+                  def ask(term):
+                      print(json.dumps(dict(terms=term)),file=q.stdin,flush=True)
+                      return json.loads(q.stdout.readline())['result']
+                  assert ask(['cobalt','orchard'])==text
+                  src.write_text('changed\n')
+                  assert 'matches=0 ' in ask(['missing'])
+                  assert ask(['cobalt','orchard'])==text
+                  q.stdin.close()
+                  assert q.wait(timeout=5)==0 and src.read_text()=='changed\n'
+              print(bin.name,'literal boundaries, stale file, EOF OK')
           PY
           "$py" -u "$RUNNER_TEMP/probe.py" /tmp/reference /tmp/candidate reuse
