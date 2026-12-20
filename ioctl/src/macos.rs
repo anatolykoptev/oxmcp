@@ -69,7 +69,10 @@ struct MountedTool {
 
 impl MountedTool {
     fn open(path: &Path) -> Result<Self> {
-        let tool = File::open(path).context("opening mounted tool")?;
+        Self::bind(File::open(path).context("opening mounted tool")?)
+    }
+
+    fn bind(tool: File) -> Result<Self> {
         let calls = Some(channel(&tool)?);
         let inode = tool.metadata()?.ino();
         Ok(Self { tool, inode, calls })
@@ -184,6 +187,16 @@ pub fn session_cli(file: &Path, input: impl io::BufRead, output: impl io::Write)
         input,
         output,
     )
+}
+
+/// Serve JSON lines on the same open script whose argument metadata was read.
+pub fn session_from_file(
+    file: File,
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
+    let mut tool = MountedTool::bind(file)?;
+    crate::session::run(|arguments| tool.invoke(arguments), input, output)
 }
 
 /// Serve the mounted tool `file` as the MCP tool `name` over JSON-RPC lines until EOF.

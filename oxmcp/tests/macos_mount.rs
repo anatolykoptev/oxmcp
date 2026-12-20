@@ -480,6 +480,32 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     serde_json::from_str::<Value>(stdout(&flags)?)?,
                     json!({"value":"shell 'words'","foo":7,"enabled":true})
                 );
+                let session = run_command(
+                    Command::new("/bin/sh")
+                        .args([
+                            "-c",
+                            r#"exec "$1" --session <<'END'
+{"foo":7}
+[]
+{"foo":19}
+END"#,
+                            "session",
+                        ])
+                        .arg(mount.root.join("tools/do_stuff")),
+                )?;
+                let replies = stdout(&session)?
+                    .lines()
+                    .map(serde_json::from_str::<Value>)
+                    .collect::<serde_json::Result<Vec<_>>>()?;
+                assert_eq!(replies.len(), 3);
+                assert_eq!(replies[0], json!({"ok":true,"result":{"foo":7}}));
+                assert_eq!(replies[1]["ok"], false);
+                assert!(
+                    replies[1]["error"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("expected a JSON object"))
+                );
+                assert_eq!(replies[2], json!({"ok":true,"result":{"foo":19}}));
                 let args = mount.run("tools/do_stuff", &[r#"{"foo":17}"#])?;
                 assert_eq!(
                     serde_json::from_str::<Value>(stdout(&args)?)?,
