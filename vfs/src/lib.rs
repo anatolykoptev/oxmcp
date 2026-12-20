@@ -1548,7 +1548,6 @@ mod tests {
             .arg(fixture)
             .arg("--http")
             .args(args)
-            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -1570,7 +1569,6 @@ mod tests {
         let port = line
             .parse()
             .unwrap_or_else(|_| panic!("the HTTP fixture's first line is not a port: {line:?}"));
-        server.stdout = Some(lines.into_inner().into_inner());
         (server, port)
     }
 
@@ -1653,17 +1651,10 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
-        let (mut http, port) = spawn_http_fixture(&[OsStr::new("--wait-listen")]).await;
-        // Check the actual endpoint independently. The HTTP worker can close its channel
-        // before the failed request carrying the URL reaches the caller.
-        let refused = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::TcpStream::connect(("127.0.0.1", port)),
-        )
-        .await
-        .expect("connect timed out")
-        .expect_err("fixture already listening");
-        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        let offline = cache.path().join("offline");
+        std::fs::write(&offline, b"").unwrap();
+        let (_http, port) =
+            spawn_http_fixture(&[OsStr::new("--offline-while"), offline.as_os_str()]).await;
         let uri = format!("http://127.0.0.1:{port}/mcp");
         let args: Vec<std::ffi::OsString> = [
             OsStr::new("--cache-dir"),
@@ -1687,7 +1678,6 @@ mod tests {
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
-        activate_http_fixture(&mut http).await;
         let mut changes = vfs.watch_view();
         let view = vfs.view();
         assert_eq!(view.number(), 0);
@@ -1704,15 +1694,12 @@ mod tests {
             .find(|line| line.starts_with("down\tfailed\t"))
             .unwrap_or_else(|| panic!("{before}"));
         assert!(down_row.contains("connecting to down: "), "{down_row}");
-        assert!(
-            down_row.contains(&uri) || down_row.contains("Transport channel closed"),
-            "{down_row}"
-        );
         assert!(down_row.contains(" (next retry 20"), "{down_row}");
         // The first access to the failed server's directory retries it at once.
         let access = vfs.accesses[1].clone().expect("down failed at mount");
         assert!(vfs.accesses[0].is_none());
         assert!(!access.touched());
+        resume_http_fixture(&offline);
         let down = vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap();
         assert!(access.touched());
         let view = match await_view(&vfs, &mut changes, 1).await {
@@ -1861,30 +1848,23 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
-    // A bound socket refuses connections until we tell the fixture to listen. Keeping it
-    // bound prevents another concurrent test from taking its port.
-    async fn activate_http_fixture(server: &mut tokio::process::Child) {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-        server.stdin.take().unwrap().write_all(b"1").await.unwrap();
-        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
-        let ready = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
-            .await
-            .expect("fixture did not activate")
-            .unwrap()
-            .expect("fixture exited");
-        ready.parse::<u16>().expect("listening port");
+    // Keep a listening socket throughout. A bound but non-listening port can time out
+    // instead of refusing a connection on macOS. The marker records the rejected request.
+    fn resume_http_fixture(offline: &std::path::Path) {
+        assert_eq!(std::fs::read_to_string(offline).unwrap(), "/mcp");
+        std::fs::remove_file(offline).unwrap();
     }
 
     #[cfg(unix)]
     async fn mount_before_it_is_up(
         args: &[std::ffi::OsString],
-        server: &mut tokio::process::Child,
+        offline: &std::path::Path,
     ) -> (Arc<Vfs>, Sessions) {
         let (_, servers, _, _) = parse_mount(args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None)
             .await
             .expect("a failed server must not fail the mount");
-        activate_http_fixture(server).await;
+        resume_http_fixture(offline);
         vfs.lookup(&vfs.view(), ROOT, OsStr::new("api")).unwrap();
         (vfs, sessions)
     }
@@ -1901,8 +1881,11 @@ mod tests {
         let (token, log) = (dir.path().join("token"), dir.path().join("tokens"));
         write_token(&required, "synthetic-one synthetic-two");
         write_token(&token, "synthetic-one");
+        let offline = dir.path().join("offline");
+        std::fs::write(&offline, b"").unwrap();
         let (mut server, port) = spawn_http_fixture(&[
-            OsStr::new("--wait-listen"),
+            OsStr::new("--offline-while"),
+            offline.as_os_str(),
             OsStr::new("--require-token-file"),
             required.as_os_str(),
             OsStr::new("--token-log"),
@@ -1910,7 +1893,7 @@ mod tests {
         ])
         .await;
         let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-        let (vfs, sessions) = mount_before_it_is_up(&args, &mut server).await;
+        let (vfs, sessions) = mount_before_it_is_up(&args, &offline).await;
         let mut changes = vfs.watch_view();
         next_view(&vfs, &mut changes, 1).await;
         sessions.shutdown().await.unwrap();
@@ -1948,8 +1931,11 @@ mod tests {
         write_token(&required, "synthetic-one synthetic-two");
         write_token(&token, "synthetic-one");
         write_token(&next, "synthetic-two");
-        let (mut server, port) = spawn_http_fixture(&[
-            OsStr::new("--wait-listen"),
+        let offline = dir.path().join("offline");
+        std::fs::write(&offline, b"").unwrap();
+        let (_server, port) = spawn_http_fixture(&[
+            OsStr::new("--offline-while"),
+            offline.as_os_str(),
             OsStr::new("--require-token-file"),
             required.as_os_str(),
             OsStr::new("--swap-after"),
@@ -1959,7 +1945,7 @@ mod tests {
         ])
         .await;
         let args = http_cached_args(&cache, &token, &format!("http://127.0.0.1:{port}/mcp"));
-        let (vfs, sessions) = mount_before_it_is_up(&args, &mut server).await;
+        let (vfs, sessions) = mount_before_it_is_up(&args, &offline).await;
         let mut changes = vfs.watch_view();
         next_view(&vfs, &mut changes, 1).await;
         sessions.shutdown().await.unwrap();
@@ -2005,7 +1991,7 @@ mod tests {
                 1,
                 "outage must not revoke the catalog"
             );
-            std::fs::remove_file(&offline).unwrap();
+            resume_http_fixture(&offline);
             vfs.lookup(&vfs.view(), ROOT, OsStr::new("api")).unwrap();
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !cached_catalogs(&cache).is_empty() {

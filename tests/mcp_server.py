@@ -424,9 +424,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
-        if "--offline-while" in sys.argv and Path(flag_value("--offline-while")).exists():
-            self.send_error(503)
-            return
+        if "--offline-while" in sys.argv:
+            try:
+                offline = open(flag_value("--offline-while"), "r+")
+            except FileNotFoundError:
+                pass
+            else:
+                with offline:
+                    offline.write(self.path)
+                self.send_error(503)
+                return
         if "--token-log" in sys.argv:
             # The first 12 hex digits of the SHA-256 of the bearer token, never the token.
             sent = self.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -645,13 +652,6 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
 
     # A restart on the same --port binds while the old socket is in TIME_WAIT.
     allow_reuse_address = True
-
-    def server_activate(self):
-        if "--wait-listen" in sys.argv:
-            print(self.server_port, flush=True)
-            if sys.stdin.buffer.read(1) != b"1":
-                raise SystemExit("fixture activation cancelled")
-        super().server_activate()
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
