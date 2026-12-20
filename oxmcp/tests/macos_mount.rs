@@ -98,6 +98,7 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         let installed = fs::read_to_string(&file)?;
         assert!(installed.contains(&format!("\"{path}/docs.v2/tools/lookup\"")));
         assert!(!installed.contains("SERVER/tools/TOOL"));
+        assert!(installed.contains("Include oxmcp_search only if the command declares it."));
         for name in ["docs.v2/do_stuff", "../lookup", "docs.v2/.."] {
             assert!(!select(name)?.status.success(), "{name}");
             assert_eq!(fs::read_to_string(&file)?, installed);

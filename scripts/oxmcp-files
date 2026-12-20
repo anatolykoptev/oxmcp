@@ -135,6 +135,7 @@ def instructions(root: Path, reads: list[str]) -> str:
         raise ValueError("use a trusted absolute mount path with letters, digits, spaces, dot, dash or underscore")
     if root.is_symlink() or not root.is_mount() or not os.access(root / "search", os.X_OK) or not (root / "search").is_file():
         raise ValueError("expected a live OxMCP mount with an executable search command")
+    arguments = "Pass only the requested tool arguments. Include oxmcp_search only if the command declares it."
     if reads:
         lines = []
         component = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
@@ -160,14 +161,14 @@ def instructions(root: Path, reads: list[str]) -> str:
             "one quoted argument, even when a matching native MCP function is listed. "
             "Do not call the matching MCP function. Run the command directly without lookup.\n"
             + "\n".join(lines)
-            + "\nKeep other routes unchanged. Respect denials. Never replay an uncertain call."
+            + f"\n{arguments} Keep other routes unchanged. Respect denials. Never replay an uncertain call."
         )
     return (
         "## OxMCP reads\n\n"
         f'For authorized reads prefer the mounted folder `{root}` via shell. '
         f'Run a known tool directly as `"{root}/SERVER/tools/TOOL" \'JSON_OBJECT\'`. '
         f'For unknown names use `"{root}/search" --tools TERM`, then the selected tool with --help if needed. '
-        "Keep only relevant output. Use native tools for missing paths and authorized writes. "
+        f"{arguments} Keep only relevant output. Use native tools for missing paths and authorized writes. "
         "Honor denials and never repeat a request after uncertain delivery."
     )
 
