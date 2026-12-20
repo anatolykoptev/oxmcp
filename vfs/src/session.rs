@@ -1011,6 +1011,9 @@ struct Revalidation {
     // What the mounted tree shows. A server that failed at mount has none until a retry
     // installs its catalog.
     mounted: std::sync::Mutex<Option<mcp::RecordingDigest>>,
+    // Only a deferred first discovery pays its own projection before publishing through
+    // this path. Credit its permanent charges, never another reader or a scoped script.
+    initial_cost: std::sync::OnceLock<(usize, usize)>,
     template: tree::Paths,
     tools: ToolForm,
     // The servers of the mount that read this cache file, and the lock for replacing it. A stop
@@ -1032,6 +1035,7 @@ impl Revalidation {
                 connector,
                 cache,
                 mounted: std::sync::Mutex::new(mounted),
+                initial_cost: Default::default(),
                 template,
                 tools,
                 file,
@@ -1160,8 +1164,12 @@ impl tree::Reader for Revalidation {
             if self.template.mount_servers() < 2 {
                 return Ok(None);
             }
+            let (bytes, nodes) = self.initial_cost.get().copied().unwrap_or_default();
             self.template
-                .reserve_growth(cost, attempt.nodes())
+                .reserve_growth(
+                    cost.saturating_sub(bytes),
+                    attempt.nodes().saturating_sub(nodes),
+                )
                 .map(Some)
         })
     }
@@ -1699,6 +1707,7 @@ async fn rediscover(
     let connector = &retry.connector;
     let label = connector.label();
     let paths = retry.paths.for_replay();
+    let charges = paths.bytes.clone();
     let reservation = paths.reservation();
     let ledger = connector.ledger();
     let discovered = connect_server(connector, cancelled, tools, paths, ledger.clone()).await;
@@ -1729,6 +1738,11 @@ async fn rediscover(
     match vfs.install(server, tree, tools, live) {
         Ok(()) => {
             if let Some(revalidation) = &retry.revalidation {
+                if first {
+                    let _ = revalidation
+                        .initial_cost
+                        .set((charges.charged(), reservation.nodes()));
+                }
                 *revalidation.mounted.lock().unwrap() = Some(recording.digest());
                 // Shutdown waits for this attempt, so nothing stops the write part-way.
                 if let Some(credential) = credential
@@ -3850,6 +3864,15 @@ mod tests {
     // Mutation: write the recording with `settle` in `rediscover`, not `publish` -> this goes RED.
     #[tokio::test]
     async fn a_retried_server_sets_aside_the_share_of_every_server_that_reads_its_cache_file() {
+        check_shared_recording(false).await;
+    }
+
+    #[tokio::test]
+    async fn first_discovery_charges_only_the_unpaid_projection_of_its_own_reader() {
+        check_shared_recording(true).await;
+    }
+
+    async fn check_shared_recording(deferred: bool) {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("fail");
         std::fs::write(&marker, b"").unwrap();
@@ -3894,6 +3917,9 @@ mod tests {
         std::fs::remove_file(&marker).unwrap();
 
         let mut cancelled = cancelled.clone();
+        retries[0]
+            .first
+            .store(deferred, std::sync::atomic::Ordering::Relaxed);
         let attempt = rediscover(
             &retries[0],
             0,
@@ -3909,7 +3935,17 @@ mod tests {
             .paths
             .taken()
             .expect("the retried server's share");
-        assert_eq!(retries[1].paths.taken(), Some(share));
+        let sibling = retries[1]
+            .paths
+            .taken()
+            .expect("the other reader's full share");
+        if deferred {
+            assert!(share.0 < sibling.0);
+            assert_eq!(share.1, 0);
+            assert!(sibling.1 > 0);
+        } else {
+            assert_eq!(sibling, share);
+        }
         sessions.shutdown().await.unwrap();
     }
 
