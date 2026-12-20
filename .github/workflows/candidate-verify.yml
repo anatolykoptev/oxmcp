@@ -5,21 +5,156 @@ on:
 permissions:
   contents: read
 jobs:
-  oxred:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+  paired:
+    runs-on: macos-26
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b0543939310952eb181b705891f7c2b68f348ba1
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
-          go-version: stable
-          cache: false
-      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
-        with:
-          base: 5b1428c22819e4757b0d0a6d50bfba87410888bc
-          head: b0543939310952eb181b705891f7c2b68f348ba1
-          args: --agent codex
-          json-path: oxred-candidate.json
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Build the combined candidate
+        run: |
+          set -eu
+          sw_vers
+          sysctl hw.memsize machdep.cpu.brand_string
+          for build in candidate; do
+            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach b0543939310952eb181b705891f7c2b68f348ba1; fi
+            git rev-parse HEAD
+            if [ "$build" = candidate ]; then
+              git diff 5b1428c22819e4757b0d0a6d50bfba87410888bc 4ffb588e860e1e352552f7427491125c5498d578 | git apply --index
+              test "$(git write-tree)" = "3969a786b5582fdb93d4d33b6f43ef971b8bc5e9"
+              echo "Combined tree 3969a786b5582fdb93d4d33b6f43ef971b8bc5e9"
+            fi
+            cargo build --release --locked -p oxmcp -p oxmcp-tool
+            mkdir "/tmp/$build"
+            cp target/release/oxmcp target/release/oxmcp-tool "/tmp/$build"
+          done
+      - name: Check two read-only sessions, idle behavior and changed definitions
+        run: |
+          set -eu
+          python3 -u - /tmp/candidate /tmp/candidate <<'PY'
+          from contextlib import contextmanager
+          from pathlib import Path
+          import subprocess as sp, time, os, sys, json, statistics, tempfile, shutil
+          from statistics import median
+          d=Path(tempfile.mkdtemp(dir='/tmp'))
+          fixture=Path('tests/mcp_server.py').resolve()
+          py=sys.executable
+          m=d/'mnt'
+          m.mkdir()
+          cache=d/'cache'
+          cache.mkdir(mode=0o700)
+          now=time.monotonic
+          def wait(predicate,p):
+              until=now()+15
+              while not predicate():
+                  assert p.poll() is None and now()<until, list(m.iterdir())
+                  time.sleep(.003)
+          @contextmanager
+          def mounted(bin,args):
+              assert not os.path.ismount(m)
+              t=now()
+              p=sp.Popen([bin/'oxmcp','mount','--cache-dir',cache,m,*args],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE)
+              try:
+                  yield p,t
+              except:
+                  if p.poll() is not None: print(p.stderr.read().decode()[-700:])
+                  raise
+              finally:
+                  if p.poll() is None:
+                      sp.run([bin/'oxmcp','unmount',str(p.pid)],check=True,timeout=15,capture_output=True)
+                  p.wait(timeout=15)
+                  assert not os.path.ismount(m)
+          def server(name,*args):
+              return ['--server',name,'stdio://','--command',*args]
+          def stats(tag,x):
+              print(tag,'n',len(x),'p50',round(median(x),3),'p95',round(sorted(x)[(95*len(x)-1)//100],3))
+          bins=[Path(x).resolve() for x in sys.argv[1:3]]
+          good=d/'good'
+          other=d/'other'
+          healthy=server('healthy',py,fixture,'--tools-only','--request-log',good)
+          tool=m/'healthy/tools/do_stuff'
+          def run(cmd,n):
+              return sp.check_output([*cmd,json.dumps(dict(foo=n))],timeout=10)
+          bin=bins[1]
+          log=d/'dispatch'
+          starts=d/'starts'
+          changed=d/'writable'
+          args=['--idle-timeout','60','--server','safe','stdio://','--read-only-tools','--command','/bin/sh','-c','echo $$ >> "$1"; shift; exec "$@"','safe',starts,py,fixture,'--tools-only','--writable-lookup',changed,'--call-log',log]
+          path=m/'safe/tools/lookup'
+          def start():
+              return sp.Popen([path,'--session'],stdin=sp.PIPE,stdout=sp.PIPE)
+          def send(c,n):
+              c.stdin.write(json.dumps(dict(foo=n)).encode()+b'\n')
+              c.stdin.flush()
+          def check(c,n):
+              reply=json.loads(c.stdout.readline())
+              assert reply==dict(ok=True,result=dict(foo=n)),reply
+          def close(c):
+              c.stdin.close()
+              assert c.wait(timeout=7)==0
+          def memory(owner,clients,tag):
+              rows=[list(map(int,s.split())) for s in sp.check_output(['ps','-axo','pid=,ppid=,rss='],text=True).splitlines() if s.strip()]
+              seen={owner.pid,*(c.pid for c in clients)}
+              for _ in range(10):
+                  seen.update(pid for pid,parent,rss in rows if parent in seen)
+              kb=[rss for pid,_,rss in rows if pid in seen]
+              print('RSS snapshot KiB',tag,len(kb),sum(kb),sorted(kb))
+          def alive(pid):
+              try: os.kill(pid,0)
+              except ProcessLookupError: return False
+              return True
+          with mounted(bin,args) as (p,t):
+              wait(path.exists,p)
+              a=start()
+              send(a,1)
+              check(a,1)
+              memory(p,[a],'one caller')
+              close(a)
+          assert len(starts.read_text().splitlines())==1
+          with mounted(bin,args) as (p,t):
+              wait(path.exists,p)
+              assert len(starts.read_text().splitlines())==1
+              a,b=start(),start()
+              send(a,2)
+              send(b,3)
+              check(a,2)
+              check(b,3)
+              assert log.read_text().splitlines()==['lookup']*3
+              launched=starts.read_text().splitlines()
+              assert len(launched)==2,launched
+              pid=int(launched[-1])
+              memory(p,[a,b],'two callers')
+              print('cold attach, one new backend for two simultaneous calls OK')
+              time.sleep(75)
+              memory(p,[a,b],'after 75 seconds')
+              state=(m/'status').read_text()
+              if alive(pid):
+                  print('idle protection',state[:230])
+                  assert 'idle-blocked' in state
+              else:
+                  print('idle child gone after 75 seconds')
+              send(b,4)
+              check(b,4)
+              assert log.read_text().splitlines()==['lookup']*4
+              print('post-idle call and total backend starts',len(starts.read_text().splitlines()))
+              close(a)
+              close(b)
+          changed.touch()
+          with mounted(bin,args) as (p,t):
+              wait(path.exists,p)
+              a=start()
+              send(a,5)
+              reply=json.loads(a.stdout.readline())
+              print('stale read-only binding',str(reply)[:220])
+              assert not reply['ok'] and 'definition changed' in reply['error']
+              close(a)
+              assert log.read_text().splitlines()==['lookup']*4
+              print('zero dispatches on definition drift OK')
+          PY
