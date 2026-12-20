@@ -152,3 +152,15 @@ jobs:
           assert not path.exists()
           print('mounted routing, preservation, symlink refusal, budget and offline removal OK')
           PY
+      - name: Revert only the setup script and verify the mounted scenario detects it
+        run: |
+          set -eu
+          git restore --source=9d1f719a76e13d23109ffe4ef31c32b79e38c3fe -- scripts/oxmcp-files
+          if cargo test --locked -p oxmcp --test macos_mount -- --ignored > "$RUNNER_TEMP/revert.log" 2>&1; then
+            echo 'The old script unexpectedly passed'
+            exit 1
+          fi
+          tail -30 "$RUNNER_TEMP/revert.log"
+          grep -F 'unrecognized arguments: --adaptive' "$RUNNER_TEMP/revert.log"
+          git restore -- scripts/oxmcp-files
+          cargo test --locked -p oxmcp --test macos_mount -- --ignored
