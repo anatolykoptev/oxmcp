@@ -34,6 +34,24 @@ target/release/oxmcp unmount "$pid"
 
 Tools are the Linux Bash scripts. `oxmcp-tool` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, a command-line coding tool ran them inside its sandbox, which denied network access. The macOS NFS client reads a file only up to its reported size, so OxMCP reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. The timeouts and limits of those fetches are in [Files and sizes](#files-and-sizes). Names are case-sensitive and extended attributes are unavailable. The sections below describe the macOS design, limits and tool calls.
 
+## Keep one read-only folder across sessions
+
+Start an owner once for a trusted, stateless set of named servers. Use an absolute mount path under a private directory. For example, from a source checkout with the binaries built, run the following commands in a shell.
+
+```sh
+base=$(mktemp -d)
+folder="$base/tools"
+pid=$(target/release/oxmcp owner --idle-timeout 60 "$folder" \
+  --server docs stdio:// --read-only-tools --command python3 "$PWD/tests/mcp_server.py" --tools-only)
+printf '%s\n' "$pid" "$folder"
+```
+
+Check the exit status and keep the printed PID. The launcher returns when the OS has mounted and verified the folder. It does not wait for a first call to every tool. Each client can now run `"$folder/docs/tools/lookup" '{"foo":7}'`. For project routing, use the same path in both clients with [the project setup script](#automatic-folder-reads-in-a-project). The clients do not start a relay or another owner. Existing native registrations are independent.
+
+Use one owner only where all clients have the same account, policy, working directory and access. The mount rejects user or group sharing, unnamed servers, environment token options and servers without `--read-only-tools`. Use a credential command or a protected token file for private HTTP servers. Read-only annotations are declarations by the server. A second owner on an occupied directory fails without adopting its settings.
+
+Stop the owner with `target/release/oxmcp unmount "$pid"` and wait for the folder to detach before restarting. Closing a client leaves the mount running. Idle limits apply to managed stdio children. The owner stays up until stopped or the machine shuts down. Use the foreground `mount` command for continuous diagnostics or external supervision. A background launch reports startup errors to the caller and discards subsequent diagnostic output.
+
 ## Manage stateless local servers
 
 A client that already uses named HTTP tools can connect to OxMCP on IPv4

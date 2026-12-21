@@ -446,6 +446,107 @@ fn force_detach(path: &Path) -> Result<()> {
     eventually(Duration::from_secs(25), || Ok(!is_mounted(path)?))
 }
 
+struct DetachedOwner(u32);
+
+impl Drop for DetachedOwner {
+    fn drop(&mut self) {
+        let _ = run_command(Command::new(ADAPTER).args(["unmount", &self.0.to_string()]));
+    }
+}
+
+fn check_detached_owner(work: &Path) -> Result<()> {
+    let dir = work.join("owner");
+    fs::create_dir(&dir)?;
+    let runtime_base = dir.join("runtime");
+    fs::create_dir(&runtime_base)?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let requests = dir.join("requests");
+    let exit_marker = dir.join("exited");
+    let launch = |root: &Path, read_only: bool| {
+        let mut command = Command::new(ADAPTER);
+        command
+            .env("TMPDIR", &runtime_base)
+            .args(["owner", "--cache-dir"])
+            .arg(dir.join("cache"))
+            .arg(root)
+            .args(["--server", "fixture", "stdio://"]);
+        if read_only {
+            command.arg("--read-only-tools");
+        }
+        command
+            .args(["--command", "python3"])
+            .arg(&fixture)
+            .args(["--tools-only", "--request-log"])
+            .arg(&requests)
+            .arg("--exit-marker")
+            .arg(&exit_marker);
+        command
+    };
+
+    let unprotected = dir.join("Unprotected");
+    let rejected = run_command(&mut launch(&unprotected, false))?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(!unprotected.exists() && !is_mounted(&unprotected)?);
+    assert!(!requests.exists());
+    assert!(fs::read_dir(&runtime_base)?.next().is_none());
+
+    let root = dir.join("Shared mount");
+    let started = run_command(&mut launch(&root, true))?;
+    let text = stdout(&started)?;
+    let pid: u32 = text
+        .strip_suffix('\n')
+        .context("owner stdout has no trailing newline")?
+        .parse()
+        .with_context(|| format!("owner stdout is not a decimal PID: {text:?}"))?;
+    let owner = DetachedOwner(pid);
+    ensure!(is_mounted(&root)?, "owner returned before mounting");
+    assert_eq!(fs::read_dir(&runtime_base)?.count(), 1);
+    ensure!(root.join("fixture/tools/lookup").is_file());
+    assert!(!root.join("fixture/tools/do_stuff").exists());
+    let lookup = |value: u32| -> Result<Value> {
+        let output = run_command(
+            Command::new(root.join("fixture/tools/lookup"))
+                .current_dir(&dir)
+                .arg(format!(r#"{{"foo":{value}}}"#)),
+        )?;
+        Ok(serde_json::from_str(stdout(&output)?)?)
+    };
+    assert_eq!(lookup(1)?, json!({"foo": 1}));
+    assert_eq!(lookup(2)?, json!({"foo": 2}));
+
+    let second = run_command(&mut launch(&root, true))?;
+    assert!(!second.status.success());
+    assert!(second.stdout.is_empty());
+    assert!(is_mounted(&root)?);
+    assert_eq!(lookup(3)?, json!({"foo": 3}));
+    let methods = fs::read_to_string(&requests)?;
+    let count = |method: &str| methods.lines().filter(|line| *line == method).count();
+    assert_eq!(
+        count("server/discover") + count("initialize"),
+        1,
+        "one backend serves every caller: {methods}"
+    );
+    assert_eq!(count("tools/call"), 3);
+
+    drop(owner);
+    eventually(Duration::from_secs(15), || {
+        Ok(!root.exists() && fs::read_dir(&runtime_base)?.next().is_none())
+    })?;
+    ensure!(!is_mounted(&root)?, "NFS mount remains");
+    ensure!(exit_marker.is_file(), "fixture did not shut down");
+
+    let lost = dir.join("no PID output");
+    let failed = launch(&lost, true)
+        .stdout(File::open("/dev/null")?)
+        .output()?;
+    assert!(!failed.status.success());
+    eventually(Duration::from_secs(15), || {
+        Ok(!lost.exists() && fs::read_dir(&runtime_base)?.next().is_none())
+    })?;
+    Ok(())
+}
+
 #[test]
 fn hung_command_reports_its_name() {
     let error = command_output(
@@ -780,7 +881,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         }
         mount.wait_clean()?;
     }
-    Ok(())
+    check_detached_owner(&work)
 }
 
 #[test]

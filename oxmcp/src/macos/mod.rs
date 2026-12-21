@@ -3,6 +3,7 @@ mod calls;
 mod ids;
 mod local;
 mod nfs;
+mod owner;
 mod shared;
 mod system;
 
@@ -27,6 +28,7 @@ oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-tim
 oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] stdio:// MOUNTPOINT [OPTIONS] [TOOL FILTERS] -- PROGRAM [ARGS...]
 oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--server NAME URI ...]...
 oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] MOUNTPOINT --server NAME stdio:// [OPTIONS] [TOOL FILTERS] --command PROGRAM [ARGS...]
+oxmcp owner [OPTIONS] MOUNTPOINT --server NAME URI --read-only-tools [OPTIONS]...
 oxmcp unmount PID
 oxmcp shared NAME [--select MEMBER POINTER]... SERVER/TOOL SERVER/TOOL... -- [OPTIONS] SOCKET --server NAME URI [OPTIONS]...
 oxmcp connect SOCKET
@@ -37,7 +39,8 @@ the same bearer credential that existing clients obtain from their credential he
 
 SOCKET is an absolute path in a private directory. Use one shared process per read-only trust boundary.
 MOUNTPOINT is an empty directory owned by the current user or a new directory inside an existing directory.
-The mount runs in the foreground. Press Ctrl+C, use unmount PID, or run umount MOUNTPOINT to stop it.";
+owner starts one private background mount for named read-only servers and prints its PID when ready.
+mount runs in the foreground. Press Ctrl+C, use unmount PID, or run umount MOUNTPOINT to stop it.";
 
 fn usage() -> String {
     format!("{SYNOPSIS}\n{}", oxmcp_vfs::MOUNT_OPTIONS_HELP)
@@ -47,7 +50,7 @@ pub fn run() -> Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let help = |flag: &OsString| flag == "--help" || flag == "-h";
     if matches!(args.as_slice(), [flag] if help(flag))
-        || matches!(args.as_slice(), [op, flag] if (op == "mount" || op == "shared" || op == "local" || op == "connect") && help(flag))
+        || matches!(args.as_slice(), [op, flag] if (op == "mount" || op == "owner" || op == "shared" || op == "local" || op == "connect") && help(flag))
     {
         writeln!(io::stdout().lock(), "{}", usage())?;
         return Ok(());
@@ -57,12 +60,18 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
+    if let [op, rest @ ..] = args.as_slice()
+        && op == "owner"
+    {
+        return owner::start(rest);
+    }
     oxmcp_vfs::set_diagnostic_sink(report);
     if let [op, socket] = args.as_slice()
         && op == "connect"
     {
         return shared::connect(socket.as_ref());
     }
+    let background = args.first().is_some_and(|op| op == "__owner");
     let mut builder = if args
         .first()
         .is_some_and(|op| op == "shared" || op == "local")
@@ -71,6 +80,11 @@ pub fn run() -> Result<()> {
     } else {
         tokio::runtime::Builder::new_multi_thread()
     };
+    if background {
+        // Opening the mounted root blocks the launcher until the NFS task responds.
+        // Keep its worker separate without creating a thread for every CPU.
+        builder.worker_threads(1);
+    }
     let runtime = builder.enable_all().build()?;
     let result = runtime.block_on(async {
         match args.as_slice() {
@@ -83,10 +97,13 @@ pub fn run() -> Result<()> {
             }
             [op, rest @ ..] if op == "local" => local::run(rest).await,
             [op, rest @ ..] if op == "shared" => shared::run(rest).await,
-            [op, rest @ ..] if op == "mount" => mount(rest).await,
+            [op, rest @ ..] if op == "mount" || background => mount(rest, background).await,
             _ => bail!("{}", usage()),
         }
     });
+    if background && let Err(error) = &result {
+        owner::failed(error);
+    }
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
 }
@@ -137,8 +154,14 @@ fn mount_options(helper: std::path::PathBuf, request_timeout: Duration) -> Mount
     options
 }
 
-async fn mount(args: &[OsString]) -> Result<()> {
+async fn mount(args: &[OsString], background: bool) -> Result<()> {
     let (path, mut servers, request_timeout, share_users) = parse_mount(args)?;
+    if background {
+        ensure!(share_users.is_none(), "owner requires a private mount");
+        for server in &servers {
+            server.validate_owner()?;
+        }
+    }
     apply_default_cache_dir(&mut servers);
     let mut signals = Signals::install().context("installing signal handlers")?;
     let helper = std::env::current_exe()?
@@ -155,7 +178,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
         "{} is not executable",
         helper.display()
     );
-    let point = Mountpoint::prepare(path)?;
+    let point = Mountpoint::prepare(path, background)?;
     let runtime_dir = RuntimeDir::create()?;
     let control = runtime_dir
         .bind_control()
@@ -190,7 +213,18 @@ async fn mount(args: &[OsString]) -> Result<()> {
             return Ok(());
         };
         let result = match Adapter::new(vfs, share_users) {
-            Ok(fs) => serve(&point, &source, nfs, Arc::new(fs), &mut stop, &force_stop).await,
+            Ok(fs) => {
+                serve(
+                    &point,
+                    &source,
+                    nfs,
+                    Arc::new(fs),
+                    &mut stop,
+                    &force_stop,
+                    background,
+                )
+                .await
+            }
             Err(error) => Err(anyhow::anyhow!("building the NFS catalog: {error:?}")),
         };
         result.and(sessions.shutdown().await)
@@ -214,6 +248,7 @@ async fn serve(
     fs: Arc<Adapter>,
     stop: &mut watch::Receiver<bool>,
     force_stop: &Notify,
+    background: bool,
 ) -> Result<()> {
     let mut server = tokio::spawn(serve_nfs(listener, fs.clone()));
     let mut mounted = None;
@@ -233,12 +268,16 @@ async fn serve(
                 .context("NFS mount did not appear in the mount table")?,
         );
         point.verify_mounted_at(entry.path())?;
-        let message = format!(
-            "Mounted {} (PID {})",
-            entry.path().display(),
-            std::process::id()
-        );
-        report(format_args!("{message}"));
+        if background {
+            ensure!(!*stop.borrow(), "owner stopped during startup");
+            owner::ready().await?;
+        } else {
+            report(format_args!(
+                "Mounted {} (PID {})",
+                entry.path().display(),
+                std::process::id()
+            ));
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let active = async {
             let mut reported = false;
