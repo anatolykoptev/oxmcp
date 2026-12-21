@@ -20,7 +20,7 @@ jobs:
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
           base: 236b65a08208b60ba7d63e3d49c65db69e1621e7
-          head: 365115a318c4f387c7197784949b541273d5de0b
+          head: 76036f44377d96d47b4273913ef31af6cf16ab49
           args: --agent codex
           json-path: oxred-candidate.json
   paired:
@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 365115a318c4f387c7197784949b541273d5de0b
+          ref: 76036f44377d96d47b4273913ef31af6cf16ab49
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -42,7 +42,7 @@ jobs:
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
           for build in candidate; do
-            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 365115a318c4f387c7197784949b541273d5de0b; fi
+            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 76036f44377d96d47b4273913ef31af6cf16ab49; fi
             git rev-parse HEAD
             cargo build --release --locked -p oxmcp -p oxmcp-tool
             mkdir "/tmp/$build"
