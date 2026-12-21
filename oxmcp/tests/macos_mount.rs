@@ -522,7 +522,11 @@ fn check_detached_owner(work: &Path) -> Result<()> {
     assert_eq!(lookup(3)?, json!({"foo": 3}));
     let methods = fs::read_to_string(&requests)?;
     let count = |method: &str| methods.lines().filter(|line| *line == method).count();
-    assert_eq!(count("initialize"), 1, "one backend serves every caller");
+    assert_eq!(
+        count("server/discover") + count("initialize"),
+        1,
+        "one backend serves every caller: {methods}"
+    );
     assert_eq!(count("tools/call"), 3);
 
     drop(owner);
