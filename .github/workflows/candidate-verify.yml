@@ -119,7 +119,7 @@ jobs:
           def stop(pid,path):
               sp.run([exe,'unmount',str(pid)],timeout=15,check=True)
               until=now()+20
-              while os.path.ismount(path):
+              while os.path.ismount(path) or sp.run(['ps','-p',str(pid)],stdout=sp.DEVNULL).returncode==0:
                   assert now()<until
                   time.sleep(.025)
           def read(path,n):
@@ -181,6 +181,17 @@ jobs:
               wait(lambda: (m/'demo/tools/lookup').is_file(),fresh)
               read(m,3)
               stats('foreground warm read ms',[read(m,n) for n in range(100)])
+              control=d/'control'
+              side,_=start(control,'control')
+              try:
+                  read(control,4)
+                  values=[[],[]]
+                  for i in range(100):
+                      for arm in [i%2,1-i%2]:
+                          values[arm].append(read([m,control][arm],i))
+                  stats('paired foreground ms',values[0])
+                  stats('paired owner ms',values[1])
+              finally:stop(side,control)
               print('foreground plus backend processes and MiB',tree(fresh.pid))
           pid,_=start(m,'idle','2')
           try:
