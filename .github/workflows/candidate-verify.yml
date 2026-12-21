@@ -19,8 +19,8 @@ jobs:
           cache: false
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
-          base: 9d1f719a76e13d23109ffe4ef31c32b79e38c3fe
-          head: 236b65a08208b60ba7d63e3d49c65db69e1621e7
+          base: 236b65a08208b60ba7d63e3d49c65db69e1621e7
+          head: 365115a318c4f387c7197784949b541273d5de0b
           args: --agent codex
           json-path: oxred-candidate.json
   paired:
@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 236b65a08208b60ba7d63e3d49c65db69e1621e7
+          ref: 365115a318c4f387c7197784949b541273d5de0b
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -42,13 +42,22 @@ jobs:
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
           for build in candidate; do
-            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 236b65a08208b60ba7d63e3d49c65db69e1621e7; fi
+            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 365115a318c4f387c7197784949b541273d5de0b; fi
             git rev-parse HEAD
             cargo build --release --locked -p oxmcp -p oxmcp-tool
             mkdir "/tmp/$build"
             cp target/release/oxmcp target/release/oxmcp-tool "/tmp/$build"
           done
-      - name: Check project instructions on a real mount
+          cd /tmp/candidate
+          shasum -a 256 oxmcp oxmcp-tool > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-owner
+          path: /tmp/candidate
+          retention-days: 3
+          if-no-files-found: error
+      - name: Measure owner reuse on real NFS
         run: |
           set -eu
           python3 -u - /tmp/candidate /tmp/candidate <<'PY'
@@ -95,72 +104,85 @@ jobs:
           tool=m/'healthy/tools/do_stuff'
           def run(cmd,n):
               return sp.check_output([*cmd,json.dumps(dict(foo=n))],timeout=10)
-          setup=Path('scripts/oxmcp-files').resolve()
-          assert not sp.check_output(['git','ls-tree','--name-only','5b1428c22819e4757b0d0a6d50bfba87410888bc','scripts/oxmcp-files'])
-          def check(client,opt,positive=True):
-              r=sp.run([setup,client,*opt],cwd=project,capture_output=True,timeout=8)
-              assert (r.returncode==0)==positive,(client,opt,r.stderr)
-          project=d/'work'
-          project.mkdir()
-          args=['--server','demo','stdio://','--command',py,fixture,'--tools-only']
-          with mounted(bins[1],args) as (p,t):
-              wait(lambda:(m/'demo/tools/do_stuff').exists(),p)
-              for client,path in [('codex',project/'AGENTS.md'),('claude',project/'.claude/rules/oxmcp.md')]:
-                  install=['--mount',m,'--apply']
-                  remove=['--remove','--apply']
-                  check(client,install)
-                  before=path.read_bytes()
-                  assert str(m).encode() in before
-                  check(client,install)
-                  assert path.read_bytes()==before
-                  check(client,install+['--read','demo/do_stuff'],False)
-                  assert path.read_bytes()==before
-                  check(client,install+['--read','demo/lookup'])
-                  pinned=path.read_text()
-                  assert str(m/'demo/tools/lookup') in pinned and 'demo/do_stuff' not in pinned
-                  check(client,install+['--read','demo/lookup'])
-                  assert path.read_text()==pinned
-                  adaptive=install+['--adaptive','--read','demo/lookup','--large-read','demo/fail']
-                  check(client,adaptive)
-                  policy=path.read_text()
-                  assert 'native MCP' in policy and 'demo/fail [large]' in policy and '--spill=false' in policy
-                  check(client,adaptive+['--large-read','demo/do_stuff'],False)
-                  assert path.read_text()==policy
-                  check(client,remove)
-                  assert not path.exists()
-                  untouched=project/'untouched'
-                  untouched.write_text('other data')
-                  path.symlink_to(untouched)
-                  check(client,install,False)
-                  assert untouched.read_text()=='other data'
-                  path.unlink()
-              for text in (b'',b'Guide',b'Guide\n',b'Guide\r\n\r\n'):
-                  path=project/'AGENTS.md'
-                  path.write_bytes(text)
-                  check('codex',install)
-                  check('codex',remove)
-                  assert path.read_bytes()==text
-              path.write_bytes(b'a'*32767)
-              check('codex',install,False)
-              assert path.read_bytes()==b'a'*32767
-              path.unlink()
-              check('codex',install)
-              assert json.loads(sp.check_output([m/'demo/tools/do_stuff','{"foo":8}']))=={'foo':8}
-              raw=sp.check_output([m/'demo/tools/lookup','--spill=false','{"foo":8}'])
-              assert json.loads(raw)['foo']==8
-          check('codex',remove)
-          assert not path.exists()
-          print('mounted routing, preservation, symlink refusal, budget and offline removal OK')
+          from concurrent.futures import ThreadPoolExecutor
+          exe=bins[1]/'oxmcp'
+          log=d/'requests'
+          def args(path,tag='shared',idle='60'):
+              return ['--cache-dir',d/('cache-'+tag),'--idle-timeout',idle,path,'--server','demo','stdio://','--read-only-tools','--command',py,fixture,'--tools-only','--request-log',log]
+          def start(path,tag='shared',idle='60'):
+              t=now()
+              result=sp.run([exe,'owner',*args(path,tag,idle)],capture_output=True,timeout=25)
+              assert not result.returncode,result.stderr
+              pid=int(result.stdout)
+              assert os.path.ismount(path)
+              return pid,1000*(now()-t)
+          def stop(pid,path):
+              sp.run([exe,'unmount',str(pid)],timeout=15,check=True)
+              until=now()+20
+              while os.path.ismount(path):
+                  assert now()<until
+                  time.sleep(.025)
+          def read(path,n):
+              t=now()
+              out=run([path/'demo/tools/lookup'],n)
+              assert json.loads(out)=={'foo':n},out[:100]
+              return 1000*(now()-t)
+          def tree(*roots):
+              ids=set(roots)
+              table=[tuple(map(int,r.split())) for r in sp.check_output(['ps','-axo','pid=,ppid=,rss='],text=True).splitlines()]
+              while True:
+                  old=len(ids)
+                  ids.update(p for p,pp,r in table if pp in ids)
+                  if old==len(ids):break
+              return len(ids),round(sum(r for p,_,r in table if p in ids)/1024,2)
+          with ThreadPoolExecutor(2) as pool:
+              attempts=list(pool.map(lambda _: sp.run([exe,'owner',*args(m)],capture_output=True,timeout=20),range(2)))
+              owners=[int(r.stdout) for r in attempts if r.returncode==0]
+              print('simultaneous starts',len(owners),[r.stderr[:260] for r in attempts])
+              assert len(owners)==1
+              pid=owners[0]
+              try:
+                  print('two simultaneous clients ms',list(pool.map(lambda n:read(m,n),range(2))))
+                  assert log.read_text().splitlines().count('initialize')==1
+                  print('one owner plus backend processes and MiB',tree(pid))
+                  second=d/'separate'
+                  other,_=start(second,'separate')
+                  try:
+                      read(second,8)
+                      print('two owners plus backends processes and MiB',tree(pid,other))
+                      assert log.read_text().splitlines().count('initialize')==2
+                  finally:stop(other,second)
+                  stats('shared warm read ms',[read(m,n) for n in range(100)])
+              finally:stop(pid,m)
+          abandoned=d/'abandoned'
+          with open(os.devnull,'rb') as bad:
+              lost=sp.run([exe,'owner',*args(abandoned,'lost')],stdout=bad,stderr=sp.PIPE,timeout=25)
+              assert lost.returncode!=0
+          time.sleep(2)
+          assert not os.path.ismount(abandoned)
+          print('lost PID output cleanup OK')
+          dur=[]; cold=[]; warm=[]
+          for n in range(30):
+              path=d/('owner'+str(n))
+              pid,elapsed=start(path,'cold'+str(n))
+              try:
+                  dur.append(elapsed)
+                  cold.append(elapsed+read(path,n))
+                  warm.append(read(path,n+1))
+              finally:stop(pid,path)
+          stats('owner startup ms',dur)
+          stats('first call including owner startup ms',cold)
+          stats('additional client call ms',warm)
+          pid,_=start(m,'idle','2')
+          try:
+              read(m,4)
+              before=tree(pid)
+              until=now()+17
+              while tree(pid)[0]>1 and now()<until:time.sleep(.4)
+              after=tree(pid)
+              print('idle processes and MiB',before,after)
+              assert before[0]>1 and after[0]==1
+              read(m,5)
+              assert tree(pid)[0]>1
+          finally:stop(pid,m)
           PY
-      - name: Revert only the setup script and verify the mounted scenario detects it
-        run: |
-          set -eu
-          git restore --source=9d1f719a76e13d23109ffe4ef31c32b79e38c3fe -- scripts/oxmcp-files
-          if cargo test --locked -p oxmcp --test macos_mount -- --ignored > "$RUNNER_TEMP/revert.log" 2>&1; then
-            echo 'The old script unexpectedly passed'
-            exit 1
-          fi
-          tail -30 "$RUNNER_TEMP/revert.log"
-          grep -F 'unrecognized arguments: --adaptive' "$RUNNER_TEMP/revert.log"
-          git restore -- scripts/oxmcp-files
-          cargo test --locked -p oxmcp --test macos_mount -- --ignored
