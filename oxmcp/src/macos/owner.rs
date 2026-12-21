@@ -44,9 +44,10 @@ pub(super) fn start(args: &[OsString]) -> Result<()> {
         );
     }
 
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{}", child.id())?;
-    stdout.flush()?;
+    // Rust's standard output wrapper can treat a bad descriptor as a sink.
+    // Confirm an actual write before committing ownership to the caller.
+    let mut output = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    output.write_all(format!("{}\n", child.id()).as_bytes())?;
     channel
         .write_all(&[ACK])
         .context("confirming the owner PID")

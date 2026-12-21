@@ -462,7 +462,7 @@ fn check_detached_owner(work: &Path) -> Result<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
     let requests = dir.join("requests");
     let exit_marker = dir.join("exited");
-    let start = |root: &Path, read_only: bool| -> Result<Output> {
+    let launch = |root: &Path, read_only: bool| {
         let mut command = Command::new(ADAPTER);
         command
             .env("TMPDIR", &runtime_base)
@@ -480,11 +480,11 @@ fn check_detached_owner(work: &Path) -> Result<()> {
             .arg(&requests)
             .arg("--exit-marker")
             .arg(&exit_marker);
-        run_command(&mut command)
+        command
     };
 
     let unprotected = dir.join("Unprotected");
-    let rejected = start(&unprotected, false)?;
+    let rejected = run_command(&mut launch(&unprotected, false))?;
     assert!(!rejected.status.success());
     assert!(rejected.stdout.is_empty());
     assert!(!unprotected.exists() && !is_mounted(&unprotected)?);
@@ -492,7 +492,7 @@ fn check_detached_owner(work: &Path) -> Result<()> {
     assert!(fs::read_dir(&runtime_base)?.next().is_none());
 
     let root = dir.join("Shared mount");
-    let started = start(&root, true)?;
+    let started = run_command(&mut launch(&root, true))?;
     let text = stdout(&started)?;
     let pid: u32 = text
         .strip_suffix('\n')
@@ -515,7 +515,7 @@ fn check_detached_owner(work: &Path) -> Result<()> {
     assert_eq!(lookup(1)?, json!({"foo": 1}));
     assert_eq!(lookup(2)?, json!({"foo": 2}));
 
-    let second = start(&root, true)?;
+    let second = run_command(&mut launch(&root, true))?;
     assert!(!second.status.success());
     assert!(second.stdout.is_empty());
     assert!(is_mounted(&root)?);
@@ -535,6 +535,15 @@ fn check_detached_owner(work: &Path) -> Result<()> {
     })?;
     ensure!(!is_mounted(&root)?, "NFS mount remains");
     ensure!(exit_marker.is_file(), "fixture did not shut down");
+
+    let lost = dir.join("no PID output");
+    let failed = launch(&lost, true)
+        .stdout(File::open("/dev/null")?)
+        .output()?;
+    assert!(!failed.status.success());
+    eventually(Duration::from_secs(15), || {
+        Ok(!lost.exists() && fs::read_dir(&runtime_base)?.next().is_none())
+    })?;
     Ok(())
 }
 
