@@ -400,6 +400,21 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
+    /// An independent owner cannot borrow a client's credentials or tool policy.
+    #[cfg(target_os = "macos")]
+    pub fn validate_owner(&self) -> Result<()> {
+        ensure!(self.name.is_some(), "owner requires named servers");
+        ensure!(
+            self.pins_tools(),
+            "owner requires --read-only-tools on every server"
+        );
+        ensure!(
+            self.token_env.is_none(),
+            "owner requires a token command or file instead of --bearer-token-env"
+        );
+        Ok(())
+    }
+
     // Both file-backed groups and shared groups admit only filtered read-only tools.
     pub(crate) fn pins_tools(&self) -> bool {
         cfg!(target_os = "macos") && self.tool_filter.read_only
