@@ -72,15 +72,19 @@ pub fn run() -> Result<()> {
         return shared::connect(socket.as_ref());
     }
     let background = args.first().is_some_and(|op| op == "__owner");
-    let mut builder = if background
-        || args
-            .first()
-            .is_some_and(|op| op == "shared" || op == "local")
+    let mut builder = if args
+        .first()
+        .is_some_and(|op| op == "shared" || op == "local")
     {
         tokio::runtime::Builder::new_current_thread()
     } else {
         tokio::runtime::Builder::new_multi_thread()
     };
+    if background {
+        // Opening the mounted root blocks the launcher until the NFS task responds.
+        // Keep its worker separate without creating a thread for every CPU.
+        builder.worker_threads(1);
+    }
     let runtime = builder.enable_all().build()?;
     let result = runtime.block_on(async {
         match args.as_slice() {
