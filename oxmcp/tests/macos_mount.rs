@@ -504,11 +504,11 @@ fn check_detached_owner(work: &Path) -> Result<()> {
     assert_eq!(fs::read_dir(&runtime_base)?.count(), 1);
     ensure!(root.join("fixture/tools/lookup").is_file());
     assert!(!root.join("fixture/tools/do_stuff").exists());
-    let lookup = |foo: u32| -> Result<Value> {
+    let lookup = |value: u32| -> Result<Value> {
         let output = run_command(
             Command::new(root.join("fixture/tools/lookup"))
                 .current_dir(&dir)
-                .arg(format!(r#"{{"foo":{foo}}}"#)),
+                .arg(format!(r#"{{"foo":{value}}}"#)),
         )?;
         Ok(serde_json::from_str(stdout(&output)?)?)
     };
