@@ -44,32 +44,39 @@ impl Access {
 }
 
 /// Starts retrying a failed server. The first retry is on the schedule before this returns, so
-/// `status` shows it from the start.
+/// `status` shows it from the start. With `immediate` the first attempt is the server's first
+/// discovery: it runs at once, and only a failure of it starts the schedule.
 pub(crate) fn spawn<L: Link>(
     tasks: &mut JoinSet<()>,
     supervisor: Arc<Supervisor<L>>,
     access: Arc<Access>,
     cancelled: watch::Receiver<()>,
+    immediate: bool,
     attempt: impl FnMut() -> BoxFuture<'static, Attempt> + Send + 'static,
 ) {
-    supervisor.schedule_retry(SystemTime::now() + FIRST_DELAY);
-    tasks.spawn(async move { run(&supervisor, &access, cancelled, attempt).await });
+    if !immediate {
+        supervisor.schedule_retry(SystemTime::now() + FIRST_DELAY);
+    }
+    tasks.spawn(async move { run(&supervisor, &access, cancelled, immediate, attempt).await });
 }
 
 async fn run<L: Link>(
     supervisor: &Supervisor<L>,
     access: &Access,
     mut cancelled: watch::Receiver<()>,
+    mut immediate: bool,
     mut attempt: impl FnMut() -> BoxFuture<'static, Attempt>,
 ) {
     let mut delay = FIRST_DELAY;
     loop {
-        let due = Instant::now() + delay;
-        tokio::select! {
-            biased;
-            _ = cancelled.changed() => return,
-            () = access.wake.notified() => {}
-            () = tokio::time::sleep_until(due) => {}
+        if !immediate {
+            let due = Instant::now() + delay;
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => return,
+                () = access.wake.notified() => {}
+                () = tokio::time::sleep_until(due) => {}
+            }
         }
         if !supervisor.begin_retry() {
             return;
@@ -78,7 +85,9 @@ async fn run<L: Link>(
             Attempt::Done | Attempt::Cancelled => return,
             Attempt::Failed(detail) => {
                 supervisor.retry_failed(detail);
-                delay = (delay * 2).min(LAST_DELAY);
+                if !std::mem::take(&mut immediate) {
+                    delay = (delay * 2).min(LAST_DELAY);
+                }
                 supervisor.schedule_retry(SystemTime::now() + delay);
             }
         }
@@ -113,6 +122,10 @@ mod tests {
     }
 
     fn retrying(outcomes: Vec<Attempt>) -> Retrying {
+        retrying_from(outcomes, false)
+    }
+
+    fn retrying_from(outcomes: Vec<Attempt>, immediate: bool) -> Retrying {
         let supervisor = Supervisor::new(
             Arc::new(|| Box::pin(async { Err(StartFailure::new("not used".to_string())) })),
             Err("refused".to_string()),
@@ -129,6 +142,7 @@ mod tests {
             Arc::clone(&supervisor),
             Arc::clone(&access),
             cancelled,
+            immediate,
             move || {
                 counter.fetch_add(1, Ordering::Relaxed);
                 let outcome = outcomes.next().expect("no scripted outcome left");
@@ -185,6 +199,23 @@ mod tests {
             tokio::time::advance(Duration::from_secs(1)).await;
         }
         retrying.tasks.join_next().await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_discovery_runs_at_once_and_its_failure_waits_the_first_delay() {
+        let mut retrying = retrying_from(vec![Attempt::Failed("down".into()), Attempt::Done], true);
+        while retrying.calls() < 1 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(
+            retrying.supervisor.snapshot().failure.as_deref(),
+            Some("down")
+        );
+        assert_eq!(retrying.seconds_to_next_retry(), 1);
+        tokio::time::advance(FIRST_DELAY).await;
+        retrying.tasks.join_next().await.unwrap().unwrap();
+        assert_eq!(retrying.calls(), 2);
     }
 
     #[tokio::test(start_paused = true)]

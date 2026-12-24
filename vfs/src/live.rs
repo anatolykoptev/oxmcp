@@ -34,13 +34,32 @@ impl View {
         self.modified
     }
 
-    /// The next generation, with a failed server's discovered catalog below its directory.
-    pub(crate) fn grafted(&self, server: usize, source: Tree, tools: &ToolForm) -> Result<Self> {
-        Ok(Self {
-            tree: self.tree.graft(server, source, tools)?,
+    /// The next generation, with a failed server's discovered catalog below its directory. With
+    /// no `tools` the merged namespaces and `search` are left out until `aliased`.
+    pub(crate) fn grafted(
+        &self,
+        server: usize,
+        source: Tree,
+        tools: Option<&ToolForm>,
+    ) -> Result<Self> {
+        let tree = match tools {
+            Some(tools) => self.tree.graft(server, source, tools)?,
+            None => self.tree.graft_qualified(server, source)?,
+        };
+        Ok(self.next(tree))
+    }
+
+    /// The next generation, with the merged namespaces and `search` of a complete merge.
+    pub(crate) fn aliased(&self, tools: &ToolForm) -> Result<Self> {
+        Ok(self.next(self.tree.aliased(tools)?))
+    }
+
+    fn next(&self, tree: Tree) -> Self {
+        Self {
+            tree,
             number: self.number + 1,
             modified: SystemTime::now().max(self.modified + Duration::from_nanos(1)),
-        })
+        }
     }
 
     /// The directory inode of a server: the mount root unless the mount merges several servers.
