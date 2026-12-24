@@ -339,7 +339,9 @@ npm puts only `oxmcp` on `PATH`. For a global npm install, use `"$(npm root -g)/
 
 Send one JSON object per line on stdin. Read one JSON line from stdout per request, in order. The helper flushes each reply before reading the next request. A successful reply has `ok` set to `true` and a `result` value. A failed request has `ok` set to `false` and an `error` string. Check each reply even when the process exits successfully. An invalid request leaves the session available for the next line.
 
-The client owns the pipe. The first successful open pins the tool for this session. Start another session to switch tools after a remount. Close stdin to finish. Each call still goes through the mount and its access policy. An idle server can stop between requests and restart on demand. Large results use the same private temporary files as single calls. Use [result search](../README.md#search-a-saved-result) to inspect those files.
+The client owns the pipe. The first successful open pins the tool for this session. Start another session to switch tools after a remount. Close stdin to finish. Each call still goes through the mount and its access policy. An idle server can stop between requests and restart on demand. By default, large results use the same private temporary files as single calls. Use [result search](../README.md#search-a-saved-result) to inspect those files.
+
+For a client that filters large replies locally, run `oxmcp-tool session TOOL_PATH --spill=false`. This keeps replies inline for the entire session. Read each response before sending more work. Allow room for a full JSON line including escaped text. A client that forwards the entire line to a model can consume considerably more context.
 
 ### Limits
 
