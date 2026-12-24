@@ -51,7 +51,6 @@ jobs:
       - name: Check existing macOS tests on NFS
         run: make preflight
       - name: Compare loaded and on-demand stdio catalogs
-        if: success() || failure()
         run: |
           set -eu
           ulimit -n 4096
@@ -64,8 +63,13 @@ jobs:
           import json, subprocess as sp, os, sys, time, statistics as st, tempfile, psutil, tiktoken
           enc=tiktoken.get_encoding("o200k_base")
           tokens=lambda s:len(enc.encode(s))
-          fixture=Path("tests/mcp_server.py").resolve()
+          source=Path("tests/mcp_server.py").read_text()
           root=Path(tempfile.mkdtemp(dir="/tmp")).resolve()
+          fixture=root/"server.py"
+          field='{"type": "text", "text": text}'
+          start=source.index('    if method == "tools/call":')
+          assert field in source[start:]
+          fixture.write_text(source[:start]+source[start:].replace(field,'{"type": "text", "text": json.dumps(dict(arguments,fixture=text))}',1))
           clock=time.perf_counter
           ms=lambda t:round(1000*(clock()-t),3)
           def memory():
@@ -140,6 +144,7 @@ jobs:
                   first,repeat=measure(request)
                   first=round(first+launch_ms,3)
                   active=memory()
+                  if warm:assert idle[0]==1 and active[0]==3,(idle,active)
                   def single(j):
                       return json.loads(sp.check_output([tool,"--foo",str(j)],text=True))
                   once=measure(single)
@@ -158,12 +163,16 @@ jobs:
           log.write_text("".join(f"{i:05} worker=queue{i%7} event="+("ZEPHYRFAIL retry_key=amber623 status=503" if i==1841 else (f"upstream timeout ticket=ALPHA{i} status=504" if i in (112,708,1361,1973) else "completed status=200"))+f" elapsed_ms={i%127}\n" for i in range(2000)))
           for mode in [[],["--literal"],["--bm25"]]:
               results=[sp.check_output(["oxmcp","result-search",*mode,log,*q],text=True) for q in [["ZEPHYRFAIL"],["upstream","timeout"]]]
-              print("SEARCH",mode,sum(tokens(x) for x in results),sum(s in "".join(results) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
+              hits=sum(s in "".join(results) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"])
+              print("SEARCH",mode,sum(tokens(x) for x in results),hits)
+              if not mode:assert hits==5
           for count in [10,50,100]:
               names=[f"s{i:03}" for i in range(count)]
               def cli(j):
                   result=sp.check_output(["mcp2cli","--mcp-stdio"," ".join(command(names[0])),"lookup","--foo",str(j)],text=True)
-                  return json.loads(result)
+                  value=json.loads(result)
+                  if isinstance(value,str):value=json.loads(value)
+                  return value
               for n in range(3):
                   home=root/f"run{count}_{n}"
                   home.mkdir()
@@ -171,8 +180,5 @@ jobs:
                   print("LAZY",count,n,direct(names[:1]))
                   mounted(names,home,False)
                   mounted(names,home,True)
-              try:
-                  print("CLI",count,measure(cli))
-              except Exception as error:
-                  print("CLI unavailable",count,repr(error)[:250])
+              print("CLI",count,measure(cli))
           PY
