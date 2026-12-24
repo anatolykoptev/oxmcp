@@ -32,6 +32,9 @@ pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
 const IDLE_FLAG: &str = "--idle-timeout";
+const RELEASE_FLAG: &str = "--release-after-discovery";
+/// How many cold discoveries of releasing servers run at once.
+const RELEASING_DISCOVERIES: usize = 8;
 const TIMEOUT_FLAG: &str = "--request-timeout";
 /// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.5.0.
 const TIMEOUT_ALIAS: &str = "--tool-timeout";
@@ -125,6 +128,7 @@ pub struct Server {
     request_timeout: Option<Duration>,
     // Zero is an explicit "never", which a named server can use to override the mount default.
     idle_timeout: Option<Duration>,
+    release_after_discovery: bool,
     token_command: Option<PathBuf>,
     #[cfg(unix)]
     token_file: Option<crate::token::TokenFile>,
@@ -153,6 +157,7 @@ impl Server {
             token_env: None,
             request_timeout: None,
             idle_timeout: None,
+            release_after_discovery: false,
             token_command: None,
             #[cfg(unix)]
             token_file: None,
@@ -427,6 +432,13 @@ impl Server {
             .filter(|idle| !idle.is_zero() && self.uri == "stdio://")
     }
 
+    /// Whether the mount stops this server after its first discovery. The idle stop is what
+    /// gives a stdio server a process group of its own on every Unix, so a server without one
+    /// is never released.
+    fn releases_after_discovery(&self) -> bool {
+        self.release_after_discovery && self.idle_timeout().is_some()
+    }
+
     fn default_idle_timeout(&mut self, idle: Option<Duration>) {
         self.idle_timeout = self.idle_timeout.or(idle);
     }
@@ -635,6 +647,7 @@ fn timeouts_before_server(mut options: &[OsString]) -> bool {
 struct LeadingOptions {
     timeout: Option<Duration>,
     idle: Option<Duration>,
+    release: bool,
     policy: Option<PathBuf>,
     policy_timeout: Option<Duration>,
     cache_dir: Option<PathBuf>,
@@ -647,6 +660,7 @@ fn leading_options<'a>(
 ) -> Result<(&'a [OsString], LeadingOptions)> {
     let mut timeout = None;
     let mut idle = None;
+    let mut release = false;
     let mut policy = None;
     let mut policy_timeout = None;
     let mut cache_dir = None;
@@ -662,6 +676,11 @@ fn leading_options<'a>(
             }
             [flag, ..] if flag == IDLE_FLAG => {
                 args = take_idle_timeout(args, &mut idle)?;
+            }
+            [flag, tail @ ..] if flag == RELEASE_FLAG => {
+                ensure!(!release, "duplicate {RELEASE_FLAG}");
+                release = true;
+                args = tail;
             }
             [flag, ..] if flag == "--policy-command" => {
                 ensure!(policy.is_none(), "duplicate --policy-command");
@@ -725,6 +744,7 @@ fn leading_options<'a>(
         LeadingOptions {
             timeout,
             idle,
+            release,
             policy,
             policy_timeout,
             cache_dir,
@@ -754,6 +774,7 @@ fn parse_mount_options<'a>(
         LeadingOptions {
             mut timeout,
             mut idle,
+            release,
             policy,
             policy_timeout,
             cache_dir,
@@ -817,6 +838,7 @@ fn parse_mount_options<'a>(
         servers[0].policy_command = policy;
         for server in &mut servers {
             server.cache_dir = cache_dir.clone();
+            server.release_after_discovery = release;
             server.default_idle_timeout(idle);
         }
         return Ok((
@@ -832,6 +854,7 @@ fn parse_mount_options<'a>(
     let mut server = Server::parse(None, first, options, &mut timeout, &mut idle, deprecated)?;
     server.policy_command = policy;
     server.cache_dir = cache_dir;
+    server.release_after_discovery = release;
     server.default_idle_timeout(idle);
     Ok((
         Path::new(mount),
@@ -1491,15 +1514,23 @@ async fn start_server(
     let discovered = connect_server(&connector, &mut cancelled, tools, paths, ledger.clone()).await;
     let (tree, initial, mounted) = match discovered {
         Ok((tree, connected, recording)) => {
-            if let Some(cache) = &cache {
-                settle(cache, &label, ledger.as_deref(), Some(&recording));
-            }
+            let stored = cache
+                .as_ref()
+                .is_some_and(|cache| settle(cache, &label, ledger.as_deref(), Some(&recording)));
             let mounted = recording.digest();
-            (
-                tree,
-                Ok(Some(Live::new(label, connected, None, None))),
-                Some(mounted),
-            )
+            // The stored catalog is what a restart revalidates against, as after a cached mount.
+            let release = stored
+                && connector.server.releases_after_discovery()
+                && connected.guard.held().is_none();
+            let live = if release {
+                if let Err(error) = connected.session.cancel().await {
+                    report(format_args!("closing {label}: {error:#}"));
+                }
+                None
+            } else {
+                Some(Live::new(label, connected, None, None))
+            };
+            (tree, Ok(live), Some(mounted))
         }
         Err(error) => {
             if let Some(cache) = &cache {
@@ -1568,15 +1599,20 @@ fn settle(
     label: &str,
     ledger: Option<&credential::Ledger>,
     recording: Option<&mcp::Recording>,
-) {
-    if let Some(credential) = bind(cache, label, ledger, recording.is_some())
-        && let Some(recording) = recording
-        && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, credential, recording)
-    {
+) -> bool {
+    let Some(credential) = bind(cache, label, ledger, recording.is_some()) else {
+        return false;
+    };
+    let Some(recording) = recording else {
+        return false;
+    };
+    if let Err(error) = catalog_cache::store(&cache.dir, &cache.key, credential, recording) {
         report(format_args!(
             "catalog cache: could not store the recording for {label}: {error:#}"
         ));
+        return false;
     }
+    true
 }
 
 /// What the background retry of a failed server's discovery needs. The paths collector is a
@@ -1821,11 +1857,27 @@ pub(crate) async fn start_servers(
     let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
+    let slots = servers
+        .iter()
+        .any(Server::releases_after_discovery)
+        .then(|| Arc::new(tokio::sync::Semaphore::new(RELEASING_DISCOVERIES)));
     for (index, (server, paths)) in servers.into_iter().zip(paths).enumerate() {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
         let tools = tools.clone();
+        let slots = slots.clone().filter(|_| server.releases_after_discovery());
         pending.spawn(async move {
+            // Held until the server is released. A cancelled mount drains the queue fast: a
+            // discovery that starts after the cancel stops before it spawns a process.
+            let _slot = match slots {
+                Some(slots) => Some(
+                    slots
+                        .acquire_owned()
+                        .await
+                        .expect("the semaphore is never closed"),
+                ),
+                None => None,
+            };
             (
                 index,
                 start_server(server, token_envs, cancelled, &tools, paths).await,
@@ -2825,6 +2877,7 @@ mod tests {
     #[test]
     fn idle_timeout_defaults_every_stdio_server_and_a_named_one_overrides_it() {
         let args = [
+            "--release-after-discovery",
             "--idle-timeout",
             "600",
             "/mount",
@@ -2865,6 +2918,27 @@ mod tests {
             ]
         );
         assert_eq!(servers[0].command, ["program", "--idle-timeout", "9"]);
+        // Only a stdio server with an idle stop is released; the option is not a server's own.
+        assert_eq!(
+            servers
+                .iter()
+                .map(Server::releases_after_discovery)
+                .collect::<Vec<_>>(),
+            [true, false, true, false]
+        );
+        let duplicate = [
+            "--release-after-discovery",
+            "--release-after-discovery",
+            "stdio://",
+            "/mount",
+            "--",
+            "program",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            parse_mount(&duplicate).err().unwrap().to_string(),
+            "duplicate --release-after-discovery"
+        );
     }
 
     #[test]

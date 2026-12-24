@@ -91,6 +91,11 @@ resource read for that long (at most 86400); the next call starts it again. 0 or
 running. Within a named server's options it overrides the mount default for that server. HTTP servers
 are never stopped. On macOS a server whose process group runs an application is not stopped, and
 its status row says idle-blocked.
+--release-after-discovery (before the mount arguments) stops each stdio server right after its
+first discovery has stored the catalog, so a cold mount does not keep every server in memory, and
+runs at most 8 such discoveries at a time. The server starts again on its first tool call or
+resource read and checks its catalog then. It applies only to a server that has a catalog cache,
+a nonzero --idle-timeout and no idle block; any other server keeps running as before.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
 On macOS, repeat --share-user USER (local name or uid) or --share-group GROUP
@@ -2595,15 +2600,20 @@ mod tests {
             " --exit-marker {} --spawn-child /bin/sleep 600",
             exited.display()
         );
-        let mut args: Vec<std::ffi::OsString> = ["--idle-timeout", "0"].map(Into::into).into();
+        let mut args: Vec<std::ffi::OsString> =
+            ["--release-after-discovery", "--idle-timeout", "0"]
+                .map(Into::into)
+                .into();
         args.extend(cached_fixture_args(
             dir.path(),
             &dir.path().join("fail"),
             &extra,
         ));
 
-        let (_vfs, sessions) = mount(&args).await;
+        let (vfs, sessions) = mount(&args).await;
         let pid = child_pid(&exited);
+        // A zero idle time keeps the server out of its own process group, so it is not released.
+        assert_eq!(status_fields(&vfs).await[1], "ready");
         sessions.shutdown().await.unwrap();
 
         assert!(running(pid));
@@ -2636,6 +2646,59 @@ mod tests {
         assert!(running(second));
         sessions.shutdown().await.unwrap();
         gone(second).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_released_server_starts_on_the_first_call_and_revalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let extra = format!(
+            " --exit-marker {} --spawn-child /bin/sleep 600",
+            exited.display()
+        );
+        let mut args: Vec<std::ffi::OsString> =
+            ["--release-after-discovery", "--idle-timeout", "600"]
+                .map(Into::into)
+                .into();
+        args.extend(cached_fixture_args(
+            dir.path(),
+            &dir.path().join("fail"),
+            &extra,
+        ));
+
+        let (vfs, sessions) = mount(&args).await;
+        let first = child_pid(&exited);
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert!(exited.exists());
+        gone(first).await;
+
+        let output = call_do_stuff(&vfs).await;
+        assert_ne!(output.status, ToolStatus::Error);
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        let second = child_pid(&exited);
+        assert_ne!(first, second);
+        assert!(running(second));
+        revalidated(&vfs).await;
+        assert_eq!(status_fields(&vfs).await[3], "");
+        sessions.shutdown().await.unwrap();
+        gone(second).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unwritable_cache_keeps_the_discovered_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("not-a-directory");
+        std::fs::write(&cache, b"occupied").unwrap();
+        let mut args: Vec<std::ffi::OsString> =
+            ["--release-after-discovery", "--idle-timeout", "600"]
+                .map(Into::into)
+                .into();
+        args.extend(cached_fixture_args(&cache, &dir.path().join("fail"), ""));
+        let (vfs, sessions) = mount(&args).await;
+        assert_eq!(status_fields(&vfs).await[1], "ready");
+        sessions.shutdown().await.unwrap();
     }
 
     fn cache_key(uri: &str, args: &[std::ffi::OsString]) -> catalog_cache::Key {
