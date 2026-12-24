@@ -91,6 +91,9 @@ resource read for that long (at most 86400); the next call starts it again. 0 or
 running. Within a named server's options it overrides the mount default for that server. HTTP servers
 are never stopped. On macOS a server whose process group runs an application is not stopped, and
 its status row says idle-blocked.
+--progressive-start (macOS, before the mount arguments) exposes named server directories and
+status on private multi-server mounts even with an empty cache. Use SERVER/tools/TOOL as soon
+as it appears. Merged names and search wait for each server to finish discovery or fail.
 --release-after-discovery (before the mount arguments) stops each stdio server right after its
 first discovery has stored the catalog, so a cold mount does not keep every server in memory, and
 runs at most 8 such discoveries at a time. The server starts again on its first tool call or
@@ -2041,19 +2044,23 @@ mod tests {
             .collect()
     }
 
-    // Mounts `good` from its catalog cache beside `slow`, which has none and whose process
+    // Mounts `good` with or without its catalog cache beside `slow`, which has none and whose process
     // writes its PID to `dir/pid`, then waits for the marker `dir/gate` before it serves.
     #[cfg(unix)]
-    async fn mount_with_a_gated_server(dir: &std::path::Path) -> (Arc<Vfs>, Sessions) {
+    async fn mount_with_a_gated_server(dir: &std::path::Path, seed: bool) -> (Arc<Vfs>, Sessions) {
         let (cache, gate, pid) = (dir.join("cache"), dir.join("gate"), dir.join("pid"));
         std::fs::create_dir(&cache).unwrap();
         let mut args: Vec<std::ffi::OsString> =
             vec!["--cache-dir".into(), cache.into(), "/mount".into()];
         args.extend(named_fixture("good"));
         args.extend(["--fixture-name", "good"].map(std::ffi::OsString::from));
-        let (_, servers, _, _) = parse_mount(&args).unwrap();
-        let (_, seeding) = Vfs::connect(servers, retrying(), None).await.unwrap();
-        seeding.shutdown().await.unwrap();
+        if seed {
+            let (_, servers, _, _) = parse_mount(&args).unwrap();
+            let (_, seeding) = Vfs::connect(servers, retrying(), None).await.unwrap();
+            seeding.shutdown().await.unwrap();
+        } else {
+            args.insert(0, "--progressive-start".into());
+        }
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let script = r#"echo $$ > "$3"; until test -f "$1"; do sleep 0.05; done; exec python3 "$2" --modern --fixture-name slow"#;
@@ -2095,9 +2102,59 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn the_first_cold_catalog_serves_calls_while_another_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vfs, sessions) = mount_with_a_gated_server(dir.path(), false).await;
+        let mut changes = vfs.watch_view();
+        let view = tokio::time::timeout(
+            Duration::from_secs(15),
+            changes.wait_for(|view| view.number() > 0),
+        )
+        .await
+        .expect("the unblocked server must publish")
+        .unwrap()
+        .clone();
+        assert_eq!(listing(&view, ROOT), [".", "..", "good", "slow", "status"]);
+        let good = vfs.lookup(&view, ROOT, OsStr::new("good")).unwrap().ino;
+        let tools = vfs.lookup(&view, good, OsStr::new("tools")).unwrap().ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        assert_eq!(
+            call(&vfs, &view, tool).await.bytes,
+            br#"{"fixture":"good:do_stuff"}"#
+        );
+        tokio::fs::write(dir.path().join("gate"), b"go")
+            .await
+            .unwrap();
+        let merged = tokio::time::timeout(
+            Duration::from_secs(30),
+            changes.wait_for(|v| v.number() > view.number()),
+        )
+        .await
+        .expect("the second server must publish")
+        .unwrap()
+        .clone();
+        let all = vfs.lookup(&merged, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert_eq!(
+            vfs.lookup(&merged, all, OsStr::new("good:do_stuff"))
+                .unwrap()
+                .ino,
+            tool
+        );
+        assert_eq!(
+            vfs.lookup(&merged, all, OsStr::new("do_stuff")).err(),
+            Some(FsError::NotFound)
+        );
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_cached_tool_is_callable_before_another_server_finishes_discovery() {
         let dir = tempfile::tempdir().unwrap();
-        let (vfs, sessions) = mount_with_a_gated_server(dir.path()).await;
+        let (vfs, sessions) = mount_with_a_gated_server(dir.path(), true).await;
         let gate = dir.path().join("gate");
         let mut changes = vfs.watch_view();
         let view = vfs.view();
@@ -2174,7 +2231,7 @@ mod tests {
     #[tokio::test]
     async fn shutting_down_stops_a_first_discovery_that_is_still_running() {
         let dir = tempfile::tempdir().unwrap();
-        let (vfs, sessions) = mount_with_a_gated_server(dir.path()).await;
+        let (vfs, sessions) = mount_with_a_gated_server(dir.path(), true).await;
         let pid = dir.path().join("pid");
         let child = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

@@ -32,6 +32,7 @@ pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
 const IDLE_FLAG: &str = "--idle-timeout";
+const PROGRESSIVE_FLAG: &str = "--progressive-start";
 const RELEASE_FLAG: &str = "--release-after-discovery";
 /// How many cold discoveries of releasing servers run at once.
 const RELEASING_DISCOVERIES: usize = 8;
@@ -128,6 +129,7 @@ pub struct Server {
     request_timeout: Option<Duration>,
     // Zero is an explicit "never", which a named server can use to override the mount default.
     idle_timeout: Option<Duration>,
+    progressive_start: bool,
     release_after_discovery: bool,
     token_command: Option<PathBuf>,
     #[cfg(unix)]
@@ -157,6 +159,7 @@ impl Server {
             token_env: None,
             request_timeout: None,
             idle_timeout: None,
+            progressive_start: false,
             release_after_discovery: false,
             token_command: None,
             #[cfg(unix)]
@@ -408,6 +411,10 @@ impl Server {
     /// An independent owner cannot borrow a client's credentials or tool policy.
     #[cfg(target_os = "macos")]
     pub fn validate_owner(&self) -> Result<()> {
+        ensure!(
+            !self.progressive_start,
+            "{PROGRESSIVE_FLAG} requires a foreground mount"
+        );
         ensure!(self.name.is_some(), "owner requires named servers");
         ensure!(
             self.pins_tools(),
@@ -647,6 +654,7 @@ fn timeouts_before_server(mut options: &[OsString]) -> bool {
 struct LeadingOptions {
     timeout: Option<Duration>,
     idle: Option<Duration>,
+    progressive: bool,
     release: bool,
     policy: Option<PathBuf>,
     policy_timeout: Option<Duration>,
@@ -660,6 +668,7 @@ fn leading_options<'a>(
 ) -> Result<(&'a [OsString], LeadingOptions)> {
     let mut timeout = None;
     let mut idle = None;
+    let mut progressive = false;
     let mut release = false;
     let mut policy = None;
     let mut policy_timeout = None;
@@ -676,6 +685,11 @@ fn leading_options<'a>(
             }
             [flag, ..] if flag == IDLE_FLAG => {
                 args = take_idle_timeout(args, &mut idle)?;
+            }
+            [flag, tail @ ..] if flag == PROGRESSIVE_FLAG => {
+                ensure!(!progressive, "duplicate {PROGRESSIVE_FLAG}");
+                progressive = true;
+                args = tail;
             }
             [flag, tail @ ..] if flag == RELEASE_FLAG => {
                 ensure!(!release, "duplicate {RELEASE_FLAG}");
@@ -744,6 +758,7 @@ fn leading_options<'a>(
         LeadingOptions {
             timeout,
             idle,
+            progressive,
             release,
             policy,
             policy_timeout,
@@ -774,6 +789,7 @@ fn parse_mount_options<'a>(
         LeadingOptions {
             mut timeout,
             mut idle,
+            progressive,
             release,
             policy,
             policy_timeout,
@@ -835,6 +851,11 @@ fn parse_mount_options<'a>(
                 deprecated,
             )?);
         }
+        ensure!(
+            !progressive || (servers.len() > 1 && share.is_none()),
+            "{PROGRESSIVE_FLAG} requires a private mount with multiple named servers"
+        );
+        servers[0].progressive_start = progressive;
         servers[0].policy_command = policy;
         for server in &mut servers {
             server.cache_dir = cache_dir.clone();
@@ -848,6 +869,10 @@ fn parse_mount_options<'a>(
             share,
         ));
     }
+    ensure!(
+        !progressive,
+        "{PROGRESSIVE_FLAG} requires multiple named servers"
+    );
     let [mount, options @ ..] = options else {
         bail!("expected MCP server options");
     };
@@ -1993,6 +2018,11 @@ pub(crate) async fn start_servers(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
+    let progressive = servers.iter().any(|server| server.progressive_start);
+    ensure!(
+        !progressive || (early && servers.len() > 1),
+        "{PROGRESSIVE_FLAG} requires macOS startup with recovery"
+    );
     let names = servers.iter().filter_map(|server| server.name.as_deref());
     let mut paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
     for server in &mut paths {
@@ -2066,10 +2096,14 @@ pub(crate) async fn start_servers(
                 cancel.send_replace(());
             }
         }
-        // A mount with a validated cached catalog does not wait for the servers that have none:
-        // they are published as pending. Without one, every server is discovered before the
-        // mount shows anything, as a mount without a cache is.
-        if stop_requested || failure.is_some() || cold.is_empty() || !started.is_empty() {
+        // For a progressive mount the server directories and status are useful even
+        // before the first catalog arrives. Otherwise keep the cold startup barrier.
+        if stop_requested
+            || failure.is_some()
+            || cold.is_empty()
+            || !started.is_empty()
+            || progressive
+        {
             break;
         }
         for (index, server) in cold.drain(..) {
