@@ -225,7 +225,189 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
             assert!(!file.try_exists()?);
         }
         assert_eq!(fs::read(&guide)?, original);
+        check_persistent_setup(&setup, &project, client, path, &file)?;
     }
+    Ok(())
+}
+
+fn check_persistent_setup(
+    setup: &Path,
+    project: &Path,
+    client: &str,
+    root: &str,
+    file: &Path,
+) -> Result<()> {
+    let exe = fs::canonicalize(ADAPTER)?;
+    let exe = exe.to_str().context("fixture oxmcp path")?;
+    let (config, seed) = if client == "claude" {
+        (
+            project.join(".mcp.json"),
+            "{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"echo\"\n    }\n  }\n}\n",
+        )
+    } else {
+        (
+            project.join(".codex/config.toml"),
+            "model = \"x\"\n\n[mcp_servers.other]\ncommand = \"echo\"",
+        )
+    };
+    let run = |args: &[&str]| {
+        run_command(
+            Command::new(setup)
+                .current_dir(project)
+                .arg(client)
+                .args(args),
+        )
+    };
+    let call = |extra: &[&str]| run(&[&["--mount", root, "--persistent"][..], extra].concat());
+    let state = |path: &Path| -> Result<Option<Vec<u8>>> {
+        Ok(if path.try_exists()? {
+            Some(fs::read(path)?)
+        } else {
+            None
+        })
+    };
+    let initial = state(file)?;
+    let lookup = ["--oxmcp", exe, "--read", "docs.v2/lookup"];
+    let apply = [&lookup[..], &["--apply"][..]].concat();
+    let both = [&lookup[..], &["--read", "docs.v2/fail", "--apply"][..]].concat();
+    let key = "oxmcp-docs_v2-lookup";
+    fs::create_dir_all(config.parent().context("config directory")?)?;
+    fs::write(&config, seed)?;
+
+    stdout(&call(&lookup)?)?;
+    assert_eq!(fs::read_to_string(&config)?, seed);
+    assert_eq!(state(file)?, initial);
+
+    stdout(&call(&apply)?)?;
+    let installed = fs::read_to_string(&config)?;
+    let tool_path = format!("{root}/docs.v2/tools/lookup");
+    if client == "claude" {
+        let parsed: Value = serde_json::from_str(&installed)?;
+        assert_eq!(parsed["mcpServers"]["other"], json!({"command": "echo"}));
+        assert_eq!(
+            parsed["mcpServers"][key],
+            json!({"command": exe, "args": ["serve", "lookup", tool_path]})
+        );
+    } else {
+        assert!(installed.starts_with(seed));
+        assert!(installed.contains(&format!(
+            "[mcp_servers.{key}]\ncommand = {}\nargs = [\"serve\", \"lookup\", \"{tool_path}\"]\n",
+            Value::from(exe)
+        )));
+    }
+    assert!(fs::read_to_string(file)?.contains(&format!("MCP server `{key}`")));
+    stdout(&call(&apply)?)?;
+    assert_eq!(fs::read_to_string(&config)?, installed);
+    stdout(&call(&both)?)?;
+    assert!(fs::read_to_string(&config)?.contains("oxmcp-docs_v2-fail"));
+    stdout(&call(&apply)?)?;
+    assert_eq!(fs::read_to_string(&config)?, installed);
+
+    let guide = state(file)?;
+    for extra in [
+        vec![
+            "--adaptive",
+            "--oxmcp",
+            exe,
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec![
+            "--large-read",
+            "docs.v2/fail",
+            "--oxmcp",
+            exe,
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec!["--oxmcp", exe, "--apply"],
+        vec![
+            "--oxmcp",
+            "bin/oxmcp",
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec![
+            "--oxmcp",
+            "/nonexistent/oxmcp",
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec!["--oxmcp", exe, "--read", "docs.v2/do_stuff", "--apply"],
+    ] {
+        assert!(!call(&extra)?.status.success(), "{extra:?}");
+        assert_eq!(fs::read_to_string(&config)?, installed, "{extra:?}");
+        assert_eq!(state(file)?, guide, "{extra:?}");
+    }
+    for args in [
+        &[
+            "--mount",
+            root,
+            "--oxmcp",
+            exe,
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ][..],
+        &[
+            "--remove",
+            "--persistent",
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+    ] {
+        assert!(!run(args)?.status.success(), "{args:?}");
+        assert_eq!(fs::read_to_string(&config)?, installed, "{args:?}");
+    }
+
+    let edited = if client == "claude" {
+        installed.replace(exe, "/another/oxmcp")
+    } else {
+        installed.replace("command = ", "command =  ")
+    };
+    fs::write(&config, &edited)?;
+    assert!(!call(&apply)?.status.success());
+    assert!(
+        !run(&["--remove", "--persistent", "--apply"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&config)?, edited);
+    fs::write(&config, &installed)?;
+
+    let moved = project.join("config.real");
+    fs::rename(&config, &moved)?;
+    symlink(&moved, &config)?;
+    assert!(!call(&apply)?.status.success());
+    assert!(
+        !run(&["--remove", "--persistent", "--apply"])?
+            .status
+            .success()
+    );
+    fs::remove_file(&config)?;
+    fs::rename(&moved, &config)?;
+    assert_eq!(state(file)?, guide);
+
+    if client == "claude" {
+        assert!(!run(&["--remove", "--apply"])?.status.success());
+    } else {
+        stdout(&run(&["--remove", "--apply"])?)?;
+    }
+    assert_eq!(fs::read_to_string(&config)?, installed);
+    stdout(&run(&["--remove", "--persistent", "--apply"])?)?;
+    assert_eq!(fs::read_to_string(&config)?, seed);
+
+    fs::remove_file(&config)?;
+    stdout(&call(&apply)?)?;
+    assert!(config.try_exists()?);
+    stdout(&run(&["--remove", "--persistent", "--apply"])?)?;
+    assert!(!config.try_exists()?);
+    assert_eq!(state(file)?, initial);
     Ok(())
 }
 
