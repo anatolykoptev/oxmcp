@@ -367,9 +367,15 @@ def _plan_toml(project: Path, wanted: dict):
         base += after
     else:
         before, after, lead, base = source, "", None, source
-    mcp = tomllib.loads(base).get("mcp_servers", {})
+    original = tomllib.loads(base)
+    mcp = original.get("mcp_servers", {})
     if not isinstance(mcp, dict) or any(key.startswith(PREFIX) for key in mcp):
         raise ValueError(f"{path} has oxmcp- entries outside the managed block")
+    if begins:
+        # A trailing bare key still belongs to the final managed table in TOML.
+        entries = tomllib.loads(inner)["mcp_servers"]
+        if tomllib.loads(source) != {**original, "mcp_servers": {**mcp, **entries}}:
+            raise ValueError(f"{path} has settings attached to a managed entry")
     if not wanted:
         return path, text, (None if not base and lead == "n" else base) if begins else text
     if not begins:

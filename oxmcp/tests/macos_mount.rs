@@ -368,6 +368,14 @@ fn check_persistent_setup(
     let edited = if client == "claude" {
         installed.replace(exe, "/another/oxmcp")
     } else {
+        let appended = format!("{installed}enabled = false\n");
+        fs::write(&config, &appended)?;
+        assert!(
+            !run(&["--remove", "--persistent", "--apply"])?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&config)?, appended);
         installed.replace("command = ", "command =  ")
     };
     fs::write(&config, &edited)?;
