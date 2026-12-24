@@ -5,24 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  oxred:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: stable
-          cache: false
-      - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
-        with:
-          base: 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e
-          head: 9a2ee4029dd8779000008f2cd655c3723c0bd9a7
-          args: --agent codex
-          json-path: oxred-candidate.json
   paired:
     runs-on: macos-26
     timeout-minutes: 35
@@ -48,52 +30,130 @@ jobs:
           cd /tmp/candidate
           shasum -a 256 oxmcp oxmcp-tool > SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: macos-owner
-          path: /tmp/candidate
-          retention-days: 3
-          if-no-files-found: error
-      - name: Compare project instructions on real mounts
+      - name: Prepare isolated read-only filesystem clients
         run: |
           set -eu
-          git show 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e:scripts/oxmcp-files > "$RUNNER_TEMP/old-setup"
-          python3 -u - "$RUNNER_TEMP/old-setup" <<'PYTHON'
-          import os, subprocess as sp, sys, tempfile
+          cd "$RUNNER_TEMP"
+          python3 -m venv clients
+          clients/bin/pip install --quiet tiktoken==0.14.0 mcp2cli==4.4.4 psutil==7.2.2
+          npm install --no-fund --no-audit --ignore-scripts node@24.16.0 context-mode@2.2.24 @modelcontextprotocol/server-filesystem@2.5.0
+          npm install --no-fund --no-audit --ignore-scripts node-darwin-arm64@24.16.0
+          node_modules/node-darwin-arm64/bin/node -v
+      - name: Verify full reads and selected events through each interface
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          export PATH="$PWD/node_modules/node-darwin-arm64/bin:$PWD/clients/bin:/tmp/candidate:$PATH"
+          python -u - <<'PY'
           from pathlib import Path
-          exe = '/tmp/candidate/oxmcp'
-          scripts = [sys.argv[1], Path('scripts/oxmcp-files').resolve()]
-          fixture = Path('tests/mcp_server.py').resolve()
-          d = Path(tempfile.mkdtemp(dir='/tmp'))
-          guides = {}
-          for name in ['mount-a','mount-b']:
-              mount = d / name
-              pid = int(sp.check_output([exe, 'owner', '--cache-dir', d/'cache', mount, '--server','demo','stdio://','--read-only-tools','--command',sys.executable,fixture,'--tools-only'],timeout=30))
+          import os,sys,subprocess as sp,json,tempfile,time,statistics,shutil,traceback,threading
+          import tiktoken,psutil
+          enc=tiktoken.get_encoding("o200k_base")
+          now=time.monotonic
+          root=Path(tempfile.mkdtemp(dir="/tmp")).resolve()
+          docs=root/"data"
+          docs.mkdir()
+          file=docs/"events.log"
+          raw="".join(f"{i:05} worker=queue{i%7} event="+("ZEPHYRFAIL retry_key=amber623 status=503" if i==1841 else (f"upstream timeout ticket=ALPHA{i} status=504" if i in (112,708,1361,1973) else "completed status=200"))+f" elapsed_ms={i%127}\n" for i in range(2000))
+          file.write_text(raw)
+          pattern="ZEPHYRFAIL|upstream timeout"
+          expected=[line for i,line in enumerate(raw.splitlines()) if i in [112,708,1361,1841,1973]]
+          fs=["node",str(Path("node_modules/@modelcontextprotocol/server-filesystem/dist/index.js").resolve()),"--read-only",str(docs)]
+          ctx=["node",str(Path("node_modules/context-mode/server.mjs").resolve()),"--agent","codex"]
+          me=psutil.Process()
+          def rss():
+              total=0
+              for p in me.children(recursive=True):
+                  try: total+=p.memory_info().rss
+                  except psutil.Error: pass
+              return round(total/1048576,2)
+          def measure(label,fn):
+              a=now()
+              v=fn()
+              return v,round((now()-a)*1000,3)
+          def run(arm,n):
+              home=Path(tempfile.mkdtemp(dir=root))
+              env=dict(HOME=str(home),PATH=os.environ["PATH"],TMPDIR=str(home),XDG_DATA_HOME=str(home/"data"),XDG_CONFIG_HOME=str(home/"config"))
+              mount=home/"mnt"
+              proc=None
+              def cmd(argv):
+                  return sp.check_output(argv,env=env,timeout=25,text=True)
+              def rpc(method,params):
+                  proc.stdin.write(json.dumps(dict(jsonrpc="2.0",id=1,method=method,params=params))+"\n")
+                  proc.stdin.flush()
+                  while line:=proc.stdout.readline():
+                      reply=json.loads(line)
+                      if reply.get("id")==1:return reply["result"]
+                  raise RuntimeError("connection closed")
+              def call(name,**args):
+                  v=rpc("tools/call",dict(name=name,arguments=args))
+                  text="\n".join(x["text"] for x in v["content"])
+                  if v.get("isError"):raise ValueError(text[:250])
+                  return text
+              def read():
+                  if arm=="direct":return call("read_text_file",path=str(file))
+                  if arm=="context":return call("ctx_execute",language="shell",code=f"grep -E '{pattern}' {file}")
+                  if arm=="ox":return cmd([mount/"fs/tools/read_text_file","--spill=false",json.dumps(dict(path=str(file)))])
+                  return cmd(["mcp2cli","--mcp-stdio"," ".join(fs),"read-text-file","--path",str(file)])
+              peaks=[]
+              stop=threading.Event()
+              def sample():
+                  while not stop.is_set():
+                      peaks.append(rss())
+                      stop.wait(.015)
+              sampler=threading.Thread(target=sample)
+              sampler.start()
               try:
-                  for client in ['claude','codex']:
-                      for version, script in enumerate(scripts):
-                          project = Path(tempfile.mkdtemp(dir=d))
-                          sp.run([sys.executable, script, client, '--mount',mount,'--adaptive','--read','demo/lookup','--large-read','demo/fail','--apply'],cwd=project,check=True,stdout=sp.DEVNULL)
-                          text = (project / ('AGENTS.md' if client=='codex' else '.claude/rules/oxmcp.md')).read_bytes()
-                          guides[client,version,name] = text
+                  start=now()
+                  if arm in ["direct","context"]:
+                      proc=sp.Popen(ctx if arm=="context" else fs,env=env,text=True,stdin=sp.PIPE,stdout=sp.PIPE)
+                      rpc("initialize",dict(protocolVersion="2025-11-25",capabilities={},clientInfo=dict(name="client",version="1")))
+                      proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+                      catalog=rpc("tools/list",{})["tools"]
+                      print("CATALOG",arm,len(catalog),len(enc.encode(json.dumps(catalog,separators=(",",":")))))
+                  if arm=="ox":
+                      proc=sp.Popen(["oxmcp","mount","--cache-dir",home/"cache",mount,"--server","fs","stdio://","--command",*fs],env=env,stderr=sp.PIPE,text=True)
+                      for line in proc.stderr:
+                          if "Mounted " in line:break
+                      else: raise RuntimeError("mount failed")
+                  def select():
+                      value=read().strip()
+                      if arm=="context":return value
+                      if value!=raw.strip():
+                          obj=json.loads(value)
+                          value=(obj if isinstance(obj,str) else obj["content"]).strip()
+                      assert value==raw.strip(),value[:120]
+                      return sp.check_output(["grep","-E",pattern],input=value,text=True).strip()
+                  selected=select()
+                  first=round((now()-start)*1000,2)
+                  assert selected.splitlines()==expected,selected[:160]
+                  elapsed=[]
+                  for _ in range(5):
+                      value,ms=measure(arm,select)
+                      assert value==selected
+                      elapsed.append(ms)
+                  print("RESULT",arm,n,first,statistics.median(elapsed),max(peaks),rss(),len(enc.encode(selected)))
+                  if arm=="context":
+                      a=now()
+                      ans=[call("ctx_index",path=str(file),source="events")]
+                      for term in ["ZEPHYRFAIL","upstream timeout"]:ans.append(call("ctx_search",queries=[term],source="events"))
+                      print("INDEX",n,round((now()-a)*1000,2),sum(len(enc.encode(x)) for x in ans),sum(s in "".join(ans[1:]) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
               finally:
-                  sp.run([exe,'unmount',str(pid)],check=True,timeout=20)
-          for client in ['claude','codex']:
-              for version in range(2):
-                  a,b = [guides[client,version,name] for name in ['mount-a','mount-b']]
-                  print(client,version,'bytes',len(a),'common bytes',len(os.path.commonprefix([a,b])))
-          print('Claude same',all(guides['claude',0,k]==guides['claude',1,k] for k in ['mount-a','mount-b']))
-          PYTHON
-      - name: Revert just the setup script and confirm the existing NFS test fails
-        run: |
-          set -eu
-          git restore --source=1daafe78404dc5265c55231ef5c2c6e9e5a944b6 -- scripts/oxmcp-files
-          if cargo test --locked -p oxmcp --test macos_mount -- --ignored > "$RUNNER_TEMP/revert.log" 2>&1; then
-            echo "Unexpected pass on the old setup script"
-            exit 1
-          fi
-          tail -32 "$RUNNER_TEMP/revert.log"
-          grep -F 'missing inline subset pipeline' "$RUNNER_TEMP/revert.log"
-          git restore -- scripts/oxmcp-files
-      - name: Exercise candidate on NFS
-        run: cargo test --locked -p oxmcp --test macos_mount -- --ignored
+                  stop.set()
+                  sampler.join()
+                  if proc:
+                      if arm=="ox":proc.terminate()
+                      else:proc.stdin.close()
+                      proc.wait(timeout=15)
+          print("SOURCE",len(raw),len(enc.encode(raw.strip())))
+          failures=[]
+          for i in range(3):
+              arms=["direct","ox","cli","context"]
+              for arm in arms[i:]+arms[:i]:
+                  if arm in failures:continue
+                  try:run(arm,i)
+                  except Exception:
+                      traceback.print_exc()
+                      failures.append(arm)
+          assert not failures,failures
+          PY
