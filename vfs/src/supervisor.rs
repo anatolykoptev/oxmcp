@@ -464,6 +464,49 @@ impl<L: Link> Supervisor<L> {
         idle.decided.notified().await;
     }
 
+    /// Stop the discovery link only if no caller has claimed it during publication.
+    pub(crate) async fn release_unused(&self, discovered: &Arc<L>) {
+        let step = {
+            let mut state = self.state.lock().unwrap();
+            let activity = *state.generation.leases.borrow();
+            if state.shutdown.is_some()
+                || activity.held != 0
+                || activity.released != 0
+                || !state
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| Arc::ptr_eq(link, discovered))
+            {
+                return;
+            }
+            state.reap_step(Duration::ZERO)
+        };
+        if let Step::Stop(link, finished) = step {
+            Self::finish_stop(&self.state, link, finished).await;
+        }
+    }
+
+    async fn finish_stop(
+        self_state: &Mutex<State<L>>,
+        link: Arc<L>,
+        finished: watch::Sender<Option<Result<(), String>>>,
+    ) {
+        let stopped = link.stop().await;
+        if let Err(error) = &stopped {
+            crate::report(format_args!("stopping an idle server: {error}"));
+        }
+        {
+            let mut state = self_state.lock().unwrap();
+            state.stopping = None;
+            if state.shutdown.is_none() {
+                state.phase = Phase::Stopped;
+                state.since = SystemTime::now();
+                state.failure = stopped.clone().err();
+            }
+        }
+        finished.send_replace(Some(stopped));
+    }
+
     async fn reap(state: Arc<Mutex<State<L>>>, idle: Arc<Idle>) {
         loop {
             let notified = idle.changed.notified();
@@ -485,20 +528,7 @@ impl<L: Link> Supervisor<L> {
                     Some(deadline)
                 }
                 Step::Stop(link, finished) => {
-                    let stopped = link.stop().await;
-                    if let Err(error) = &stopped {
-                        crate::report(format_args!("stopping an idle server: {error}"));
-                    }
-                    {
-                        let mut state = state.lock().unwrap();
-                        state.stopping = None;
-                        if state.shutdown.is_none() {
-                            state.phase = Phase::Stopped;
-                            state.since = SystemTime::now();
-                            state.failure = stopped.clone().err();
-                        }
-                    }
-                    finished.send_replace(Some(stopped));
+                    Self::finish_stop(&state, link, finished).await;
                     #[cfg(test)]
                     idle.decided.notify_one();
                     continue;
@@ -1377,6 +1407,20 @@ mod tests {
         decided(&supervisor).await;
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn discovery_release_keeps_a_link_claimed_during_publication() {
+        let link = FakeLink::new();
+        let (_, connect) = scripted_connect(Vec::new());
+        let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))), Some(IDLE));
+        let lease = supervisor.lease().await.unwrap();
+        supervisor.release_unused(&link).await;
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+        drop(lease);
+        supervisor.release_unused(&link).await;
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+        supervisor.shutdown().await.unwrap();
     }
 
     // A start and an adopted retry leave the same state behind. Mutation: leave `retry` out of

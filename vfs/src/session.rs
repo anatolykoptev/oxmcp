@@ -131,6 +131,8 @@ pub struct Server {
     idle_timeout: Option<Duration>,
     progressive_start: bool,
     release_after_discovery: bool,
+    // Shared by the servers a mount releases after discovery: caps how many discover at once.
+    discovery_slots: Option<Arc<tokio::sync::Semaphore>>,
     token_command: Option<PathBuf>,
     #[cfg(unix)]
     token_file: Option<crate::token::TokenFile>,
@@ -161,6 +163,7 @@ impl Server {
             idle_timeout: None,
             progressive_start: false,
             release_after_discovery: false,
+            discovery_slots: None,
             token_command: None,
             #[cfg(unix)]
             token_file: None,
@@ -941,6 +944,19 @@ impl Connector {
             .unwrap_or_else(|| "MCP server".into())
     }
 
+    // Held for the whole of a discovery that ends in releasing the server. A cancelled mount
+    // drains the queue fast: a discovery that starts after the cancel stops before it spawns a
+    // process.
+    async fn discovery_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slots = self.server.discovery_slots.clone()?;
+        Some(
+            slots
+                .acquire_owned()
+                .await
+                .expect("the semaphore is never closed"),
+        )
+    }
+
     fn auth<'a>(&self, token: Option<&'a str>) -> Option<credential::Auth<'a>> {
         if let Some(program) = &self.server.token_command {
             return Some(credential::Auth::Command(credential::TokenCommand::new(
@@ -1618,6 +1634,7 @@ async fn discover_server(
         paths,
         template,
     } = cold;
+    let _slot = connector.discovery_slot().await;
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = connector.server.name.clone();
@@ -1781,6 +1798,7 @@ async fn rediscover(
 ) -> Attempt {
     let first = retry.first.swap(false, Ordering::Relaxed);
     let connector = &retry.connector;
+    let _slot = connector.discovery_slot().await;
     let label = connector.label();
     let paths = retry.paths.for_replay();
     let charges = paths.bytes.clone();
@@ -1811,7 +1829,7 @@ async fn rediscover(
         stop_link(&live).await;
         return Attempt::Cancelled;
     };
-    match vfs.install(server, tree, tools, live) {
+    match vfs.install(server, tree, tools, Arc::clone(&live)) {
         Ok(()) => {
             if let Some(revalidation) = &retry.revalidation {
                 if first {
@@ -1821,14 +1839,19 @@ async fn rediscover(
                 }
                 *revalidation.mounted.lock().unwrap() = Some(recording.digest());
                 // Shutdown waits for this attempt, so nothing stops the write part-way.
-                if let Some(credential) = credential
-                    && let Err(error) = revalidation
+                if let Some(credential) = credential {
+                    match revalidation
                         .publish(credential, recording, &Arc::default())
                         .await
-                {
-                    report(format_args!(
-                        "catalog cache: could not store the recording for {label}: {error:#}"
-                    ));
+                    {
+                        Ok(()) if connector.server.releases_after_discovery() => {
+                            vfs.supervisors[server].release_unused(&live).await;
+                        }
+                        Ok(()) => {}
+                        Err(error) => report(format_args!(
+                            "catalog cache: could not store the recording for {label}: {error:#}"
+                        )),
+                    }
                 }
             }
             if !first {
@@ -2006,7 +2029,7 @@ pub(crate) struct Mounted {
 }
 
 pub(crate) async fn start_servers(
-    servers: Vec<Server>,
+    mut servers: Vec<Server>,
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
@@ -2035,23 +2058,14 @@ pub(crate) async fn start_servers(
         .iter()
         .any(Server::releases_after_discovery)
         .then(|| Arc::new(tokio::sync::Semaphore::new(RELEASING_DISCOVERIES)));
+    for server in &mut servers {
+        server.discovery_slots = slots.clone().filter(|_| server.releases_after_discovery());
+    }
     for (index, (server, paths)) in servers.into_iter().zip(paths).enumerate() {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
         let tools = tools.clone();
-        let slots = slots.clone().filter(|_| server.releases_after_discovery());
         pending.spawn(async move {
-            // Held until the server is released. A cancelled mount drains the queue fast: a
-            // discovery that starts after the cancel stops before it spawns a process.
-            let _slot = match slots {
-                Some(slots) => Some(
-                    slots
-                        .acquire_owned()
-                        .await
-                        .expect("the semaphore is never closed"),
-                ),
-                None => None,
-            };
             let prepared = if early {
                 prepare_server(server, token_envs, &tools, paths).await
             } else {

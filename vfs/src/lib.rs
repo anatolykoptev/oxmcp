@@ -2059,7 +2059,16 @@ mod tests {
             let (_, seeding) = Vfs::connect(servers, retrying(), None).await.unwrap();
             seeding.shutdown().await.unwrap();
         } else {
-            args.insert(0, "--progressive-start".into());
+            args.splice(
+                0..0,
+                [
+                    "--progressive-start",
+                    "--release-after-discovery",
+                    "--idle-timeout",
+                    "600",
+                ]
+                .map(std::ffi::OsString::from),
+            );
         }
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
@@ -2115,6 +2124,14 @@ mod tests {
         .unwrap()
         .clone();
         assert_eq!(listing(&view, ROOT), [".", "..", "good", "slow", "status"]);
+        #[cfg(target_os = "linux")]
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while status_fields(&vfs).await[1] != "cold" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an unused discovery must release its session");
         let good = vfs.lookup(&view, ROOT, OsStr::new("good")).unwrap().ino;
         let tools = vfs.lookup(&view, good, OsStr::new("tools")).unwrap().ino;
         let tool = vfs
