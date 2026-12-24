@@ -54,7 +54,7 @@ jobs:
           enc=tiktoken.get_encoding("o200k_base")
           now=time.monotonic
           root=Path(tempfile.mkdtemp(dir="/tmp")).resolve()
-          docs=root/"data"
+          docs=Path.cwd()/"data"
           docs.mkdir()
           file=docs/"events.log"
           raw="".join(f"{i:05} worker=queue{i%7} event="+("ZEPHYRFAIL retry_key=amber623 status=503" if i==1841 else (f"upstream timeout ticket=ALPHA{i} status=504" if i in (112,708,1361,1973) else "completed status=200"))+f" elapsed_ms={i%127}\n" for i in range(2000))
@@ -139,15 +139,18 @@ jobs:
                   if arm in ["direct","context"]:
                       print("CATALOG",arm,len(catalog),len(enc.encode(json.dumps(catalog,separators=(",",":")))))
                   if arm=="ox":
-                      for kind in ["literal","bm25"]:
+                      for kind in ["default","literal","bm25"]:
                           a=now()
-                          ans=[cmd(["oxmcp","result-search"]+(["--bm25"] if kind=="bm25" else [])+[str(file),*terms]) for terms in [["ZEPHYRFAIL"],["upstream","timeout"]]]
+                          ans=[cmd(["oxmcp","result-search"]+(["--"+kind] if kind!="default" else [])+[str(file),*terms]) for terms in [["ZEPHYRFAIL"],["upstream","timeout"]]]
                           print("SEARCH",kind,n,round((now()-a)*1000,2),sum(len(enc.encode(x)) for x in ans),sum(s in "".join(ans) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
                   if arm=="context":
                       a=now()
                       ans=[call("ctx_index",path=str(file),source="events")]
                       for term in ["ZEPHYRFAIL","upstream timeout"]:ans.append(call("ctx_search",queries=[term],source="events"))
                       print("INDEX",n,round((now()-a)*1000,2),sum(len(enc.encode(x)) for x in ans),sum(s in "".join(ans[1:]) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
+                      for term in ["ZEPHYRFAIL","upstream timeout"]:
+                          value,ms=measure(term,lambda:call("ctx_search",queries=[term],source="events"))
+                          print("REUSE",n,term,ms,len(enc.encode(value)),sum(s in value for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
               finally:
                   stop.set()
                   sampler.join()
