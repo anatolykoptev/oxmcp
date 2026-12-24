@@ -169,7 +169,7 @@ jobs:
               mount=home/"mnt"
               mount.mkdir(exist_ok=True)
               args=["oxmcp","mount","--cache-dir",home/"cache","--idle-timeout","120"]
-              if kind!="baseline":args+=COLD_FLAGS
+              if kind in ("cold","warm"):args+=COLD_FLAGS
               args+=[mount]
               for name in names:args+=["--server",name,"stdio://","--read-only-tools","--command",*command(name)]
               t=clock()
@@ -223,7 +223,7 @@ jobs:
                       home=root/f"run{count}_{n}_{kind}"
                       home.mkdir()
                       mounted(names,home,kind)
-                      if kind=="cold":mounted(names,home,"warm",check=False)
+                      mounted(names,home,"warm" if kind=="cold" else "cached",check=False)
           home=root/"client"
           home.mkdir()
           mounted(["s000"],home,"cold",check=True)
