@@ -494,31 +494,52 @@ impl RunningMount {
         } else {
             &root
         };
-        let target_args = if work.ends_with("clients") {
-            vec![
-                target.as_os_str(),
-                "--server".as_ref(),
-                "docs.v2".as_ref(),
-                "stdio://".as_ref(),
-                "--command".as_ref(),
-            ]
-        } else {
-            vec!["stdio://".as_ref(), target.as_os_str(), "--".as_ref()]
-        };
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let log = work.join("mount.log");
         let exit_marker = work.join("exited");
         let runtime_base = work.join("runtime");
         fs::create_dir(&runtime_base)?;
-        let child = Command::new(ADAPTER)
+        let mut command = Command::new(ADAPTER);
+        command
             .env("TMPDIR", &runtime_base)
             .args(["mount", "--cache-dir"])
-            .arg(work.join("cache"))
-            .args(target_args)
-            .arg("python3")
-            .arg(fixture)
-            .args(["--wide-directory", "--exit-marker"])
-            .arg(&exit_marker)
+            .arg(work.join("cache"));
+        if work.ends_with("progressive") {
+            // The second server starts only once the gate file exists.
+            let hold = r#"until test -f "$1"; do sleep 0.05; done; shift; exec python3 "$@""#;
+            command
+                .arg("--progressive-start")
+                .arg(target)
+                .args(["--server", "fast", "stdio://", "--command", "python3"])
+                .arg(&fixture)
+                .args(["--fixture-name", "fast", "--exit-marker"])
+                .arg(&exit_marker)
+                .args(["--server", "slow", "stdio://", "--command"])
+                .args(["sh", "-c", hold, "sh"])
+                .arg(work.join("gate"))
+                .arg(&fixture)
+                .args(["--fixture-name", "slow", "--exit-marker"])
+                .arg(&exit_marker);
+        } else {
+            let target_args = if work.ends_with("clients") {
+                vec![
+                    target.as_os_str(),
+                    "--server".as_ref(),
+                    "docs.v2".as_ref(),
+                    "stdio://".as_ref(),
+                    "--command".as_ref(),
+                ]
+            } else {
+                vec!["stdio://".as_ref(), target.as_os_str(), "--".as_ref()]
+            };
+            command
+                .args(target_args)
+                .arg("python3")
+                .arg(&fixture)
+                .args(["--wide-directory", "--exit-marker"])
+                .arg(&exit_marker);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&log)?)
@@ -919,6 +940,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         ("rename-held", true),
         ("case", true),
         ("warm", false),
+        ("progressive", false),
     ] {
         let dir = work.join(test);
         fs::create_dir(&dir)?;
@@ -1110,6 +1132,32 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     warm.wait_clean()?;
                 }
                 continue;
+            }
+            "progressive" => {
+                struct Release(PathBuf);
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        // Best effort: lets the gated server exit when an assertion failed first.
+                        let _ = fs::write(&self.0, "");
+                    }
+                }
+                let gate = dir.join("gate");
+                let _release = Release(gate.clone());
+                let tool = |server: &str| mount.root.join(server).join("tools/do_stuff");
+                let call = |server: &str| -> Result<Value> {
+                    let output = mount.run(&format!("{server}/tools/do_stuff"), &["{}"])?;
+                    Ok(serde_json::from_str(stdout(&output)?)?)
+                };
+                eventually(Duration::from_secs(30), || Ok(tool("fast").is_file()))
+                    .with_context(|| mount.diagnostic())?;
+                assert!(!gate.exists());
+                assert_eq!(call("fast")?, json!({"fixture": "fast:do_stuff"}));
+                assert!(!tool("slow").exists(), "slow server listed before release");
+                fs::write(&gate, "")?;
+                eventually(Duration::from_secs(30), || Ok(tool("slow").is_file()))
+                    .with_context(|| mount.diagnostic())?;
+                assert_eq!(call("slow")?, json!({"fixture": "slow:do_stuff"}));
+                stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
             }
             _ => {
                 stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
