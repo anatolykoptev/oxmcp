@@ -180,15 +180,9 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
             else:
                 lines.append(f'- {item}{label} → `"{path}"`')
     if client == "codex":
-        command = '`"MOUNT/SERVER/tools/TOOL" \'JSON_OBJECT\'`'
         if adaptive:
             heading = "Adaptive OxMCP reads"
             routing = "For listed authorized reads prefer equivalent native MCP if available, else the folder."
-            if big:
-                routing += (
-                    " For subsets of [large] results always use the folder. "
-                    "Pipe `COMMAND --spill=false 'JSON_OBJECT'` to a local filter in one call."
-                )
         elif ordinary:
             heading = "Project tool routing"
             routing = "For listed authorized reads use the folder even if equivalent native MCP is exposed."
@@ -198,10 +192,18 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
                 'For authorized reads prefer the folder. Discover unknown tools with `"MOUNT/search" --tools TERM`, '
                 "then use --help if needed. Keep relevant output only. Use native tools for missing paths and authorized writes."
             )
+        if big:
+            invocation = (
+                "For [large] subsets always use the folder with a local filter in one call. "
+                """`"MOUNT/SERVER/tools/TOOL" --spill=false 'JSON_OBJECT' | FILTER` """
+                "For other folder reads pass one quoted JSON argument."
+            )
+        else:
+            invocation = """Run `"MOUNT/SERVER/tools/TOOL" 'JSON_OBJECT'` directly."""
         guidance = [
             f"## {heading}\n",
             routing,
-            f"Run {command} directly. Replace MOUNT, SERVER and TOOL with literal values.",
+            f"{invocation} Substitute the literal root, server and tool.",
             f"{arguments} "
             "Keep other routes and permissions. Respect denials. Never replay uncertain calls.",
         ]

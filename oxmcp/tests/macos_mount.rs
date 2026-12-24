@@ -167,6 +167,12 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         if client == "codex" {
             assert!(!adaptive_text.contains("`docs.v2/lookup` [large]"));
             assert_eq!(adaptive_text.matches(path).count(), 1);
+            let pipeline = r#"`"MOUNT/SERVER/tools/TOOL" --spill=false 'JSON_OBJECT' | FILTER`"#;
+            assert!(
+                adaptive_text.contains(pipeline),
+                "missing inline subset pipeline"
+            );
+            assert_eq!(adaptive_text.matches("MOUNT/SERVER/tools/TOOL").count(), 1);
             assert!(adaptive_text.contains(&format!(
                 "{large_row}\r\nMount root: `{path}`\r\n<!-- oxmcp-files:end v2 sha256="
             )));
