@@ -208,6 +208,8 @@ Start a new session in that project with shell access and project instructions e
 
 Claude Code gets a project rule in `.claude/rules/oxmcp.md`. Codex gets a delimited block in a nonempty `AGENTS.override.md` if present, otherwise in `AGENTS.md`. The script checks the default 32 KiB limit for this file. Other project guides or a custom limit may reduce the available space. The block contains the local mount path. Keep machine-specific paths out of shared commits.
 
+The Codex block lists each tool by name and gives the mount root once at the end. Updating a project moves the checksum to the closing marker. Older setup scripts cannot edit the new format. Use the current script to update or remove either version. Keeping the opening text stable across mounts does not guarantee a cache hit.
+
 Remove just the generated instructions with `"$setup" claude --remove --apply` or `"$setup" codex --remove --apply`. The mount can be offline. Edits inside the block stop automatic replacement or removal.
 
 #### Let the client choose per request

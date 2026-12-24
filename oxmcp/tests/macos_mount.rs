@@ -86,26 +86,59 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         };
         stdout(&run(&["--mount", path])?)?;
         assert_eq!(file.try_exists()?, client == "codex");
+        if client == "codex" {
+            fs::write(
+                &file,
+                concat!(
+                    "# Existing\r\nKeep this.\r\n\r\n",
+                    "<!-- oxmcp-files:begin v1 sha256=",
+                    "45823358f556f67d04756bae20f0f3829a8ef0d8eb535b6f35cc2877ad555789",
+                    " lead=2 -->\r\nOld generated instructions.\r\n<!-- oxmcp-files:end -->\r\n",
+                ),
+            )?;
+        }
         let apply = ["--mount", path, "--apply"];
         stdout(&run(&apply)?)?;
         let installed = fs::read_to_string(&file)?;
         assert!(installed.as_bytes().starts_with(baseline));
-        assert!(installed.contains(&format!("{path}/SERVER/tools/TOOL")));
+        if client == "codex" {
+            assert!(installed.contains("<!-- oxmcp-files:begin v2 -->\r\n## OxMCP reads"));
+            assert!(installed.contains("`\"MOUNT/SERVER/tools/TOOL\" 'JSON_OBJECT'`"));
+            assert!(installed.contains("`\"MOUNT/search\" --tools TERM`"));
+            assert!(installed.contains(&format!("Mount root: `{path}`\r\n")));
+            assert_eq!(installed.matches(path).count(), 1);
+            assert!(!installed.contains("Old generated instructions."));
+        } else {
+            assert!(installed.contains(&format!("{path}/SERVER/tools/TOOL")));
+        }
         stdout(&run(&apply)?)?;
         assert_eq!(fs::read_to_string(&file)?, installed);
+        let (lookup, fail, large_row) = if client == "codex" {
+            let lookup = "`docs.v2/lookup`".to_owned();
+            let fail = "`docs.v2/fail`".to_owned();
+            let large_row = format!("- {fail} [large]");
+            (lookup, fail, large_row)
+        } else {
+            let lookup = format!("\"{path}/docs.v2/tools/lookup\"");
+            let fail = format!("\"{path}/docs.v2/tools/fail\"");
+            let large_row = format!("- docs.v2/fail [large] → `{fail}`");
+            (lookup, fail, large_row)
+        };
         let select = |name: &str| run(&["--mount", path, "--read", name, "--apply"]);
         stdout(&select("docs.v2/lookup")?)?;
         let installed = fs::read_to_string(&file)?;
-        assert!(installed.contains(&format!("\"{path}/docs.v2/tools/lookup\"")));
-        assert!(!installed.contains("SERVER/tools/TOOL"));
+        assert!(installed.contains(&lookup));
+        if client == "claude" {
+            assert!(!installed.contains("SERVER/tools/TOOL"));
+        } else {
+            assert!(!installed.contains(" --tools TERM"));
+        }
         assert!(installed.contains("Include oxmcp_search only if the command declares it."));
         for name in ["docs.v2/do_stuff", "../lookup", "docs.v2/.."] {
             assert!(!select(name)?.status.success(), "{name}");
             assert_eq!(fs::read_to_string(&file)?, installed);
         }
         assert!(!installed.contains("## Adaptive OxMCP reads"));
-        let lookup = format!("\"{path}/docs.v2/tools/lookup\"");
-        let fail = format!("\"{path}/docs.v2/tools/fail\"");
         let adaptive = |extra: &[&str]| {
             let mut args = vec!["--mount", path, "--apply"];
             args.extend_from_slice(extra);
@@ -129,8 +162,21 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         assert!(adaptive_text.contains("--spill=false"));
         assert_eq!(adaptive_text.matches(&lookup).count(), 1);
         assert_eq!(adaptive_text.matches(&fail).count(), 1);
-        assert!(adaptive_text.contains(&format!("docs.v2/fail [large] → `{fail}`")));
+        assert!(adaptive_text.contains(&large_row));
         assert!(!adaptive_text.contains("docs.v2/lookup [large]"));
+        if client == "codex" {
+            assert!(!adaptive_text.contains("`docs.v2/lookup` [large]"));
+            assert_eq!(adaptive_text.matches(path).count(), 1);
+            let pipeline = r#"`"MOUNT/SERVER/tools/TOOL" --spill=false 'JSON_OBJECT' | FILTER`"#;
+            assert!(
+                adaptive_text.contains(pipeline),
+                "missing inline subset pipeline"
+            );
+            assert_eq!(adaptive_text.matches("MOUNT/SERVER/tools/TOOL").count(), 1);
+            assert!(adaptive_text.contains(&format!(
+                "{large_row}\r\nMount root: `{path}`\r\n<!-- oxmcp-files:end v2 sha256="
+            )));
+        }
         stdout(&adaptive(&["--adaptive", "--large-read", "docs.v2/fail"])?)?;
         let large_only = fs::read_to_string(&file)?;
         assert!(large_only.contains("## Adaptive OxMCP reads"));
