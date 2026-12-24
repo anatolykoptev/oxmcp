@@ -291,6 +291,25 @@ Results above 16 KiB are saved as usual. For text up to 4 MiB the bridge can ret
 
 The bridge pins the tool and its call directory for the session. Each request still opens a fresh call and goes through policy. A failed exchange drops the directory handle for the next request without retrying the failed operation.
 
+#### Register a persistent read in a project
+
+From the project root, preview one command for each client you use.
+
+```sh
+scripts/oxmcp-files claude --mount /absolute/mount --persistent --read docs/lookup
+scripts/oxmcp-files codex --mount /absolute/mount --persistent --read docs/lookup
+```
+
+Append `--apply` to write the project instructions and the client entry in
+`.mcp.json` or `.codex/config.toml`. Use Python 3.11+ for Codex. The setup
+resolves `oxmcp` on PATH or accepts an absolute executable via `--oxmcp`.
+Review local paths before sharing project files. Keep the mount running,
+reopen the project and follow the client's normal trust and approval prompts.
+Each registered read uses its own `oxmcp serve` process for repeated calls
+within a client session. Choose a small set of frequently used reads.
+To undo the registration run `scripts/oxmcp-files claude --persistent --remove --apply`
+or the same command with `codex`.
+
 #### Group independent reads
 
 For a recurring task that needs several independent reads, configure a separate tool with a fixed set of absolute paths. Use tools from trusted mounts created with `--read-only-tools`.
