@@ -533,6 +533,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -543,9 +549,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -553,6 +559,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -578,9 +585,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -595,6 +602,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "sync_wrapper",
  "tokio",
  "tower-service",
  "tracing",
@@ -1007,10 +1015,13 @@ dependencies = [
 
 [[package]]
 name = "oxmcp"
-version = "0.4.5"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "fuser",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "nix 0.29.0",
  "oxmcp-ioctl",
@@ -1019,6 +1030,7 @@ dependencies = [
  "oxmcp-vfs",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "tokio",
  "url",
@@ -1030,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-ioctl"
-version = "0.4.5"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1045,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-nfs3-server"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "nfs3_types",
@@ -1055,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-tool"
-version = "0.4.5"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "oxmcp-ioctl",
@@ -1066,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-vfs"
-version = "0.4.5"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1091,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-virtiofs"
-version = "0.4.5"
+version = "0.4.7"
 dependencies = [
  "anyhow",
  "fuse-backend-rs",
@@ -1561,6 +1573,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "syn"

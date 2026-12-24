@@ -56,6 +56,179 @@ fn stdout(output: &Output) -> Result<&str> {
     Ok(std::str::from_utf8(&output.stdout)?)
 }
 
+fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
+    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/oxmcp-files");
+    let project = dir.join("project");
+    fs::create_dir(&project)?;
+    let guide = project.join("AGENTS.md");
+    let original = b"# Existing\r\nKeep this.";
+    fs::write(&guide, original)?;
+    for (client, file) in [
+        ("claude", project.join(".claude/rules/oxmcp.md")),
+        ("codex", project.join("AGENTS.override.md")),
+    ] {
+        if client == "codex" {
+            fs::write(&file, original)?;
+        }
+        let run = |args: &[&str]| {
+            run_command(
+                Command::new(&setup)
+                    .current_dir(&project)
+                    .arg(client)
+                    .args(args),
+            )
+        };
+        let path = root.to_str().context("fixture mount path")?;
+        let baseline = if client == "codex" {
+            &original[..]
+        } else {
+            &[]
+        };
+        stdout(&run(&["--mount", path])?)?;
+        assert_eq!(file.try_exists()?, client == "codex");
+        if client == "codex" {
+            fs::write(
+                &file,
+                concat!(
+                    "# Existing\r\nKeep this.\r\n\r\n",
+                    "<!-- oxmcp-files:begin v1 sha256=",
+                    "45823358f556f67d04756bae20f0f3829a8ef0d8eb535b6f35cc2877ad555789",
+                    " lead=2 -->\r\nOld generated instructions.\r\n<!-- oxmcp-files:end -->\r\n",
+                ),
+            )?;
+        }
+        let apply = ["--mount", path, "--apply"];
+        stdout(&run(&apply)?)?;
+        let installed = fs::read_to_string(&file)?;
+        assert!(installed.as_bytes().starts_with(baseline));
+        if client == "codex" {
+            assert!(installed.contains("<!-- oxmcp-files:begin v2 -->\r\n## OxMCP reads"));
+            assert!(installed.contains("`\"MOUNT/SERVER/tools/TOOL\" 'JSON_OBJECT'`"));
+            assert!(installed.contains("`\"MOUNT/search\" --tools TERM`"));
+            assert!(installed.contains(&format!("Mount root: `{path}`\r\n")));
+            assert_eq!(installed.matches(path).count(), 1);
+            assert!(!installed.contains("Old generated instructions."));
+        } else {
+            assert!(installed.contains(&format!("{path}/SERVER/tools/TOOL")));
+        }
+        stdout(&run(&apply)?)?;
+        assert_eq!(fs::read_to_string(&file)?, installed);
+        let (lookup, fail, large_row) = if client == "codex" {
+            let lookup = "`docs.v2/lookup`".to_owned();
+            let fail = "`docs.v2/fail`".to_owned();
+            let large_row = format!("- {fail} [large]");
+            (lookup, fail, large_row)
+        } else {
+            let lookup = format!("\"{path}/docs.v2/tools/lookup\"");
+            let fail = format!("\"{path}/docs.v2/tools/fail\"");
+            let large_row = format!("- docs.v2/fail [large] → `{fail}`");
+            (lookup, fail, large_row)
+        };
+        let select = |name: &str| run(&["--mount", path, "--read", name, "--apply"]);
+        stdout(&select("docs.v2/lookup")?)?;
+        let installed = fs::read_to_string(&file)?;
+        assert!(installed.contains(&lookup));
+        if client == "claude" {
+            assert!(!installed.contains("SERVER/tools/TOOL"));
+        } else {
+            assert!(!installed.contains(" --tools TERM"));
+        }
+        assert!(installed.contains("Include oxmcp_search only if the command declares it."));
+        for name in ["docs.v2/do_stuff", "../lookup", "docs.v2/.."] {
+            assert!(!select(name)?.status.success(), "{name}");
+            assert_eq!(fs::read_to_string(&file)?, installed);
+        }
+        assert!(!installed.contains("## Adaptive OxMCP reads"));
+        let adaptive = |extra: &[&str]| {
+            let mut args = vec!["--mount", path, "--apply"];
+            args.extend_from_slice(extra);
+            run(&args)
+        };
+        stdout(&adaptive(&[
+            "--adaptive",
+            "--read",
+            "docs.v2/lookup",
+            "--read",
+            "docs.v2/lookup",
+            "--large-read",
+            "docs.v2/fail",
+            "--large-read",
+            "docs.v2/fail",
+        ])?)?;
+        let adaptive_text = fs::read_to_string(&file)?;
+        assert!(adaptive_text.as_bytes().starts_with(baseline));
+        assert!(adaptive_text.contains("## Adaptive OxMCP reads"));
+        assert!(adaptive_text.contains("native MCP"));
+        assert!(adaptive_text.contains("--spill=false"));
+        assert_eq!(adaptive_text.matches(&lookup).count(), 1);
+        assert_eq!(adaptive_text.matches(&fail).count(), 1);
+        assert!(adaptive_text.contains(&large_row));
+        assert!(!adaptive_text.contains("docs.v2/lookup [large]"));
+        if client == "codex" {
+            assert!(!adaptive_text.contains("`docs.v2/lookup` [large]"));
+            assert_eq!(adaptive_text.matches(path).count(), 1);
+            let pipeline = r#"`"MOUNT/SERVER/tools/TOOL" --spill=false 'JSON_OBJECT' | FILTER`"#;
+            assert!(
+                adaptive_text.contains(pipeline),
+                "missing inline subset pipeline"
+            );
+            assert_eq!(adaptive_text.matches("MOUNT/SERVER/tools/TOOL").count(), 1);
+            assert!(adaptive_text.contains(&format!(
+                "{large_row}\r\nMount root: `{path}`\r\n<!-- oxmcp-files:end v2 sha256="
+            )));
+        }
+        stdout(&adaptive(&["--adaptive", "--large-read", "docs.v2/fail"])?)?;
+        let large_only = fs::read_to_string(&file)?;
+        assert!(large_only.contains("## Adaptive OxMCP reads"));
+        assert!(large_only.contains(&fail) && !large_only.contains(&lookup));
+        stdout(&adaptive(&["--adaptive", "--read", "docs.v2/lookup"])?)?;
+        let ordinary_only = fs::read_to_string(&file)?;
+        assert!(ordinary_only.contains(&lookup) && !ordinary_only.contains("[large]"));
+        assert!(!ordinary_only.contains("--spill=false"));
+        for args in [
+            &["--adaptive"][..],
+            &["--large-read", "docs.v2/fail"],
+            &["--adaptive", "--large-read", "docs.v2/do_stuff"],
+            &["--adaptive", "--large-read", "../fail"],
+            &["--adaptive", "--read", "docs.v2/do_stuff"],
+            &[
+                "--adaptive",
+                "--read",
+                "docs.v2/lookup",
+                "--large-read",
+                "docs.v2/lookup",
+            ],
+        ] {
+            assert!(!adaptive(args)?.status.success(), "{args:?}");
+            assert_eq!(fs::read_to_string(&file)?, ordinary_only, "{args:?}");
+        }
+        for flag in ["--adaptive", "--large-read"] {
+            let mut args = vec!["--remove", "--apply", flag];
+            if flag == "--large-read" {
+                args.push("docs.v2/fail");
+            }
+            assert!(!run(&args)?.status.success(), "{args:?}");
+            assert_eq!(fs::read_to_string(&file)?, ordinary_only, "{args:?}");
+        }
+        stdout(&select("docs.v2/lookup")?)?;
+        assert_eq!(fs::read_to_string(&file)?, installed);
+        let edited = installed.replace("authorized reads", "edited reads");
+        fs::write(&file, &edited)?;
+        let remove = ["--remove", "--apply"];
+        assert!(!run(&remove)?.status.success());
+        assert_eq!(fs::read_to_string(&file)?, edited);
+        fs::write(&file, installed)?;
+        stdout(&run(&remove)?)?;
+        if client == "codex" {
+            assert_eq!(fs::read(&file)?, original);
+        } else {
+            assert!(!file.try_exists()?);
+        }
+        assert_eq!(fs::read(&guide)?, original);
+    }
+    Ok(())
+}
+
 fn eventually(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     let start = Instant::now();
     loop {
@@ -131,6 +304,17 @@ impl RunningMount {
         } else {
             &root
         };
+        let target_args = if work.ends_with("clients") {
+            vec![
+                target.as_os_str(),
+                "--server".as_ref(),
+                "docs.v2".as_ref(),
+                "stdio://".as_ref(),
+                "--command".as_ref(),
+            ]
+        } else {
+            vec!["stdio://".as_ref(), target.as_os_str(), "--".as_ref()]
+        };
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let log = work.join("mount.log");
         let exit_marker = work.join("exited");
@@ -140,9 +324,8 @@ impl RunningMount {
             .env("TMPDIR", &runtime_base)
             .args(["mount", "--cache-dir"])
             .arg(work.join("cache"))
-            .arg("stdio://")
-            .arg(target)
-            .args(["--", "python3"])
+            .args(target_args)
+            .arg("python3")
             .arg(fixture)
             .args(["--wide-directory", "--exit-marker"])
             .arg(&exit_marker)
@@ -309,6 +492,107 @@ fn force_detach(path: &Path) -> Result<()> {
     eventually(Duration::from_secs(25), || Ok(!is_mounted(path)?))
 }
 
+struct DetachedOwner(u32);
+
+impl Drop for DetachedOwner {
+    fn drop(&mut self) {
+        let _ = run_command(Command::new(ADAPTER).args(["unmount", &self.0.to_string()]));
+    }
+}
+
+fn check_detached_owner(work: &Path) -> Result<()> {
+    let dir = work.join("owner");
+    fs::create_dir(&dir)?;
+    let runtime_base = dir.join("runtime");
+    fs::create_dir(&runtime_base)?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let requests = dir.join("requests");
+    let exit_marker = dir.join("exited");
+    let launch = |root: &Path, read_only: bool| {
+        let mut command = Command::new(ADAPTER);
+        command
+            .env("TMPDIR", &runtime_base)
+            .args(["owner", "--cache-dir"])
+            .arg(dir.join("cache"))
+            .arg(root)
+            .args(["--server", "fixture", "stdio://"]);
+        if read_only {
+            command.arg("--read-only-tools");
+        }
+        command
+            .args(["--command", "python3"])
+            .arg(&fixture)
+            .args(["--tools-only", "--request-log"])
+            .arg(&requests)
+            .arg("--exit-marker")
+            .arg(&exit_marker);
+        command
+    };
+
+    let unprotected = dir.join("Unprotected");
+    let rejected = run_command(&mut launch(&unprotected, false))?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(!unprotected.exists() && !is_mounted(&unprotected)?);
+    assert!(!requests.exists());
+    assert!(fs::read_dir(&runtime_base)?.next().is_none());
+
+    let root = dir.join("Shared mount");
+    let started = run_command(&mut launch(&root, true))?;
+    let text = stdout(&started)?;
+    let pid: u32 = text
+        .strip_suffix('\n')
+        .context("owner stdout has no trailing newline")?
+        .parse()
+        .with_context(|| format!("owner stdout is not a decimal PID: {text:?}"))?;
+    let owner = DetachedOwner(pid);
+    ensure!(is_mounted(&root)?, "owner returned before mounting");
+    assert_eq!(fs::read_dir(&runtime_base)?.count(), 1);
+    ensure!(root.join("fixture/tools/lookup").is_file());
+    assert!(!root.join("fixture/tools/do_stuff").exists());
+    let lookup = |value: u32| -> Result<Value> {
+        let output = run_command(
+            Command::new(root.join("fixture/tools/lookup"))
+                .current_dir(&dir)
+                .arg(format!(r#"{{"foo":{value}}}"#)),
+        )?;
+        Ok(serde_json::from_str(stdout(&output)?)?)
+    };
+    assert_eq!(lookup(1)?, json!({"foo": 1}));
+    assert_eq!(lookup(2)?, json!({"foo": 2}));
+
+    let second = run_command(&mut launch(&root, true))?;
+    assert!(!second.status.success());
+    assert!(second.stdout.is_empty());
+    assert!(is_mounted(&root)?);
+    assert_eq!(lookup(3)?, json!({"foo": 3}));
+    let methods = fs::read_to_string(&requests)?;
+    let count = |method: &str| methods.lines().filter(|line| *line == method).count();
+    assert_eq!(
+        count("server/discover") + count("initialize"),
+        1,
+        "one backend serves every caller: {methods}"
+    );
+    assert_eq!(count("tools/call"), 3);
+
+    drop(owner);
+    eventually(Duration::from_secs(15), || {
+        Ok(!root.exists() && fs::read_dir(&runtime_base)?.next().is_none())
+    })?;
+    ensure!(!is_mounted(&root)?, "NFS mount remains");
+    ensure!(exit_marker.is_file(), "fixture did not shut down");
+
+    let lost = dir.join("no PID output");
+    let failed = launch(&lost, true)
+        .stdout(File::open("/dev/null")?)
+        .output()?;
+    assert!(!failed.status.success());
+    eventually(Duration::from_secs(15), || {
+        Ok(!lost.exists() && fs::read_dir(&runtime_base)?.next().is_none())
+    })?;
+    Ok(())
+}
+
 #[test]
 fn hung_command_reports_its_name() {
     let error = command_output(
@@ -434,6 +718,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     assert_eq!(fs::read_to_string(replacement.join("keep"))?, "keep\n");
 
     for (test, existing) in [
+        ("clients", false),
         ("pid", false),
         ("interrupt", false),
         ("external", true),
@@ -449,6 +734,10 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         fs::create_dir(&dir)?;
         let mut mount = RunningMount::start(&dir, existing, test == "case")?;
         match test {
+            "clients" => {
+                check_client_instructions(&dir, &mount.root)?;
+                stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
+            }
             "pid" => {
                 let listing = run_command(Command::new("/bin/ls").args(["-1"]).arg(&mount.root))?;
                 assert_eq!(
@@ -638,5 +927,179 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         }
         mount.wait_clean()?;
     }
+    check_detached_owner(&work)
+}
+
+#[test]
+fn shared_sessions_keep_replies_separate_and_apply_policy() -> Result<()> {
+    use std::io::Write;
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // Best effort when a failed assertion interrupts normal shutdown.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let socket = root.join("group.sock");
+    let policy = root.join("policy");
+    let calls = root.join("calls");
+    let log = root.join("service.log");
+    fs::write(
+        &policy,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+call = json.load(sys.stdin)
+if call.get("uid") != os.geteuid() or call["arguments"].get("foo") == 99:
+    print("blocked by fixture")
+    sys.exit(1)
+"#,
+    )?;
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o700))?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let mut cmd = Command::new(ADAPTER);
+    cmd.args([
+        "shared",
+        "bundle",
+        "--select",
+        "lookup",
+        "/foo",
+        "fixture/lookup",
+        "fixture/fail",
+        "--",
+        "--cache-dir",
+    ])
+    .arg(root.join("cache"))
+    .arg("--policy-command")
+    .arg(&policy)
+    .arg(&socket)
+    .args([
+        "--server",
+        "fixture",
+        "stdio://",
+        "--read-only-tools",
+        "--command",
+        "python3",
+    ])
+    .arg(fixture)
+    .args(["--tools-only", "--call-log"])
+    .arg(&calls)
+    .arg("--writable-lookup")
+    .arg(root.join("writable"));
+    fs::write(&socket, "keep")?;
+    assert!(!run_command(&mut cmd)?.status.success());
+    assert_eq!(fs::read_to_string(&socket)?, "keep");
+    fs::remove_file(&socket)?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    assert!(!run_command(&mut cmd)?.status.success());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mut service = Process(
+        cmd.stdin(Stdio::null())
+            .stderr(File::create(&log)?)
+            .spawn()?,
+    );
+    eventually(COMMAND_TIMEOUT, || {
+        ensure!(
+            service.0.try_wait()?.is_none(),
+            "{}",
+            fs::read_to_string(&log)?
+        );
+        Ok(fs::read_to_string(&log)?.contains("Listening on"))
+    })?;
+    assert_eq!(socket.metadata()?.permissions().mode() & 0o777, 0o600);
+    let client = |path: &Path| -> Result<Process> {
+        Ok(Process(
+            Command::new(ADAPTER)
+                .arg("connect")
+                .arg(&socket)
+                .stdin(Stdio::piped())
+                .stdout(File::create(path)?)
+                .spawn()?,
+        ))
+    };
+    let send = |p: &mut Process, args: Value| -> Result<()> {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"bundle","arguments":args}});
+        writeln!(p.0.stdin.as_mut().context("missing stdin")?, "{req}")?;
+        Ok(())
+    };
+    let reply = |path: &Path, index: usize| -> Result<Value> {
+        eventually(COMMAND_TIMEOUT, || {
+            Ok(fs::read(path)?.iter().filter(|&&b| b == b'\n').count() > index)
+        })?;
+        let lines = fs::read_to_string(path)?;
+        let result: Value =
+            serde_json::from_str(lines.lines().nth(index).context("missing reply")?)?;
+        assert_eq!(result["id"], 1);
+        Ok(result["result"].clone())
+    };
+    let members = |result: Value| -> Result<Value> {
+        Ok(serde_json::from_str(
+            result["content"][0]["text"]
+                .as_str()
+                .context("missing text")?,
+        )?)
+    };
+    let (a, b) = (root.join("a"), root.join("b"));
+    let (mut first, mut second) = (client(&a)?, client(&b)?);
+    send(&mut first, json!({"lookup":{"foo":1}}))?;
+    send(&mut second, json!({"lookup":{"foo":2}}))?;
+    assert_eq!(members(reply(&a, 0)?)?["lookup"]["text"], "1");
+    assert_eq!(members(reply(&b, 0)?)?["lookup"]["text"], "2");
+    drop(first.0.stdin.take());
+    eventually(COMMAND_TIMEOUT, || Ok(first.0.try_wait()?.is_some()))?;
+    assert!(first.0.wait()?.success());
+    send(&mut second, json!({"lookup":{"foo":99}}))?;
+    let denied = members(reply(&b, 1)?)?;
+    assert_eq!(denied["lookup"]["isError"], true);
+    assert!(
+        denied["lookup"]["text"]
+            .as_str()
+            .context("missing policy error")?
+            .contains("blocked by fixture")
+    );
+    send(&mut second, json!({"unknown":{}, "lookup":{"foo":3}}))?;
+    assert_eq!(reply(&b, 2)?["isError"], true);
+    send(&mut second, json!({"lookup":{"foo":4}}))?;
+    assert_eq!(members(reply(&b, 3)?)?["lookup"]["text"], "4");
+    assert_eq!(fs::read_to_string(&calls)?, "lookup\nlookup\nlookup\n");
+    // SAFETY: the service is our unreaped child.
+    ensure!(unsafe { libc::kill(service.0.id() as i32, libc::SIGTERM) } == 0);
+    eventually(COMMAND_TIMEOUT, || Ok(service.0.try_wait()?.is_some()))?;
+    assert!(service.0.wait()?.success());
+    assert!(!socket.exists());
+    eventually(COMMAND_TIMEOUT, || Ok(second.0.try_wait()?.is_some()))?;
+
+    // Start with the saved read-only definition. The new backend no longer offers it.
+    fs::write(root.join("writable"), "")?;
+    let mut restarted = Process(cmd.stderr(File::create(&log)?).spawn()?);
+    eventually(COMMAND_TIMEOUT, || {
+        ensure!(
+            restarted.0.try_wait()?.is_none(),
+            "{}",
+            fs::read_to_string(&log)?
+        );
+        Ok(fs::read_to_string(&log)?.contains("Listening on"))
+    })?;
+    let mut third = client(&a)?;
+    send(&mut third, json!({"lookup":{"foo":5}}))?;
+    let changed = members(reply(&a, 0)?)?;
+    assert_eq!(changed["lookup"]["isError"], true);
+    assert!(
+        changed["lookup"]["text"]
+            .as_str()
+            .context("missing catalog error")?
+            .contains("definition changed")
+    );
+    assert_eq!(fs::read_to_string(&calls)?, "lookup\nlookup\nlookup\n");
+    // SAFETY: this is the second, unreaped service child.
+    ensure!(unsafe { libc::kill(restarted.0.id() as i32, libc::SIGTERM) } == 0);
+    eventually(COMMAND_TIMEOUT, || Ok(restarted.0.try_wait()?.is_some()))?;
+    assert!(restarted.0.wait()?.success());
     Ok(())
 }

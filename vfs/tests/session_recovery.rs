@@ -65,7 +65,75 @@ async fn mount(port: u16) -> (std::sync::Arc<Vfs>, Sessions, u64) {
     (vfs, sessions, tool)
 }
 
-/// Call `do_stuff` once; true when the server's answer came back as a result.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn read_only_tools_recheck_the_session_before_dispatch_after_http_expiry() {
+    use oxmcp_vfs::OpenLimits;
+    use std::future::pending;
+
+    // Shared, legacy Bash and native mounts use the same read-only admission rule.
+    for native in [None, Some(false), Some(true)] {
+        for changed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = path(dir.path(), "calls");
+            let writable = path(dir.path(), "writable");
+            let port = free_port();
+            let config = [
+                "--session",
+                "per-process",
+                "--tools-only",
+                "--call-log",
+                calls.to_str().unwrap(),
+                "--writable-lookup",
+                writable.to_str().unwrap(),
+            ];
+            let first = Fixture::start(port, &config).await;
+            let args: [OsString; 3] = [
+                format!("http://127.0.0.1:{port}/mcp").into(),
+                "unused-mount".into(),
+                "--read-only-tools".into(),
+            ];
+            let (_, servers, _, _) = parse_mount(&args).unwrap();
+            let (vfs, sessions) = match native {
+                None => Vfs::connect_shared(servers, Duration::from_secs(12), pending()).await,
+                Some(native) => {
+                    Vfs::connect_macos(
+                        servers,
+                        MountOptions::posix("/opt/oxmcp-tool"),
+                        OpenLimits {
+                            handles: 64,
+                            snapshot_bytes: 1024 * 1024,
+                        },
+                        pending(),
+                        native,
+                    )
+                    .await
+                }
+            }
+            .unwrap()
+            .unwrap();
+            let view = vfs.view();
+            let tools = vfs.lookup(&view, ROOT, "tools".as_ref()).unwrap().ino;
+            let tool = vfs.lookup(&view, tools, "lookup".as_ref()).unwrap().ino;
+            assert!(call(&vfs, tool).await);
+            first.stop().await;
+            if changed {
+                std::fs::write(&writable, "").unwrap();
+            }
+            let second = Fixture::start(port, &config).await;
+            // A refused POST must not be replayed on the replacement session.
+            // The following lease reconnects even if the SDK worker stayed alive.
+            assert!(!call(&vfs, tool).await);
+            assert_eq!(lines(&calls), ["lookup"]);
+            assert_eq!(call(&vfs, tool).await, !changed);
+            assert_eq!(lines(&calls).len(), if changed { 1 } else { 2 });
+            sessions.shutdown().await.unwrap();
+            second.stop().await;
+        }
+    }
+}
+
+/// Call a tool once; true when the server's answer came back as a result.
 async fn call(vfs: &Vfs, tool: u64) -> bool {
     let view = vfs.view();
     let fh = vfs.open(&view, tool).await.unwrap().fh;

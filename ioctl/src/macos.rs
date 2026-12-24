@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use oxmcp_vfs::MAX_TOOL_INPUT;
 
 use crate::lookup::{BUFFER_LIMIT, CHUNK_BYTES, Command, DIRECTORY, OpenName};
+use crate::mcp::{Group, Listing};
 use crate::protocol::split_output_flags;
 use crate::write_result;
 
@@ -59,10 +60,38 @@ fn lookup(dir: &File, command: Command) -> io::Result<()> {
     Ok(())
 }
 
-fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
-    ensure!(input.len() <= MAX_TOOL_INPUT, "tool arguments exceed 8 MiB");
-    let tool = File::open(path).context("opening mounted tool")?;
-    let info = filesystem(&tool).context("finding the tool's mount")?;
+// Keep the descriptor open so a replacement path cannot retarget a session.
+struct MountedTool {
+    tool: File,
+    inode: u64,
+    calls: Option<File>,
+}
+
+impl MountedTool {
+    fn open(path: &Path) -> Result<Self> {
+        let tool = File::open(path).context("opening mounted tool")?;
+        let calls = Some(channel(&tool)?);
+        let inode = tool.metadata()?.ino();
+        Ok(Self { tool, inode, calls })
+    }
+
+    fn invoke(&mut self, input: &[u8]) -> Result<(Vec<u8>, i32)> {
+        ensure!(input.len() <= MAX_TOOL_INPUT, "tool arguments exceed 8 MiB");
+        // Reopen the directory after a transport failure, never replay a call.
+        let calls = match self.calls.take() {
+            Some(calls) => calls,
+            None => channel(&self.tool)?,
+        };
+        let result = invoke_open(self.inode, &calls, input);
+        if result.is_ok() {
+            self.calls = Some(calls);
+        }
+        result
+    }
+}
+
+fn channel(tool: &File) -> Result<File> {
+    let info = filesystem(tool).context("finding the tool's mount")?;
     // SAFETY: fstatfs supplies NUL-terminated filesystem and mount names.
     let kind = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) };
     ensure!(kind.to_bytes() == b"nfs", "tool is outside an NFS mount");
@@ -70,17 +99,15 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
     let root = File::open(Path::new(OsStr::from_bytes(mount.to_bytes())))?;
     let same_mount = filesystem(&root)?.f_fsid == info.f_fsid;
     ensure!(same_mount, "tool mount changed");
-    let calls = open_at(&root, DIRECTORY, libc::O_DIRECTORY).context("opening the tool channel")?;
+    open_at(&root, DIRECTORY, libc::O_DIRECTORY).context("opening the tool channel")
+}
 
+fn invoke_open(inode: u64, calls: &File, input: &[u8]) -> Result<(Vec<u8>, i32)> {
     let mut nonce = 0u128;
     // SAFETY: nonce is writable for exactly 16 bytes.
     unsafe { libc::arc4random_buf((&mut nonce as *mut u128).cast(), size_of::<u128>()) };
-    let name = OpenName {
-        tool: tool.metadata()?.ino(),
-        nonce,
-    }
-    .encode();
-    let session = open_at(&calls, &name, libc::O_DIRECTORY).context("opening a tool call")?;
+    let name = OpenName { tool: inode, nonce }.encode();
+    let session = open_at(calls, &name, libc::O_DIRECTORY).context("opening a tool call")?;
 
     let result = exchange(&session, input);
     let _ = lookup(&session, Command::Close);
@@ -131,7 +158,8 @@ fn exchange(session: &File, input: &[u8]) -> Result<(Vec<u8>, i32)> {
 
 pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
     let (pretty, spill, args) = split_output_flags(args);
-    let (bytes, status) = invoke(file, &oxmcp_vfs::tool_input(args)?)?;
+    let input = oxmcp_vfs::tool_input(args)?;
+    let (bytes, status) = MountedTool::open(file)?.invoke(&input)?;
     write_result(
         &bytes,
         pretty,
@@ -140,4 +168,170 @@ pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
         io::stdout().lock(),
         io::stderr().lock(),
     )
+}
+
+/// Serve JSON-line tool calls until EOF with the default output policy.
+pub fn session_cli(file: &Path, input: impl io::BufRead, output: impl io::Write) -> Result<()> {
+    session_cli_with_spill(file, true, input, output)
+}
+
+/// Keep large results inline when the client disables spilling.
+pub fn session_cli_with_spill(
+    file: &Path,
+    spill: bool,
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
+    let mut bound = None;
+    crate::session::run(
+        |arguments| {
+            let tool = match &mut bound {
+                Some(tool) => tool,
+                None => bound.insert(MountedTool::open(file)?),
+            };
+            tool.invoke(arguments)
+        },
+        input,
+        output,
+        spill,
+    )
+}
+
+/// Serve the mounted tool `file` as the MCP tool `name` over JSON-RPC lines until EOF.
+pub fn serve_cli(
+    name: &str,
+    file: &Path,
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
+    let (listing, mut tool) = mounted_listing(file)?;
+    crate::mcp::run(
+        name,
+        &listing,
+        |arguments| tool.invoke(arguments),
+        input,
+        output,
+    )
+}
+
+fn mounted_listing(file: &Path) -> Result<(Listing, MountedTool)> {
+    // Bind discovery and all calls to one inode, even if a symlink changes.
+    let tool = MountedTool::open(file)?;
+    let mut script = Vec::new();
+    (&tool.tool)
+        .take(SCRIPT_LIMIT + 1)
+        .read_to_end(&mut script)?;
+    Ok((script_listing(&script), tool))
+}
+
+const SCRIPT_LIMIT: u64 = 1024 * 1024;
+
+fn script_listing(script: &[u8]) -> Listing {
+    let hints = (script.len() <= SCRIPT_LIMIT as usize)
+        .then(|| oxmcp_vfs::parse_script(script).ok())
+        .flatten();
+    hints.map_or_else(Listing::default, |metadata| Listing {
+        read_only: metadata.read_only,
+        description: metadata.description,
+        input_schema: metadata.input_schema,
+        select: None,
+    })
+}
+
+/// Expose a fixed set of independent read-only tools through one named MCP call.
+pub fn serve_group_cli(
+    name: &str,
+    files: &[OsString],
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
+    let mut members = std::collections::BTreeMap::new();
+    for (key, (path, select)) in group_files(files)? {
+        ensure!(path.is_absolute(), "TOOL_PATH must be absolute");
+        let (mut listing, tool) = mounted_listing(path)?;
+        listing.select = select;
+        members.insert(key, (listing, tool));
+    }
+    Group::new(members)?.serve(name, None, MountedTool::invoke, input, output)
+}
+
+type GroupFiles<'a> = std::collections::BTreeMap<String, (&'a Path, Option<String>)>;
+
+fn group_files(mut files: &[OsString]) -> Result<GroupFiles<'_>> {
+    let mut selections = std::collections::BTreeMap::new();
+    while let [flag, member, pointer, rest @ ..] = files
+        && flag == "--select"
+    {
+        let key = member.to_str().context("invalid --select member name")?;
+        let pointer = pointer.to_str().context("expected a JSON pointer")?;
+        ensure!(
+            pointer.starts_with('/')
+                && pointer
+                    .split('~')
+                    .skip(1)
+                    .all(|s| s.starts_with(['0', '1'])),
+            "--select requires a JSON pointer starting with /"
+        );
+        ensure!(
+            selections.insert(key, pointer).is_none(),
+            "duplicate --select member"
+        );
+        files = rest;
+    }
+    ensure!((2..=8).contains(&files.len()), "a group needs 2 to 8 tools");
+    let mut members = std::collections::BTreeMap::new();
+    for file in files {
+        let path = Path::new(file);
+        let key = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("invalid tool name")?;
+        ensure!(!members.contains_key(key), "duplicate tool name {key}");
+        members.insert(
+            key.to_owned(),
+            (path, selections.remove(key).map(str::to_owned)),
+        );
+    }
+    ensure!(selections.is_empty(), "unknown --select member");
+    Ok(members)
+}
+
+/// Bind the same group to a pinned catalog, without a filesystem mount.
+pub async fn shared_group(
+    files: &[OsString],
+    vfs: &oxmcp_vfs::Vfs,
+    view: &oxmcp_vfs::View,
+) -> Result<Group<u64>> {
+    let mut members = std::collections::BTreeMap::new();
+    for (key, (path, select)) in group_files(files)? {
+        let (server, tool) = path
+            .to_str()
+            .and_then(|s| s.split_once('/'))
+            .context("expected SERVER/TOOL")?;
+        ensure!(
+            !matches!(server, "" | "." | "..") && tool == key,
+            "expected SERVER/TOOL"
+        );
+        let mut ino = oxmcp_vfs::ROOT;
+        for part in [server, "tools", tool] {
+            ino = vfs
+                .lookup(view, ino, OsStr::new(part))
+                .map_err(|e| anyhow::anyhow!("looking up {}: {e:?}", path.display()))?
+                .ino;
+        }
+        let fh = vfs
+            .open(view, ino)
+            .await
+            .map_err(|e| anyhow::anyhow!("opening {key}: {e:?}"))?
+            .fh;
+        let bytes = vfs
+            .validate_tool(view, ino, fh)
+            .and_then(|()| vfs.read(view, ino, fh, 0, SCRIPT_LIMIT as u32 + 1));
+        vfs.release(ino, fh);
+        let bytes = bytes.map_err(|e| anyhow::anyhow!("reading {key}: {e:?}"))?;
+        let mut listing = script_listing(bytes.as_ref());
+        listing.select = select;
+        members.insert(key, (listing, ino));
+    }
+    Group::new(members)
 }

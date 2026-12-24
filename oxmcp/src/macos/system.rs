@@ -52,7 +52,7 @@ impl Signals {
     }
 }
 
-fn uid() -> u32 {
+pub(super) fn uid() -> u32 {
     // SAFETY: geteuid takes no arguments.
     unsafe { libc::geteuid() }
 }
@@ -392,7 +392,7 @@ pub struct Mountpoint {
 }
 
 impl Mountpoint {
-    pub fn prepare(path: &Path) -> Result<Self> {
+    pub fn prepare(path: &Path, background: bool) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = path
             .parent()
@@ -423,6 +423,10 @@ impl Mountpoint {
             .with_context(|| format!("opening mountpoint directory {}", path.display()))?;
         let original = Identity::of(&dir.metadata()?);
         ensure!(original == checked, "mountpoint changed during startup");
+        if background {
+            // Competing owners must settle before either one starts discovery.
+            dir.try_lock().context("claiming the owner mountpoint")?;
+        }
         let mut point = Self {
             path,
             dir,

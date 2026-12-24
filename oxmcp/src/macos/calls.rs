@@ -15,7 +15,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 pub const DIRECTORY_ID: u64 = 1 << 62;
 pub const ACK_ID: u64 = DIRECTORY_ID + 1;
 const MAX_SESSIONS: usize = 128;
-const MAX_RUNNING: usize = 8;
+pub(super) const MAX_RUNNING: usize = 8;
 const UNAVAILABLE: &[u8] = br#"{"error":{"message":"tool call could not be completed"}}"#;
 
 struct State {
@@ -307,12 +307,12 @@ impl Calls {
     }
 }
 
-struct Origin {
-    caller: Option<oxmcp_vfs::Caller>,
-    extended: bool,
+pub(super) struct Origin {
+    pub(super) caller: Option<oxmcp_vfs::Caller>,
+    pub(super) extended: bool,
 }
 
-async fn invoke(
+pub(super) async fn invoke(
     vfs: Arc<Vfs>,
     view: Arc<View>,
     ino: u64,

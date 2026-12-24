@@ -1,5 +1,8 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+#[cfg(target_os = "macos")]
+pub(crate) mod local;
+
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -395,6 +398,26 @@ impl Server {
 
     pub(crate) fn request_timeout(&self, default: Duration) -> Duration {
         self.request_timeout.unwrap_or(default)
+    }
+
+    /// An independent owner cannot borrow a client's credentials or tool policy.
+    #[cfg(target_os = "macos")]
+    pub fn validate_owner(&self) -> Result<()> {
+        ensure!(self.name.is_some(), "owner requires named servers");
+        ensure!(
+            self.pins_tools(),
+            "owner requires --read-only-tools on every server"
+        );
+        ensure!(
+            self.token_env.is_none(),
+            "owner requires a token command or file instead of --bearer-token-env"
+        );
+        Ok(())
+    }
+
+    // Both file-backed groups and shared groups admit only filtered read-only tools.
+    pub(crate) fn pins_tools(&self) -> bool {
+        cfg!(target_os = "macos") && self.tool_filter.read_only
     }
 
     /// How long this server may sit unused before it is stopped. Only a stdio server the mount
@@ -949,7 +972,10 @@ impl Connector {
             auth,
             &self.token_envs,
             ledger,
-            self.server.idle_timeout().is_some(),
+            mcp::TransportOptions {
+                idle_stop: self.server.idle_timeout().is_some(),
+                pin_session: self.server.pins_tools(),
+            },
         )
         .await
         .with_context(connecting)
@@ -1179,11 +1205,14 @@ pub(crate) struct Live {
     cache: crate::cache::Cache,
     session: std::sync::Mutex<Option<mcp::Session>>,
     guard: crate::stdio::IdleGuard,
+    expired: Option<Arc<AtomicBool>>,
     revalidation: Option<Arc<Revalidation>>,
     // What this session's requests carried and were answered with, which binds a revalidation.
     ledger: Option<Arc<credential::Ledger>>,
     catalog: watch::Sender<CatalogState>,
     background: std::sync::Mutex<Background>,
+    #[cfg(target_os = "macos")]
+    members: tokio::sync::OnceCell<std::collections::HashMap<String, [u8; 32]>>,
 }
 
 impl Live {
@@ -1204,10 +1233,52 @@ impl Live {
             }),
             session: std::sync::Mutex::new(Some(session)),
             guard: connected.guard,
+            expired: connected.expired,
             revalidation,
             ledger,
             catalog: watch::Sender::new(CatalogState::Unchecked),
+            #[cfg(target_os = "macos")]
+            members: tokio::sync::OnceCell::new(),
         })
+    }
+
+    // A background cache refresh can happen after a call. A read-only group must instead
+    // validate its pinned definitions before dispatch, on the very same leased link.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn verify_member(&self, name: &str, definition: Option<&[u8]>) -> Result<()> {
+        let expected = definition.context("missing shared tool definition")?;
+        let members = self
+            .members
+            .get_or_try_init(|| async {
+                let source = mcp::Source::live(self.client.clone())?;
+                let entries = mcp::list(
+                    &source,
+                    "tools/list",
+                    "tools",
+                    None,
+                    &crate::catalog_budget::CatalogBudget::default(),
+                )
+                .await?;
+                let mut definitions = std::collections::HashMap::new();
+                for entry in entries {
+                    let name = entry["name"].as_str().context("missing tool name")?;
+                    ensure!(
+                        definitions
+                            .insert(name.to_owned(), tree::tool_definition(&entry)?)
+                            .is_none(),
+                        "duplicate tool in shared catalog"
+                    );
+                }
+                Ok::<_, anyhow::Error>(definitions)
+            })
+            .await?;
+        // Membership was admitted only with explicit, non-destructive read-only hints.
+        // The digest includes the full schema and annotations, including absent fields.
+        ensure!(
+            members.get(name).map(<[u8; 32]>::as_slice) == Some(expected),
+            "read-only tool definition changed. Refresh the mount or group catalog."
+        );
+        Ok(())
     }
 
     pub(crate) fn client(&self) -> &mcp::Client {
@@ -1252,6 +1323,10 @@ impl Drop for Live {
 impl Link for Live {
     fn is_closed(&self) -> bool {
         self.client.is_transport_closed()
+            || self
+                .expired
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -1603,6 +1678,7 @@ async fn connect_server(
     let mcp::Connected {
         session: service,
         guard,
+        expired,
     } = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
@@ -1633,6 +1709,7 @@ async fn connect_server(
             let connected = mcp::Connected {
                 session: service,
                 guard,
+                expired,
             };
             Ok((tree, connected, source.recording()))
         }
@@ -1729,6 +1806,7 @@ pub(crate) async fn start_servers(
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
+    mode: crate::ScriptMode,
 ) -> Result<Option<Mounted>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
@@ -1736,7 +1814,10 @@ pub(crate) async fn start_servers(
         "multiple MCP servers require names"
     );
     let names = servers.iter().filter_map(|server| server.name.as_deref());
-    let paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
+    let mut paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
+    for server in &mut paths {
+        server.mode = mode;
+    }
     let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
@@ -1927,6 +2008,106 @@ fn rfc3339(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn local_discovery_replays_both_pages_without_starting_the_backend() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            OsString::from("/usr/bin/env"),
+            OsString::from("python3"),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/mcp_server.py")
+                .into_os_string(),
+            OsString::from("--tools-only"),
+            OsString::from("--writable-lookup"),
+            dir.path().join("changed").into_os_string(),
+            OsString::from("--call-log"),
+            dir.path().join("calls").into_os_string(),
+        ];
+        let open = || local::LocalServer::new("books", &args, Duration::from_secs(60), dir.path());
+        let direct = json!({"name":"lookup","arguments":{"foo":3}});
+        let cold = open().await.unwrap();
+        for initialized in [false, true] {
+            if initialized {
+                cold.rpc("initialize", &json!({"protocolVersion":"2025-03-26"}))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let error = cold.rpc("tools/call", &direct).await.unwrap().unwrap_err();
+            assert_eq!(error["code"], -32602);
+            if !initialized {
+                assert_eq!(cold.phase(), Phase::Stopped);
+            }
+        }
+        cold.shutdown().await.unwrap();
+        let cold = open().await.unwrap();
+        let error = cold.rpc("tools/call", &direct).await.unwrap().unwrap_err();
+        assert_eq!(error["code"], -32602);
+        assert_eq!(cold.phase(), Phase::Stopped);
+        assert!(!dir.path().join("calls").exists());
+        cold.shutdown().await.unwrap();
+
+        let server = open().await.unwrap();
+        let first = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
+        assert_eq!(first["tools"].as_array().unwrap().len(), 6);
+        server.shutdown().await.unwrap();
+
+        let server = open().await.unwrap();
+        let tools = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
+        assert_eq!(tools, first);
+        assert_eq!(server.phase(), Phase::Stopped);
+        std::fs::write(dir.path().join("changed"), "").unwrap();
+        assert_eq!(
+            server
+                .rpc("initialize", &json!({}))
+                .await
+                .unwrap()
+                .unwrap_err()["code"],
+            -32602
+        );
+        assert_eq!(server.phase(), Phase::Stopped);
+        server
+            .rpc(
+                "tools/call",
+                &json!({"name":"do_stuff","arguments":{"foo":1}}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let args = json!({"name":"lookup","arguments":{"foo": 3}});
+        for _ in 0..2 {
+            let error = server.rpc("tools/call", &args).await.unwrap().unwrap_err();
+            assert_eq!(error["code"], -32602);
+            let init = server
+                .rpc("initialize", &json!({"protocolVersion":"2025-03-26"}))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(init["protocolVersion"], "2025-03-26");
+        }
+        // A restart before tools/list still has the old published definition on disk.
+        server.shutdown().await.unwrap();
+        let server = open().await.unwrap();
+        let error = server.rpc("tools/call", &args).await.unwrap().unwrap_err();
+        assert_eq!(error["code"], -32602);
+        let updated = server.rpc("tools/list", &json!({})).await.unwrap().unwrap();
+        assert_ne!(updated, first);
+        server.shutdown().await.unwrap();
+        // A published snapshot is sufficient even without a list call on this listener.
+        let server = open().await.unwrap();
+        assert_eq!(server.phase(), Phase::Stopped);
+        let reply = server.rpc("tools/call", &args).await.unwrap().unwrap();
+        assert_eq!(reply["structuredContent"]["foo"], 3);
+        assert_eq!(server.phase(), Phase::Running);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "do_stuff\nlookup\n"
+        );
+        server.shutdown().await.unwrap();
+    }
 
     #[test]
     fn an_endpoint_credential_never_reaches_a_startup_error() {
@@ -3208,6 +3389,7 @@ mod tests {
             NamingPolicy::Posix,
             ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
+            crate::ScriptMode::Bash,
         )
         .await
         .unwrap()

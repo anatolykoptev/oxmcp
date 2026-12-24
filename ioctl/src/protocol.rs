@@ -1,9 +1,10 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -258,31 +259,46 @@ pub fn write_result(
     out: impl Write,
     err: impl Write,
 ) -> Result<bool> {
-    write_result_in(
-        &std::env::temp_dir(),
-        bytes,
-        pretty,
-        spill,
-        status,
-        out,
-        err,
-    )
+    let (delivered, saved) = write_result_searching(bytes, pretty, spill, status, None, out, err)?;
+    saved.keep();
+    Ok(delivered)
+}
+
+pub(crate) struct Search {
+    pub(crate) terms: String,
+    pub(crate) explicit: bool,
+}
+
+// Empty terms select section excerpts. Only explicit searches may shorten inline text.
+// The caller keeps the returned files once the result reaches its reader.
+pub(crate) fn write_result_searching(
+    bytes: &[u8],
+    pretty: bool,
+    spill: bool,
+    status: i32,
+    query: Option<Search>,
+    out: impl Write,
+    err: impl Write,
+) -> Result<(bool, Saved)> {
+    static NEXT_SUFFIX: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir();
+    let mut files = SpillFiles::new(&dir, &NEXT_SUFFIX);
+    files.query = query;
+    write_result_in(files, bytes, pretty, spill, status, out, err)
 }
 
 fn write_result_in(
-    dir: &Path,
+    mut files: SpillFiles,
     bytes: &[u8],
     pretty: bool,
     spill: bool,
     status: i32,
     out: impl Write,
     err: impl Write,
-) -> Result<bool> {
-    // The files are removed on any early return and kept once the result is out.
-    let mut files = SpillFiles::new(dir);
+) -> Result<(bool, Saved)> {
+    // The files are removed on any early return and handed back once the result is rendered.
     let delivered = render_result(&mut files, bytes, pretty, spill, status, out, err)?;
-    files.keep();
-    Ok(delivered)
+    Ok((delivered, files.keep()))
 }
 
 fn render_result(
@@ -408,7 +424,7 @@ fn spill_media_blocks(files: &mut SpillFiles, result: &mut Value) -> Result<bool
             .with_context(|| format!("decoding the base64 data of content block {index}"))?;
         decoded.push((index, media_extension(mime), bytes));
     }
-    let mut next = 0;
+    let mut next = files.start;
     for (index, extension, bytes) in &decoded {
         let (path, mut file) = files.create(extension, &mut next)?;
         file.write_all(bytes)
@@ -452,19 +468,97 @@ fn text_only_error(result: &Value) -> Option<String> {
     Some(texts.join("\n"))
 }
 
-/// The files one result writes. Dropping them removes them, so a result that
-/// fails on any step leaves no file whose path was never printed; `keep` ends
-/// their ownership once the result has been written to its destination.
+/// Saved files whose paths have not reached their reader yet. Dropping them
+/// removes them; `keep` ends their ownership once the result is delivered.
+#[derive(Debug, Default)]
+pub(crate) struct Saved(Vec<PathBuf>);
+
+// The response writer owns the final list, even when a group used worker threads.
+// Tests must never derive a path to delete by parsing a human-readable preview.
+#[cfg(test)]
+thread_local! {
+    static DELIVERED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn check_delivery<'a>(notice: &'a str, expected: &str) -> &'a str {
+    let (path, rest) = DELIVERED.with_borrow_mut(|paths| {
+        let (index, rest) = paths
+            .iter()
+            .enumerate()
+            .find_map(|(i, path)| {
+                let prefix = format!(
+                    "result saved to {} ({} bytes). ",
+                    path.display(),
+                    expected.len()
+                );
+                notice.strip_prefix(&prefix).map(|rest| (i, rest))
+            })
+            .expect("the reply must refer to a file delivered by this test");
+        (paths.swap_remove(index), rest)
+    });
+    assert!(path.symlink_metadata().unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    std::fs::remove_file(path).unwrap();
+    rest
+}
+
+#[cfg(test)]
+pub(crate) fn check_discard(notice: &str, bytes: usize) {
+    let (path, _) = notice
+        .strip_prefix("result saved to ")
+        .unwrap()
+        .split_once(&format!(" ({bytes} bytes). "))
+        .unwrap();
+    assert!(!Path::new(path).try_exists().unwrap());
+}
+
+impl Saved {
+    pub(crate) fn keep(mut self) {
+        #[cfg(test)]
+        DELIVERED.with_borrow_mut(|paths| paths.extend(self.0.iter().cloned()));
+        self.0.clear();
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn absorb(&mut self, mut other: Saved) {
+        self.0.append(&mut other.0);
+    }
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            // The call has already failed and reports its own error.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The files one result writes. They are removed unless the result is
+/// delivered, so a result that fails on any step leaves no file whose path
+/// was never printed; `keep` hands them to the caller for that decision.
+/// The files of earlier results stay, so a result starts its names at `counter`,
+/// past the names they used, and `keep` leaves `counter` past its own.
 struct SpillFiles<'a> {
     dir: &'a Path,
-    created: Vec<PathBuf>,
+    created: Saved,
+    counter: &'a AtomicU32,
+    start: u32,
+    used: u32,
+    query: Option<Search>,
 }
 
 impl<'a> SpillFiles<'a> {
-    fn new(dir: &'a Path) -> Self {
+    fn new(dir: &'a Path, counter: &'a AtomicU32) -> Self {
+        let start = counter.load(Ordering::Relaxed);
         Self {
             dir,
-            created: Vec::new(),
+            created: Saved::default(),
+            counter,
+            start,
+            used: start,
+            query: None,
         }
     }
 
@@ -484,11 +578,12 @@ impl<'a> SpillFiles<'a> {
                 .dir
                 .join(format!("oxmcp-result-{pid}-{next}.{extension}"));
             *next += 1;
+            self.used = self.used.max(*next);
             match options.open(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 result => {
                     let file = result.with_context(|| format!("creating {}", path.display()))?;
-                    self.created.push(path.clone());
+                    self.created.0.push(path.clone());
                     return Ok((path, file));
                 }
             }
@@ -496,16 +591,55 @@ impl<'a> SpillFiles<'a> {
         bail!("no free oxmcp-result-{pid}-N.{extension} name in the temporary directory")
     }
 
-    fn keep(mut self) {
-        self.created.clear();
+    fn keep(self) -> Saved {
+        self.counter.fetch_max(self.used, Ordering::Relaxed);
+        self.created
     }
 }
 
-impl Drop for SpillFiles<'_> {
-    fn drop(&mut self) {
-        for path in &self.created {
-            // The call has already failed and reports its own error.
-            let _ = std::fs::remove_file(path);
+#[derive(Debug)]
+pub enum Request {
+    Eof,
+    TooLong,
+    Line(Vec<u8>),
+}
+
+/// One request line without its newline. A line over `limit` is skipped as it
+/// is read, so it never takes more memory than the limit.
+pub fn read_request(input: &mut impl BufRead, limit: usize) -> io::Result<Request> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut started = false;
+    loop {
+        let buffer = match input.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if buffer.is_empty() {
+            return Ok(match (started, too_long) {
+                (false, _) => Request::Eof,
+                (true, true) => Request::TooLong,
+                (true, false) => Request::Line(line),
+            });
+        }
+        started = true;
+        let newline = buffer.iter().position(|&byte| byte == b'\n');
+        let chunk = &buffer[..newline.unwrap_or(buffer.len())];
+        if too_long || chunk.len() > limit - line.len() {
+            too_long = true;
+            line = Vec::new();
+        } else {
+            line.extend_from_slice(chunk);
+        }
+        let used = newline.map_or(buffer.len(), |index| index + 1);
+        input.consume(used);
+        if newline.is_some() {
+            return Ok(if too_long {
+                Request::TooLong
+            } else {
+                Request::Line(line)
+            });
         }
     }
 }
@@ -517,17 +651,47 @@ fn print_or_spill(
     spill: bool,
     out: &mut impl Write,
 ) -> Result<bool> {
-    if !spill || rendered.len() <= SPILL_BYTES {
+    let inline = rendered.len() <= SPILL_BYTES;
+    let targeted = extension == "txt"
+        && files.query.as_ref().is_some_and(|search| search.explicit)
+        && rendered.len() > 2 * SPILL_HEAD;
+    let preview = match files.query.as_ref().map(|search| search.terms.as_str()) {
+        _ if !spill || (inline && !targeted) => None,
+        Some("") if extension == "txt" => crate::bm25::sections(rendered).map(|text| {
+            (
+                "Section excerpts (partial, with line numbers). Search the file if needed.",
+                text,
+            )
+        }),
+        Some(query) if !query.is_empty() => crate::bm25::relevant(rendered, query)
+            .map(|text| ("Matching passages (line ranges refer to the file):", text)),
+        _ => None,
+    };
+    let compact = preview
+        .as_ref()
+        .is_some_and(|(_, text)| text.len() * 2 < rendered.len());
+    if !spill || (inline && !compact) {
         out.write_all(rendered)?;
         out.flush()?;
         return Ok(true);
     }
-    let (path, mut file) = files.create(extension, &mut 0)?;
+    let mut next = files.start;
+    let (path, mut file) = files.create(extension, &mut next)?;
     file.write_all(rendered)
         .with_context(|| format!("writing {}", path.display()))?;
+    if let Some((label, found)) = preview {
+        writeln!(
+            out,
+            "result saved to {} ({} bytes). {label}\n{found}",
+            path.display(),
+            rendered.len()
+        )?;
+        out.flush()?;
+        return Ok(true);
+    }
     writeln!(
         out,
-        "result saved to {} ({} bytes). Start of the file:",
+        "result saved to {} ({} bytes). Search first with oxmcp result-search -- FILE TERM...\nPreview",
         path.display(),
         rendered.len()
     )?;
@@ -613,6 +777,63 @@ mod proofs {
 mod tests {
     use super::*;
 
+    // A delivered result keeps its files, as write_result does.
+    fn write_result_in(
+        files: SpillFiles,
+        bytes: &[u8],
+        pretty: bool,
+        spill: bool,
+        status: i32,
+        out: impl Write,
+        err: impl Write,
+    ) -> Result<bool> {
+        let (delivered, saved) =
+            super::write_result_in(files, bytes, pretty, spill, status, out, err)?;
+        saved.keep();
+        Ok(delivered)
+    }
+
+    #[test]
+    fn saved_files_are_removed_unless_kept() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let text = serde_json::to_vec(&"x".repeat(SPILL_BYTES + 1)).unwrap();
+        for keep in [false, true] {
+            let counter = AtomicU32::new(0);
+            let files = SpillFiles::new(dir, &counter);
+            let (_, saved) =
+                super::write_result_in(files, &text, false, true, RUN_TEXT, Vec::new(), io::sink())
+                    .unwrap();
+            assert_eq!(file_count(dir), 1);
+            if keep {
+                saved.keep();
+            } else {
+                drop(saved);
+            }
+            assert_eq!(file_count(dir), usize::from(keep));
+        }
+    }
+
+    #[test]
+    fn a_request_read_retries_an_interrupted_read() {
+        struct Once(bool, &'static [u8]);
+
+        impl io::Read for Once {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !std::mem::replace(&mut self.0, true) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                io::Read::read(&mut self.1, buf)
+            }
+        }
+
+        let mut input = io::BufReader::new(Once(false, b"{}\n"));
+        assert!(matches!(
+            read_request(&mut input, 16),
+            Ok(Request::Line(line)) if line == b"{}"
+        ));
+    }
+
     #[test]
     fn buffered_output_reports_a_broken_pipe() {
         use std::io;
@@ -693,7 +914,7 @@ mod tests {
     }
 
     fn spill_parts(out: &[u8]) -> (std::path::PathBuf, usize, &[u8]) {
-        let marker = b" bytes). Start of the file:\n";
+        let marker = b" bytes). Search first with oxmcp result-search -- FILE TERM...\nPreview\n";
         let end = out
             .windows(marker.len())
             .position(|window| window == marker)
@@ -709,7 +930,16 @@ mod tests {
     fn run(dir: &Path, bytes: &[u8], pretty: bool, spill: bool, status: i32) -> Vec<u8> {
         let mut out = Vec::new();
         assert!(
-            write_result_in(dir, bytes, pretty, spill, status, &mut out, std::io::sink()).unwrap()
+            write_result_in(
+                SpillFiles::new(dir, &AtomicU32::new(0)),
+                bytes,
+                pretty,
+                spill,
+                status,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
         );
         out
     }
@@ -788,7 +1018,7 @@ mod tests {
         let failure = serde_json::to_vec(&serde_json::json!({"error": {"message": big}})).unwrap();
         assert!(
             !write_result_in(
-                empty.path(),
+                SpillFiles::new(empty.path(), &AtomicU32::new(0)),
                 &failure,
                 false,
                 true,
@@ -923,6 +1153,28 @@ mod tests {
     }
 
     #[test]
+    fn one_process_saves_more_results_than_the_taken_name_limit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let text = format!(r#"{{"data":"{}"}}"#, "x".repeat(SPILL_BYTES));
+        let counter = AtomicU32::new(0);
+        for suffix in 0..70 {
+            let mut out = Vec::new();
+            let files = SpillFiles::new(dir, &counter);
+            let status = RUN_SUCCEEDED;
+            let sink = std::io::sink();
+            write_result_in(files, text.as_bytes(), false, true, status, &mut out, sink).unwrap();
+            let notice = String::from_utf8(out).unwrap();
+            let path = named(dir, &format!("{suffix}.json"));
+            assert!(
+                notice.starts_with(&format!("result saved to {} (", path.display())),
+                "{notice}"
+            );
+        }
+        assert_eq!(file_count(dir), 70);
+    }
+
+    #[test]
     fn media_files_take_the_next_free_name_and_their_extension() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path();
@@ -979,8 +1231,17 @@ mod tests {
         let dir = scratch.path();
         let encoded = STANDARD.encode(vec![5u8; 900]);
         let call = |bytes: &[u8], pretty: bool, out: Box<dyn Write>| {
-            write_result_in(dir, bytes, pretty, true, RUN_CONTENT, out, std::io::sink())
-                .unwrap_err()
+            let next = AtomicU32::new(0);
+            write_result_in(
+                SpillFiles::new(dir, &next),
+                bytes,
+                pretty,
+                true,
+                RUN_CONTENT,
+                out,
+                std::io::sink(),
+            )
+            .unwrap_err()
         };
 
         // Invalid base64 fails with the block index before any file is written.
@@ -1036,7 +1297,7 @@ mod tests {
         ]))
         .unwrap();
         let error = write_result_in(
-            blocked.path(),
+            SpillFiles::new(blocked.path(), &AtomicU32::new(0)),
             &two,
             false,
             true,

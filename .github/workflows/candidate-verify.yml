@@ -5,18 +5,36 @@ on:
 permissions:
   contents: read
 jobs:
+  linux:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 pkg-config libssl-dev
+          test -c /dev/fuse
+          make preflight
   paired:
     runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 9a2ee4029dd8779000008f2cd655c3723c0bd9a7
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Build project candidate
         run: |
@@ -30,143 +48,131 @@ jobs:
           cd /tmp/candidate
           shasum -a 256 oxmcp oxmcp-tool > SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
-      - name: Prepare isolated read-only filesystem clients
+      - name: Check existing macOS tests on NFS
+        run: make preflight
+      - name: Compare loaded and on-demand stdio catalogs
+        if: success() || failure()
         run: |
           set -eu
-          cd "$RUNNER_TEMP"
-          python3 -m venv clients
-          clients/bin/pip install --quiet tiktoken==0.14.0 mcp2cli==4.4.4 psutil==7.2.2
-          npm install --no-fund --no-audit --ignore-scripts context-mode@2.2.24 @modelcontextprotocol/server-filesystem@2.5.0
-          node -v
-      - name: Verify full reads and selected events through each interface
-        run: |
-          set -eu
-          cd "$RUNNER_TEMP"
-          export PATH="$PWD/clients/bin:/tmp/candidate:$PATH"
+          ulimit -n 4096
+          python3 -m venv "$RUNNER_TEMP/env"
+          . "$RUNNER_TEMP/env/bin/activate"
+          pip install -q tiktoken==0.14.0 psutil==7.2.2 mcp2cli==4.4.4
+          export PATH="/tmp/candidate:$PATH"
           python -u - <<'PY'
           from pathlib import Path
-          import os,sys,subprocess as sp,json,tempfile,time,statistics,shutil,traceback,threading
-          import tiktoken,psutil
+          import json, subprocess as sp, os, sys, time, statistics as st, tempfile, psutil, tiktoken
           enc=tiktoken.get_encoding("o200k_base")
-          now=time.monotonic
+          tokens=lambda s:len(enc.encode(s))
+          fixture=Path("tests/mcp_server.py").resolve()
           root=Path(tempfile.mkdtemp(dir="/tmp")).resolve()
-          docs=Path.cwd()/"data"
-          docs.mkdir()
-          file=docs/"events.log"
-          raw="".join(f"{i:05} worker=queue{i%7} event="+("ZEPHYRFAIL retry_key=amber623 status=503" if i==1841 else (f"upstream timeout ticket=ALPHA{i} status=504" if i in (112,708,1361,1973) else "completed status=200"))+f" elapsed_ms={i%127}\n" for i in range(2000))
-          file.write_text(raw)
-          pattern="ZEPHYRFAIL|upstream timeout"
-          expected=[line for i,line in enumerate(raw.splitlines()) if i in [112,708,1361,1841,1973]]
-          fs=["node",str(Path("node_modules/@modelcontextprotocol/server-filesystem/dist/index.js").resolve()),"--read-only",str(docs)]
-          ctx=["node",str(Path("node_modules/context-mode/server.mjs").resolve()),"--agent","codex"]
-          me=psutil.Process()
-          def rss():
-              total=0
-              for p in me.children(recursive=True):
-                  try: total+=p.memory_info().rss
-                  except psutil.Error: pass
-              return round(total/1048576,2)
-          def measure(label,fn):
-              a=now()
-              v=fn()
-              return v,round((now()-a)*1000,3)
-          def run(arm,n):
-              home=Path(tempfile.mkdtemp(dir=root))
-              env=dict(HOME=str(home),PATH=os.environ["PATH"],TMPDIR=str(home),XDG_DATA_HOME=str(home/"data"),XDG_CONFIG_HOME=str(home/"config"))
-              mount=home/"mnt"
-              proc=None
-              def cmd(argv):
-                  return sp.check_output(argv,env=env,timeout=25,text=True)
-              def rpc(method,params):
-                  proc.stdin.write(json.dumps(dict(jsonrpc="2.0",id=1,method=method,params=params))+"\n")
-                  proc.stdin.flush()
-                  while line:=proc.stdout.readline():
-                      reply=json.loads(line)
-                      if reply.get("id")==1:return reply["result"]
-                  raise RuntimeError("connection closed")
-              def call(name,**args):
-                  v=rpc("tools/call",dict(name=name,arguments=args))
-                  text="\n".join(x["text"] for x in v["content"])
-                  if v.get("isError"):raise ValueError(text[:250])
-                  return text
-              def read():
-                  if arm=="direct":return call("read_text_file",path=str(file))
-                  if arm=="context":return call("ctx_execute",language="shell",code=f"grep -E '{pattern}' {file}")
-                  if arm=="ox":return cmd([mount/"fs/tools/read_text_file","--spill=false",json.dumps(dict(path=str(file)))])
-                  return cmd(["mcp2cli","--mcp-stdio"," ".join(fs),"read-text-file","--path",str(file)])
-              peaks=[]
-              stop=threading.Event()
-              def sample():
-                  while not stop.is_set():
-                      peaks.append(rss())
-                      stop.wait(.015)
-              sampler=threading.Thread(target=sample)
-              sampler.start()
+          clock=time.perf_counter
+          ms=lambda t:round(1000*(clock()-t),3)
+          def memory():
+              children=psutil.Process().children(recursive=True)
+              return [len(children),round(sum(p.memory_info().rss for p in children if p.is_running())/1048576,2)]
+          def exchange(p,obj):
+              p.stdin.write(json.dumps(obj)+"\n")
+              p.stdin.flush()
+              return json.loads(p.stdout.readline())
+          def rpc(p,method,**args):
+              return exchange(p,dict(jsonrpc="2.0",id=1,method=method,params=args))["result"]
+          def launch(args):
+              return sp.Popen(args,stdin=sp.PIPE,stdout=sp.PIPE,text=True)
+          def stop(p):
+              p.stdin.close()
+              if p.wait(timeout=15):raise RuntimeError("child failed")
+          def measure(call):
+              times=[]
+              for j in range(11):
+                  t=clock()
+                  assert call(j)==expected(j)
+                  times.append(ms(t))
+              return times[0],st.median(times[1:])
+          def expected(j):
+              return dict(foo=j,fixture="s000:lookup")
+          def command(name):
+              return [sys.executable,"-I","-S",str(fixture),"--tools-only","--fixture-name",name]
+          def direct(names):
+              clients=[]
+              schemas=[]
+              t=clock()
               try:
-                  start=now()
-                  if arm in ["direct","context"]:
-                      proc=sp.Popen(ctx if arm=="context" else fs,env=env,text=True,stdin=sp.PIPE,stdout=sp.PIPE)
-                      rpc("initialize",dict(protocolVersion="2025-11-25",capabilities={},clientInfo=dict(name="client",version="1")))
-                      proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-                      catalog=rpc("tools/list",{})["tools"]
-
-                  if arm=="ox":
-                      proc=sp.Popen(["oxmcp","mount","--cache-dir",home/"cache",mount,"--server","fs","stdio://","--command",*fs],env=env,stderr=sp.PIPE,text=True)
-                      for line in proc.stderr:
-                          if "Mounted " in line:break
-                      else: raise RuntimeError("mount failed")
-                  def select():
-                      value=read().strip()
-                      if arm=="context":return value
-                      if value!=raw.strip():
-                          obj=json.loads(value)
-                          value=(obj if isinstance(obj,str) else obj["content"]).strip()
-                      assert value==raw.strip(),value[:120]
-                      return sp.check_output(["grep","-E",pattern],input=value,text=True).strip()
-                  selected=select()
-                  first=round((now()-start)*1000,2)
-                  assert selected.splitlines()==expected,selected[:160]
-                  elapsed=[]
-                  for _ in range(5):
-                      value,ms=measure(arm,select)
-                      assert value==selected
-                      elapsed.append(ms)
-                  print("RESULT",arm,n,first,statistics.median(elapsed),max(peaks),rss(),len(enc.encode(selected)))
-                  if arm in ["direct","context"]:
-                      print("CATALOG",arm,len(catalog),len(enc.encode(json.dumps(catalog,separators=(",",":")))))
-                  if arm=="ox":
-                      for kind in ["default","literal","bm25"]:
-                          a=now()
-                          ans=[cmd(["oxmcp","result-search"]+(["--"+kind] if kind!="default" else [])+[str(file),*terms]) for terms in [["ZEPHYRFAIL"],["upstream","timeout"]]]
-                          print("SEARCH",kind,n,round((now()-a)*1000,2),sum(len(enc.encode(x)) for x in ans),sum(s in "".join(ans) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
-                  if arm=="context":
-                      a=now()
-                      ans=[call("ctx_index",path=str(file),source="events")]
-                      for term in ["ZEPHYRFAIL","upstream timeout"]:ans.append(call("ctx_search",queries=[term],source="events"))
-                      print("INDEX",n,round((now()-a)*1000,2),sum(len(enc.encode(x)) for x in ans),sum(s in "".join(ans[1:]) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
-                      for term in ["ZEPHYRFAIL","upstream timeout"]:
-                          value,ms=measure(term,lambda:call("ctx_search",queries=[term],source="events"))
-                          print("REUSE",n,term,ms,len(enc.encode(value)),sum(s in value for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
+                  for name in names:
+                      clients.append(launch(command(name)))
+                  for name,p in zip(names,clients):
+                      rpc(p,"initialize",protocolVersion="2025-11-25",capabilities={},clientInfo=dict(name="probe",version="1"))
+                      p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+                      page=rpc(p,"tools/list")
+                      tools=page["tools"]+rpc(p,"tools/list",cursor=page["nextCursor"])["tools"]
+                      schemas.extend([dict(tool,name=name+"__"+tool["name"]) for tool in tools if tool["name"] in ["lookup","fail","rpc_error"]])
+                  ready=ms(t)
+                  def call(j):
+                      return rpc(clients[0],"tools/call",name="lookup",arguments=dict(foo=j))["structuredContent"]
+                  first,repeat=measure(call)
+                  return [ready,first,repeat,*memory(),tokens(json.dumps(schemas,separators=(",",":")))]
               finally:
-                  stop.set()
-                  sampler.join()
-                  if proc:
-                      if arm=="ox":proc.terminate()
-                      else:proc.stdin.close()
-                      proc.wait(timeout=15)
-          print("SOURCE",len(raw),len(enc.encode(raw.strip())))
-          failures=[]
-          for i in range(3):
-              arms=["direct","ox","cli","context"]
-              for arm in arms[i:]+arms[:i]:
-                  if arm in failures:continue
-                  try:run(arm,i)
-                  except Exception:
-                      traceback.print_exc()
-                      failures.append(arm)
-          assert not failures,failures
+                  for p in clients:stop(p)
+          def mounted(names,home,warm):
+              mount=home/"mnt"
+              mount.mkdir(exist_ok=True)
+              args=["oxmcp","mount","--cache-dir",home/"cache",mount]
+              for name in names:args+=["--server",name,"stdio://","--read-only-tools","--command",*command(name)]
+              t=clock()
+              daemon=sp.Popen(args,stderr=sp.PIPE,text=True)
+              pipe=None
+              try:
+                  for line in daemon.stderr:
+                      if "Mounted " in line:break
+                      if "error" in line.lower():print(line[:300])
+                  else:raise RuntimeError("mount failed")
+                  tool=mount/names[0]/"tools/lookup"
+                  assert all((mount/n/"tools/lookup").is_file() for n in names)
+                  ready=ms(t)
+                  idle=memory()
+                  def request(j):
+                      v=exchange(pipe,dict(foo=j))
+                      assert v["ok"],str(v)[:160]
+                      return v["result"]
+                  t=clock()
+                  pipe=launch(["oxmcp-tool","session",tool,"--spill=false"])
+                  launch_ms=ms(t)
+                  first,repeat=measure(request)
+                  first=round(first+launch_ms,3)
+                  active=memory()
+                  def single(j):
+                      return json.loads(sp.check_output([tool,"--foo",str(j)],text=True))
+                  once=measure(single)
+                  value="A"*20000
+                  assert exchange(pipe,dict(value=value))["result"]==dict(value=value,fixture="s000:lookup")
+                  assert exchange(pipe,dict(value=value))["result"]==dict(value=value,fixture="s000:lookup")
+                  found=sp.check_output([mount/"search","--tools","lookup"],text=True)
+                  helptext=sp.check_output([tool,"--help"],text=True)
+                  assert "lookup" in found and "foo" in helptext
+                  print("MOUNT",len(names),warm,ready,first,repeat,idle,active,once[1],tokens(found)+tokens(helptext))
+              finally:
+                  if pipe:stop(pipe)
+                  daemon.terminate()
+                  daemon.wait(timeout=30)
+          log=root/"events.log"
+          log.write_text("".join(f"{i:05} worker=queue{i%7} event="+("ZEPHYRFAIL retry_key=amber623 status=503" if i==1841 else (f"upstream timeout ticket=ALPHA{i} status=504" if i in (112,708,1361,1973) else "completed status=200"))+f" elapsed_ms={i%127}\n" for i in range(2000)))
+          for mode in [[],["--literal"],["--bm25"]]:
+              results=[sp.check_output(["oxmcp","result-search",*mode,log,*q],text=True) for q in [["ZEPHYRFAIL"],["upstream","timeout"]]]
+              print("SEARCH",mode,sum(tokens(x) for x in results),sum(s in "".join(results) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
+          for count in [10,50,100]:
+              names=[f"s{i:03}" for i in range(count)]
+              def cli(j):
+                  result=sp.check_output(["mcp2cli","--mcp-stdio"," ".join(command(names[0])),"lookup","--foo",str(j)],text=True)
+                  return json.loads(result)
+              for n in range(3):
+                  home=root/f"run{count}_{n}"
+                  home.mkdir()
+                  print("DIRECT",count,n,direct(names))
+                  print("LAZY",count,n,direct(names[:1]))
+                  mounted(names,home,False)
+                  mounted(names,home,True)
+              try:
+                  print("CLI",count,measure(cli))
+              except Exception as error:
+                  print("CLI unavailable",count,repr(error)[:250])
           PY

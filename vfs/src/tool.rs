@@ -1,5 +1,6 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+mod args;
 mod help;
 
 use std::collections::BTreeMap;
@@ -10,6 +11,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+pub use args::{ToolArgs, parse_tool_args};
 
 use crate::{DEFAULT_BASH, MAX_TOOL_INPUT};
 
@@ -34,6 +37,44 @@ pub(crate) fn script_shebang(interpreter: &Path) -> Vec<u8> {
     let mut line = Vec::with_capacity(script_shebang_len(interpreter));
     line.extend_from_slice(b"#!");
     line.extend_from_slice(interpreter.as_os_str().as_encoded_bytes());
+    line.push(b'\n');
+    line
+}
+
+// A shebang takes one interpreter and one argument, and the kernels cut a long line.
+const HELPER_SHEBANG_ARG: &[u8] = b" script";
+const SHEBANG_LIMIT: usize = 120;
+
+// Run the helper directly when the kernel can pass its path intact, so that a call skips Bash.
+// An old helper without `script` support (script_helper false) always gets the Bash wrapper.
+fn helper_shebang(helper: &Path, script_helper: bool) -> Option<&[u8]> {
+    if !script_helper || !cfg!(target_os = "macos") || helper.file_name()? != "oxmcp-tool" {
+        return None;
+    }
+    let bytes = helper.as_os_str().as_encoded_bytes();
+    let plain = helper.to_str().is_some()
+        && bytes
+            .iter()
+            .all(|&byte| byte.is_ascii_graphic() || byte >= 0x80);
+    let fits = b"#!\n".len() + bytes.len() + HELPER_SHEBANG_ARG.len() <= SHEBANG_LIMIT;
+    (helper.is_absolute() && plain && fits).then_some(bytes)
+}
+
+pub(crate) fn tool_shebang_len(helper: &Path, interpreter: &Path, script_helper: bool) -> usize {
+    helper_shebang(helper, script_helper).map_or_else(
+        || script_shebang_len(interpreter),
+        |bytes| b"#!\n".len() + bytes.len() + HELPER_SHEBANG_ARG.len(),
+    )
+}
+
+fn tool_shebang(helper: &Path, interpreter: &Path, script_helper: bool) -> Vec<u8> {
+    let Some(bytes) = helper_shebang(helper, script_helper) else {
+        return script_shebang(interpreter);
+    };
+    let mut line = Vec::with_capacity(tool_shebang_len(helper, interpreter, script_helper));
+    line.extend_from_slice(b"#!");
+    line.extend_from_slice(bytes);
+    line.extend_from_slice(HELPER_SHEBANG_ARG);
     line.push(b'\n');
     line
 }
@@ -120,7 +161,7 @@ struct ToolHelp<'a> {
 
 impl<'a> ToolHelp<'a> {
     fn new(
-        interpreter: &Path,
+        mut header: Vec<u8>,
         name: &str,
         desc: &'a Value,
         help_limit: usize,
@@ -133,7 +174,6 @@ impl<'a> ToolHelp<'a> {
             .as_ref()
             .and_then(|options| option_table(&options.fields, &options.fallback, option_limit));
         let options = options.filter(|_| table.is_some());
-        let mut header = script_shebang(interpreter);
         help::write_header(
             &mut header,
             name,
@@ -151,25 +191,8 @@ impl<'a> ToolHelp<'a> {
     }
 }
 
-pub(crate) fn descriptor(name: &str, command: &str, desc: &Value) -> Result<Vec<u8>> {
-    let ToolHelp {
-        header,
-        default_empty,
-        options,
-        ..
-    } = ToolHelp::new(
-        Path::new(DEFAULT_BASH),
-        name,
-        desc,
-        HELP_LIMIT,
-        OPTION_LIMIT,
-    );
-    let mut help = String::new();
-    for line in std::str::from_utf8(&header)?.lines().skip(1) {
-        help.push_str(line.strip_prefix("# ").unwrap_or(""));
-        help.push('\n');
-    }
-    let (options, fallback) = options.map_or_else(
+fn option_hints(options: Option<help::Options<'_>>) -> (BTreeMap<String, String>, String) {
+    options.map_or_else(
         || (BTreeMap::new(), "json-only".into()),
         |options| {
             let fields = options
@@ -180,7 +203,28 @@ pub(crate) fn descriptor(name: &str, command: &str, desc: &Value) -> Result<Vec<
                 .collect();
             (fields, options.fallback)
         },
+    )
+}
+
+pub(crate) fn descriptor(name: &str, command: &str, desc: &Value) -> Result<Vec<u8>> {
+    let ToolHelp {
+        header,
+        default_empty,
+        options,
+        ..
+    } = ToolHelp::new(
+        script_shebang(Path::new(DEFAULT_BASH)),
+        name,
+        desc,
+        HELP_LIMIT,
+        OPTION_LIMIT,
     );
+    let mut help = String::new();
+    for line in std::str::from_utf8(&header)?.lines().skip(1) {
+        help.push_str(line.strip_prefix("# ").unwrap_or(""));
+        help.push('\n');
+    }
+    let (options, fallback) = option_hints(options);
     let help = rename_synopsis(&help, &crate::tree::component(name), command);
     Ok(serde_json::to_vec(&Descriptor::Tool {
         version: 1,
@@ -227,34 +271,83 @@ fn rename_synopsis(help: &str, old: &str, new: &str) -> String {
     renamed
 }
 
-pub(crate) fn script(executable: &Path, interpreter: &Path, name: &str, desc: &Value) -> Vec<u8> {
+pub(crate) fn script(
+    helper: &Path,
+    interpreter: &Path,
+    script_helper: bool,
+    name: &str,
+    desc: &Value,
+    read_only_filter: bool,
+) -> Vec<u8> {
     script_with_limits(
-        executable,
+        helper,
         interpreter,
+        script_helper,
         name,
         desc,
-        HELP_LIMIT,
-        OPTION_LIMIT,
+        (HELP_LIMIT, OPTION_LIMIT),
+        read_only_filter,
     )
 }
 
 fn script_with_limits(
-    executable: &Path,
+    helper: &Path,
     interpreter: &Path,
+    script_helper: bool,
     name: &str,
     desc: &Value,
-    help_limit: usize,
-    option_limit: usize,
+    (help_limit, option_limit): (usize, usize),
+    read_only_filter: bool,
 ) -> Vec<u8> {
     let ToolHelp {
         header,
         default_empty,
         table,
-        ..
-    } = ToolHelp::new(interpreter, name, desc, help_limit, option_limit);
+        options,
+    } = ToolHelp::new(
+        tool_shebang(helper, interpreter, script_helper),
+        name,
+        desc,
+        help_limit,
+        option_limit,
+    );
     let mut out = header;
     out.extend_from_slice(b"\n# --- Executable logic ---\ndriver=");
-    shell_word(&mut out, executable.as_os_str().as_encoded_bytes());
+    shell_word(&mut out, helper.as_os_str().as_encoded_bytes());
+    // macOS reads every tool's metadata back from the last line, including a Bash fallback.
+    let hints = cfg!(target_os = "macos").then(|| {
+        let (options, fallback) = option_hints(options);
+        ScriptHints {
+            read_only: read_only_filter
+                && crate::tool_filter::is_read_only(desc)
+                && !matches!(desc["annotations"].get("destructiveHint"), Some(value) if value != false),
+            default_stdin: if default_empty {
+                "--stdin-or-empty"
+            } else {
+                "-"
+            }
+            .into(),
+            options,
+            fallback,
+            input_schema: Some(&desc["inputSchema"])
+                .filter(|schema| schema["type"] == "object")
+                .filter(|schema| serialized_len(schema) <= SCHEMA_LIMIT)
+                .cloned(),
+            description: desc["description"]
+                .as_str()
+                .filter(|text| text.len() <= DESCRIPTION_LIMIT)
+                .map(str::to_owned),
+        }
+    });
+    if let Some(hints) = &hints
+        && helper_shebang(helper, script_helper).is_some()
+    {
+        // Keep explicit Bash invocation working as well as direct execution.
+        out.extend_from_slice(b"\nexec \"$driver\" script \"$0\" \"$@\"\n# ");
+        serde_json::to_writer(&mut out, hints).expect("writing string hints to a Vec");
+        out.push(b'\n');
+        return out;
+    }
     out.extend_from_slice(if default_empty {
         b"\ndefault_stdin=--stdin-or-empty"
     } else {
@@ -268,7 +361,86 @@ fn script_with_limits(
     );
     out.extend_from_slice(b"  esac\n}\n");
     out.extend_from_slice(include_bytes!("tool.sh"));
+    if let Some(hints) = &hints {
+        // The wrapper ends in `exec`, so the trailing comment is never run; it only keeps
+        // the read-only hint and schema for the macOS adapter.
+        if out.last() != Some(&b'\n') {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"# ");
+        serde_json::to_writer(&mut out, hints).expect("writing string hints to a Vec");
+        out.push(b'\n');
+    }
     out
+}
+
+// The schema and description ride in the script's last line; larger ones are left out
+// and the client sees a bare object schema.
+const SCHEMA_LIMIT: usize = 256 * 1024;
+const DESCRIPTION_LIMIT: usize = 64 * 1024;
+
+fn serialized_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScriptHints {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
+    default_stdin: String,
+    options: BTreeMap<String, String>,
+    fallback: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+pub struct ScriptTool {
+    pub read_only: bool,
+    pub input_schema: Option<Value>,
+    pub description: Option<String>,
+    pub help: String,
+    pub default_stdin: String,
+    pub options: BTreeMap<String, String>,
+    pub fallback: String,
+}
+
+#[cfg(target_os = "macos")]
+pub fn parse_script(bytes: &[u8]) -> Result<ScriptTool> {
+    let text = std::str::from_utf8(bytes)?;
+    let hints = text
+        .lines()
+        .next_back()
+        .and_then(|line| line.strip_prefix("# "))
+        .context("missing tool argument metadata")?;
+    let ScriptHints {
+        read_only,
+        default_stdin,
+        options,
+        fallback,
+        input_schema,
+        description,
+    } = serde_json::from_str(hints)?;
+    let mut help = String::new();
+    for line in text
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with('#'))
+    {
+        help.push_str(line.strip_prefix("# ").unwrap_or(""));
+        help.push('\n');
+    }
+    Ok(ScriptTool {
+        read_only,
+        input_schema,
+        description,
+        help,
+        default_stdin,
+        options,
+        fallback,
+    })
 }
 
 // tool.sh must handle exactly these names before the -- delimiter.
@@ -380,8 +552,10 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
     let shell = script(
         Path::new("oxmcp-tool"),
         Path::new(DEFAULT_BASH),
+        false,
         "nul.",
         &schema,
+        false,
     );
     let shell = std::str::from_utf8(&shell).unwrap();
     let expected_help: String = shell
@@ -449,7 +623,14 @@ fn reserved_local_options_match_the_help_page() {
         properties.insert(name.clone(), serde_json::json!({"type":"string"}));
     }
     let desc = serde_json::json!({"inputSchema":{"type":"object","properties":properties}});
-    let rendered = script(Path::new("oxmcp-tool"), Path::new(DEFAULT_BASH), "t", &desc);
+    let rendered = script(
+        Path::new("oxmcp-tool"),
+        Path::new(DEFAULT_BASH),
+        false,
+        "t",
+        &desc,
+        false,
+    );
     let text = std::str::from_utf8(&rendered).unwrap();
     for name in &candidates {
         let reserved = RESERVED_LOCAL_OPTIONS.contains(&name.as_str());
