@@ -88,6 +88,14 @@ jobs:
               console.log(JSON.stringify({jsonrpc:"2.0",id,error:{code:-32601,message:"unsupported"}}))
               return
             }
+            const marker=process.argv[3]
+            if(marker && method==="tools/list" && !require("fs").existsSync(marker)){
+              setTimeout(()=>{
+                require("fs").writeFileSync(marker,"done")
+                console.log(JSON.stringify({jsonrpc:"2.0",id,result}))
+              },3000)
+              return
+            }
             console.log(JSON.stringify({jsonrpc:"2.0",id,result}))
           })
           """)
@@ -169,9 +177,14 @@ jobs:
               mount=home/"mnt"
               mount.mkdir(exist_ok=True)
               args=["oxmcp","mount","--cache-dir",home/"cache","--idle-timeout","120"]
-              if kind in ("cold","warm"):args+=COLD_FLAGS
+              delayed=kind in ("barrier","progressive")
+              if kind in ("cold","warm") or delayed:args+=COLD_FLAGS
+              if kind=="progressive":args+=["--progressive-start"]
               args+=[mount]
-              for name in names:args+=["--server",name,"stdio://","--read-only-tools","--command",*command(name)]
+              marker=home/"listed"
+              for name in names:
+                  args+=["--server",name,"stdio://","--read-only-tools","--command",*command(name)]
+                  if delayed and name==names[1]:args.append(marker)
               t=clock()
               daemon=sp.Popen(args,stderr=sp.PIPE,text=True)
               pipe=None
@@ -190,6 +203,25 @@ jobs:
                       print(line[:160])
                   else:raise RuntimeError("mount failed")
                   tool=mount/names[0]/"tools/lookup"
+                  if delayed:
+                      def wait_for(path):
+                          until=clock()+30
+                          while not path.is_file():
+                              if clock()>until:raise RuntimeError(f"missing {path}")
+                              time.sleep(.01)
+                      wait_for(tool)
+                      pipe=launch(["oxmcp-tool","session",tool,"--spill=false"])
+                      value=exchange(pipe,dict(foo=42))
+                      elapsed=ms(t)
+                      before=not marker.exists()
+                      assert value["ok"] and value["result"]==expected(42),value
+                      stop(pipe)
+                      pipe=None
+                      wait_for(mount/"search")
+                      assert marker.exists()
+                      assert all((mount/n/"tools/lookup").is_file() for n in names)
+                      print("EARLY",json.dumps(dict(size=len(names),kind=kind,answer=elapsed,before=before,full=ms(t),peak=max([m[1] for m in samples]+[memory()[1]]))))
+                      return
                   assert all((mount/n/"tools/lookup").is_file() for n in names)
                   ready=ms(t)
                   stop_polling.set()
@@ -224,6 +256,10 @@ jobs:
                       home.mkdir()
                       mounted(names,home,kind)
                       mounted(names,home,"warm" if kind=="cold" else "cached",check=False)
+                  for kind in (["barrier","progressive"] if n!=1 else ["progressive","barrier"]):
+                      home=root/f"run{count}_{n}_{kind}"
+                      home.mkdir()
+                      mounted(names,home,kind)
           home=root/"client"
           home.mkdir()
           mounted(["s000"],home,"cold",check=True)
