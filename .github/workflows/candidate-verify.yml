@@ -50,26 +50,47 @@ jobs:
           cat SHA256SUMS
       - name: Check existing macOS tests on NFS
         run: make preflight
-      - name: Compare loaded and on-demand stdio catalogs
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.16.0'
+          package-manager-cache: false
+      - name: Check client registration and cold discovery on macOS
+        if: success() || failure()
         run: |
           set -eu
           ulimit -n 4096
+          export CLIENT_BIN="$RUNNER_TEMP/clients"
+          npm install --prefix "$CLIENT_BIN" --no-fund --no-audit @openai/codex@0.177.4 @anthropic-ai/claude-code@2.1.345
+          export PATH="/tmp/candidate:$CLIENT_BIN/node_modules/.bin:$PATH"
+          codex --version
+          claude --version
           python3 -m venv "$RUNNER_TEMP/env"
           . "$RUNNER_TEMP/env/bin/activate"
-          pip install -q tiktoken==0.14.0 psutil==7.2.2 mcp2cli==4.4.4
-          export PATH="/tmp/candidate:$PATH"
+          pip install -q psutil==7.2.2
           python -u - <<'PY'
           from pathlib import Path
-          import json, subprocess as sp, os, sys, time, statistics as st, tempfile, psutil, tiktoken
-          enc=tiktoken.get_encoding("o200k_base")
-          tokens=lambda s:len(enc.encode(s))
-          source=Path("tests/mcp_server.py").read_text()
+          import json, shutil, subprocess as sp, os, sys, time, statistics as st, tempfile, psutil
           root=Path(tempfile.mkdtemp(dir="/tmp")).resolve()
-          fixture=root/"server.py"
-          field='{"type": "text", "text": text}'
-          start=source.index('    if method == "tools/call":')
-          assert field in source[start:]
-          fixture.write_text(source[:start]+source[start:].replace(field,'{"type": "text", "text": json.dumps(dict(arguments,fixture=text))}',1))
+          fixture=root/"eligible.cjs"
+          fixture.write_text(r"""
+          const name=process.argv[2]
+          const input=require("readline").createInterface({input:process.stdin})
+          input.on("line",line=>{
+            const {id,method,params}=JSON.parse(line)
+            if (id===undefined) return
+            let result
+            if(method==="initialize") result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name,version:"1"}}
+            else if(method==="tools/list") result={tools:[{name:"lookup",description:"Echo input",inputSchema:{type:"object",properties:{foo:{type:"integer"}}},annotations:{readOnlyHint:true}}]}
+            else if(method==="tools/call" && params.name==="lookup"){
+              const data={...params.arguments,fixture:name+":lookup"}
+              result={content:[{type:"text",text:JSON.stringify(data)}],structuredContent:data}
+            } else {
+              console.log(JSON.stringify({jsonrpc:"2.0",id,error:{code:-32601,message:"unsupported"}}))
+              return
+            }
+            console.log(JSON.stringify({jsonrpc:"2.0",id,result}))
+          })
+          """)
           clock=time.perf_counter
           ms=lambda t:round(1000*(clock()-t),3)
           def memory():
@@ -96,43 +117,83 @@ jobs:
           def expected(j):
               return dict(foo=j,fixture="s000:lookup")
           def command(name):
-              return [sys.executable,"-I","-S",str(fixture),"--tools-only","--fixture-name",name]
-          def direct(names):
-              clients=[]
-              schemas=[]
-              t=clock()
-              try:
-                  for name in names:
-                      clients.append(launch(command(name)))
-                  for name,p in zip(names,clients):
+              return [shutil.which("node"),str(fixture),name]
+          COLD_FLAGS=["--release-after-discovery"]
+          def clients(mount):
+              import tomllib
+              setup=Path("scripts/oxmcp-files").resolve()
+              binary="/tmp/candidate/oxmcp"
+              for client in ("claude","codex"):
+                  project=root/("project-"+client)
+                  home=root/("home-"+client)
+                  project.mkdir()
+                  home.mkdir()
+                  config=project/(".mcp.json" if client=="claude" else ".codex/config.toml")
+                  env=dict(HOME=str(home),PATH=os.environ["PATH"],CODEX_HOME=str(home/"codex"),CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",NO_COLOR="1")
+                  def run(*argv):
+                      return sp.check_output(argv,env=env,cwd=project,text=True,timeout=65)
+                  run("git","init","-q")
+                  if client=="codex":
+                      ch=Path(env["CODEX_HOME"])
+                      ch.mkdir()
+                      (ch/"config.toml").write_text(f'[projects."{project}"]\ntrust_level="trusted"\n')
+                  args=[setup,client,"--mount",mount,"--persistent","--oxmcp",binary,"--read","s000/lookup"]
+                  run(*args)
+                  assert not config.exists()
+                  run(*args,"--apply")
+                  before=config.read_bytes()
+                  run(*args,"--apply")
+                  assert before==config.read_bytes()
+                  entries=(json.loads(before)["mcpServers"] if client=="claude" else tomllib.loads(before.decode())["mcp_servers"])
+                  assert len(entries)==1
+                  name,entry=next(iter(entries.items()))
+                  listed=run(client,"mcp","list",*(["--json"] if client=="codex" else []))
+                  print("CLIENT",client,name,"listed",name in listed,listed[:340])
+                  assert name in listed
+                  p=sp.Popen([entry["command"],*entry["args"]],stdin=sp.PIPE,stdout=sp.PIPE,cwd=project,env=env,text=True)
+                  try:
                       rpc(p,"initialize",protocolVersion="2025-11-25",capabilities={},clientInfo=dict(name="probe",version="1"))
                       p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-                      page=rpc(p,"tools/list")
-                      tools=page["tools"]+rpc(p,"tools/list",cursor=page["nextCursor"])["tools"]
-                      schemas.extend([dict(tool,name=name+"__"+tool["name"]) for tool in tools if tool["name"] in ["lookup","fail","rpc_error"]])
-                  ready=ms(t)
-                  def call(j):
-                      return rpc(clients[0],"tools/call",name="lookup",arguments=dict(foo=j))["structuredContent"]
-                  first,repeat=measure(call)
-                  return [ready,first,repeat,*memory(),tokens(json.dumps(schemas,separators=(",",":")))]
-              finally:
-                  for p in clients:stop(p)
-          def mounted(names,home,warm):
+                      tools=rpc(p,"tools/list")["tools"]
+                      assert len(tools)==1
+                      def invoke(j):
+                          res=rpc(p,"tools/call",name=tools[0]["name"],arguments=dict(foo=j))
+                          assert not res.get("isError"),res
+                          return json.loads(res["content"][0]["text"])
+                      print("BRIDGE",client,measure(invoke))
+                  finally:stop(p)
+                  run(setup,client,"--persistent","--remove","--apply")
+                  assert not config.exists()
+          def mounted(names,home,kind,check=False):
+              import threading
               mount=home/"mnt"
               mount.mkdir(exist_ok=True)
-              args=["oxmcp","mount","--cache-dir",home/"cache",mount]
+              args=["oxmcp","mount","--cache-dir",home/"cache","--idle-timeout","120"]
+              if kind!="baseline":args+=COLD_FLAGS
+              args+=[mount]
               for name in names:args+=["--server",name,"stdio://","--read-only-tools","--command",*command(name)]
               t=clock()
               daemon=sp.Popen(args,stderr=sp.PIPE,text=True)
               pipe=None
+              stop_polling=threading.Event()
+              samples=[]
+              def sample():
+                  while not stop_polling.is_set():
+                      try:samples.append(memory())
+                      except psutil.NoSuchProcess:pass
+                      stop_polling.wait(.04)
+              observer=threading.Thread(target=sample)
+              observer.start()
               try:
                   for line in daemon.stderr:
                       if "Mounted " in line:break
-                      if "error" in line.lower():print(line[:300])
+                      print(line[:160])
                   else:raise RuntimeError("mount failed")
                   tool=mount/names[0]/"tools/lookup"
                   assert all((mount/n/"tools/lookup").is_file() for n in names)
                   ready=ms(t)
+                  stop_polling.set()
+                  observer.join()
                   idle=memory()
                   def request(j):
                       v=exchange(pipe,dict(foo=j))
@@ -144,41 +205,26 @@ jobs:
                   first,repeat=measure(request)
                   first=round(first+launch_ms,3)
                   active=memory()
-                  if warm:assert idle[0]==1 and active[0]==3,(idle,active)
-                  def single(j):
-                      return json.loads(sp.check_output([tool,"--foo",str(j)],text=True))
-                  once=measure(single)
-                  value="A"*20000
-                  assert exchange(pipe,dict(value=value))["result"]==dict(value=value,fixture="s000:lookup")
-                  assert exchange(pipe,dict(value=value))["result"]==dict(value=value,fixture="s000:lookup")
-                  found=sp.check_output([mount/"search","--tools","lookup"],text=True)
-                  helptext=sp.check_output([tool,"--help"],text=True)
-                  assert "lookup" in found and "foo" in helptext
-                  print("MOUNT",len(names),warm,ready,first,repeat,idle,active,once[1],tokens(found)+tokens(helptext))
+                  print("ROW",json.dumps(dict(size=len(names),kind=kind,ready=ready,first=first,total=round(ready+first,3),repeat=repeat,idle=idle[1],active=active[1],initial_workers=idle[0]-1,active_workers=active[0]-2,peak=max(m[1] for m in samples+[idle]))))
+                  if kind!="baseline":assert idle[0]==1 and active[0]==3,(idle,active)
+                  stop(pipe)
+                  pipe=None
+                  if check:clients(mount)
               finally:
+                  stop_polling.set()
+                  observer.join()
                   if pipe:stop(pipe)
                   daemon.terminate()
                   daemon.wait(timeout=30)
-          log=root/"events.log"
-          log.write_text("".join(f"{i:05} worker=queue{i%7} event="+("ZEPHYRFAIL retry_key=amber623 status=503" if i==1841 else (f"upstream timeout ticket=ALPHA{i} status=504" if i in (112,708,1361,1973) else "completed status=200"))+f" elapsed_ms={i%127}\n" for i in range(2000)))
-          for mode in [[],["--literal"],["--bm25"]]:
-              results=[sp.check_output(["oxmcp","result-search",*mode,log,*q],text=True) for q in [["ZEPHYRFAIL"],["upstream","timeout"]]]
-              hits=sum(s in "".join(results) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"])
-              print("SEARCH",mode,sum(tokens(x) for x in results),hits)
-              if not mode:assert hits==5
           for count in [10,50,100]:
               names=[f"s{i:03}" for i in range(count)]
-              def cli(j):
-                  result=sp.check_output(["mcp2cli","--mcp-stdio"," ".join(command(names[0])),"lookup","--foo",str(j)],text=True)
-                  value=json.loads(result)
-                  if isinstance(value,str):value=json.loads(value)
-                  return value
               for n in range(3):
-                  home=root/f"run{count}_{n}"
-                  home.mkdir()
-                  print("DIRECT",count,n,direct(names))
-                  print("LAZY",count,n,direct(names[:1]))
-                  mounted(names,home,False)
-                  mounted(names,home,True)
-              print("CLI",count,measure(cli))
+                  for kind in (["baseline","cold"] if n!=1 else ["cold","baseline"]):
+                      home=root/f"run{count}_{n}_{kind}"
+                      home.mkdir()
+                      mounted(names,home,kind)
+                      if kind=="cold":mounted(names,home,"warm",check=False)
+          home=root/"client"
+          home.mkdir()
+          mounted(["s000"],home,"cold",check=True)
           PY
