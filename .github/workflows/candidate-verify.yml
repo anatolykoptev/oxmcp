@@ -30,20 +30,23 @@ jobs:
           cd /tmp/candidate
           shasum -a 256 oxmcp oxmcp-tool > SHA256SUMS
           cat SHA256SUMS
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.16.0'
+          package-manager-cache: false
       - name: Prepare isolated read-only filesystem clients
         run: |
           set -eu
           cd "$RUNNER_TEMP"
           python3 -m venv clients
           clients/bin/pip install --quiet tiktoken==0.14.0 mcp2cli==4.4.4 psutil==7.2.2
-          npm install --no-fund --no-audit --ignore-scripts node@24.16.0 context-mode@2.2.24 @modelcontextprotocol/server-filesystem@2.5.0
-          npm install --no-fund --no-audit --ignore-scripts node-darwin-arm64@24.16.0
-          node_modules/node-darwin-arm64/bin/node -v
+          npm install --no-fund --no-audit --ignore-scripts context-mode@2.2.24 @modelcontextprotocol/server-filesystem@2.5.0
+          node -v
       - name: Verify full reads and selected events through each interface
         run: |
           set -eu
           cd "$RUNNER_TEMP"
-          export PATH="$PWD/node_modules/node-darwin-arm64/bin:$PWD/clients/bin:/tmp/candidate:$PATH"
+          export PATH="$PWD/clients/bin:/tmp/candidate:$PATH"
           python -u - <<'PY'
           from pathlib import Path
           import os,sys,subprocess as sp,json,tempfile,time,statistics,shutil,traceback,threading
@@ -110,7 +113,7 @@ jobs:
                       rpc("initialize",dict(protocolVersion="2025-11-25",capabilities={},clientInfo=dict(name="client",version="1")))
                       proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
                       catalog=rpc("tools/list",{})["tools"]
-                      print("CATALOG",arm,len(catalog),len(enc.encode(json.dumps(catalog,separators=(",",":")))))
+
                   if arm=="ox":
                       proc=sp.Popen(["oxmcp","mount","--cache-dir",home/"cache",mount,"--server","fs","stdio://","--command",*fs],env=env,stderr=sp.PIPE,text=True)
                       for line in proc.stderr:
@@ -133,6 +136,13 @@ jobs:
                       assert value==selected
                       elapsed.append(ms)
                   print("RESULT",arm,n,first,statistics.median(elapsed),max(peaks),rss(),len(enc.encode(selected)))
+                  if arm in ["direct","context"]:
+                      print("CATALOG",arm,len(catalog),len(enc.encode(json.dumps(catalog,separators=(",",":")))))
+                  if arm=="ox":
+                      for kind in ["literal","bm25"]:
+                          a=now()
+                          ans=[cmd(["oxmcp","result-search"]+(["--bm25"] if kind=="bm25" else [])+[str(file),*terms]) for terms in [["ZEPHYRFAIL"],["upstream","timeout"]]]
+                          print("SEARCH",kind,n,round((now()-a)*1000,2),sum(len(enc.encode(x)) for x in ans),sum(s in "".join(ans) for s in ["amber623","ALPHA112","ALPHA708","ALPHA1361","ALPHA1973"]))
                   if arm=="context":
                       a=now()
                       ans=[call("ctx_index",path=str(file),source="events")]
