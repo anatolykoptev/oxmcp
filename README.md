@@ -185,9 +185,9 @@ When a tool saves a large text response, pass the printed file path to `oxmcp re
 oxmcp result-search "$file" upstream timeout
 ```
 
-The default search shows the best literal line and one BM25 passage from the same snapshot. The passage can match even when no line contains all the terms. The two sections have separate counts. A passage that duplicates the displayed line is omitted. Files over 32 MiB stream through literal search. If the text or query cannot be ranked, only the literal result is shown.
+By default the search returns up to 20 lines containing all search terms, with a count across the entire file. If no line matches, the summary is followed by up to three BM25 passages where supported. These passages may match only part of the query. Files over 32 MiB stream through literal search only. Check the count and truncation flag before treating the displayed lines as complete.
 
-For literal lines only, use `--literal` (20 lines) or set a count with `--limit 5`. In a session, omit both `limit` and `bm25` for combined search. Set `"bm25":false` or specify just a limit alongside the terms for literal lines.
+For literal lines only, use `--literal` (20 lines) or set a count with `--limit 5`. In a session, omit both `limit` and `bm25` for automatic selection. Set `"bm25":false` or specify just a limit alongside the terms for literal lines.
 
 The command searches the local file without calling the server again. Literal search finds lines containing all the terms in any order. The exact phrase ranks first, followed by other matches in file order. The summary counts matching lines across the file even when only a few are shown. Long lines show an excerpt. For compact JSON, use a JSON parser to count individual records.
 

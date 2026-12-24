@@ -379,7 +379,7 @@ fn result_search_session_keeps_serving_its_snapshot_after_the_file_changes() {
     let before = session.ask(&["alpha"], None);
     assert_eq!(
         before,
-        "lines=2 matches=2 phrase=2 shown=1 truncated=yes\n1:alpha beta\npassages=1 matches=1 shown=1\n1-2:alpha beta beta alpha\n"
+        "lines=2 matches=2 phrase=2 shown=2 truncated=no\n1:alpha beta\n2:beta alpha\n"
     );
     std::fs::write(&path, "alpha only\n").unwrap();
     assert_eq!(session.ask(&["alpha"], None), before);
@@ -1227,26 +1227,77 @@ mod local_http {
 }
 
 #[test]
-fn result_search_combines_one_line_and_one_passage_by_default() {
+fn result_search_prints_every_literal_hit_by_default_and_ranks_only_without_one() {
     let (_dir, path) = saved("alpha beta\nbeta alpha\nmore context\n");
-    let expected = "lines=3 matches=2 phrase=1 shown=1 truncated=yes\n1:alpha beta\npassages=1 matches=1 shown=1\n1-3:alpha beta beta alpha more context\n";
+    // Two hits: both lines, as --literal prints them, with no passage.
+    let expected = "lines=3 matches=2 phrase=1 shown=2 truncated=no\n1:alpha beta\n2:beta alpha\n";
     assert_eq!(found(&[&path, "alpha", "beta"]), expected);
+    assert_eq!(found(&["--literal", &path, "alpha", "beta"]), expected);
+    let fallback = "lines=3 matches=0 phrase=0 shown=0 truncated=no\npassages=1 matches=1 shown=1\n1-3:alpha beta beta alpha more context\n";
+    assert_eq!(found(&[&path, "alpha", "context"]), fallback);
     let mut session = Session::open(&path);
     assert_eq!(session.ask(&["alpha", "beta"], None), expected);
     assert_eq!(
         session.send(r#"{"terms":["alpha","beta"],"bm25":false}"#).1["result"],
-        found(&["--literal", &path, "alpha", "beta"])
+        expected
     );
+    assert_eq!(session.ask(&["alpha", "context"], None), fallback);
+    // An explicit limit still selects literal lines only, with no fallback.
     assert_eq!(
-        session.ask(&["alpha", "context"], None),
-        "lines=3 matches=0 phrase=0 shown=0 truncated=no\npassages=1 matches=1 shown=1\n1-3:alpha beta beta alpha more context\n"
+        session.ask(&["alpha", "context"], Some(5)),
+        "lines=3 matches=0 phrase=0 shown=0 truncated=no\n"
     );
     session.finish();
+    assert_eq!(
+        found(&["--limit", "1", &path, "alpha", "context"]),
+        "lines=3 matches=0 phrase=0 shown=0 truncated=no\n"
+    );
     let (_dir, path) = saved("...\n");
     assert_eq!(found(&[&path, "..."]), found(&["--literal", &path, "..."]));
+    // A query with no word cannot be ranked, so the literal summary stands alone.
+    assert_eq!(
+        found(&[&path, "---"]),
+        "lines=1 matches=0 phrase=0 shown=0 truncated=no\n"
+    );
     assert!(
         !result_search(&["--bm25", "--literal", &path, "x"])
             .status
             .success()
+    );
+}
+
+#[test]
+fn result_search_default_is_bounded_and_counts_every_match() {
+    let mut text = String::new();
+    for row in 1..=100 {
+        text.push_str(&format!("{row} hit\n"));
+    }
+    let (_dir, path) = saved(&text);
+    let out = found(&[&path, "hit"]);
+    assert!(out.starts_with("lines=100 matches=100 phrase=100 shown=20 truncated=yes\n1:1 hit\n"));
+    assert_eq!(out.lines().count(), 21);
+    assert_eq!(out, found(&["--literal", &path, "hit"]));
+    let mut session = Session::open(&path);
+    assert_eq!(session.ask(&["hit"], None), out);
+    session.finish();
+}
+
+#[test]
+fn result_search_streams_a_file_over_the_snapshot_bound_as_literal_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.txt");
+    let mut file = std::fs::File::create(&big).unwrap();
+    file.write_all(b"alpha one\nalpha two\n").unwrap();
+    file.set_len((32 << 20) + 1).unwrap();
+    drop(file);
+    let big = big.to_str().unwrap();
+    assert_eq!(
+        found(&[big, "alpha"]),
+        "lines=3 matches=2 phrase=2 shown=2 truncated=no\n1:alpha one\n2:alpha two\n"
+    );
+    // No ranked fallback: the file is too large for a snapshot.
+    assert_eq!(
+        found(&[big, "absent"]),
+        "lines=3 matches=0 phrase=0 shown=0 truncated=no\n"
     );
 }
