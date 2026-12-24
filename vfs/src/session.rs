@@ -34,7 +34,7 @@ pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 const IDLE_FLAG: &str = "--idle-timeout";
 const RELEASE_FLAG: &str = "--release-after-discovery";
 /// How many cold discoveries of releasing servers run at once.
-const RELEASING_DISCOVERIES: usize = 16;
+const RELEASING_DISCOVERIES: usize = 8;
 const TIMEOUT_FLAG: &str = "--request-timeout";
 /// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.5.0.
 const TIMEOUT_ALIAS: &str = "--tool-timeout";

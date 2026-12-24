@@ -93,7 +93,7 @@ are never stopped. On macOS a server whose process group runs an application is 
 its status row says idle-blocked.
 --release-after-discovery (before the mount arguments) stops each stdio server right after its
 first discovery has stored the catalog, so a cold mount does not keep every server in memory, and
-runs at most 16 such discoveries at a time. The server starts again on its first tool call or
+runs at most 8 such discoveries at a time. The server starts again on its first tool call or
 resource read and checks its catalog then. It applies only to a server that has a catalog cache,
 a nonzero --idle-timeout and no idle block; any other server keeps running as before.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
