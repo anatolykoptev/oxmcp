@@ -170,8 +170,18 @@ pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
     )
 }
 
-/// Serve JSON-line tool calls from `input` to `output` until EOF.
+/// Serve JSON-line tool calls until EOF with the default output policy.
 pub fn session_cli(file: &Path, input: impl io::BufRead, output: impl io::Write) -> Result<()> {
+    session_cli_with_spill(file, true, input, output)
+}
+
+/// Keep large results inline when the client disables spilling.
+pub fn session_cli_with_spill(
+    file: &Path,
+    spill: bool,
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
     let mut bound = None;
     crate::session::run(
         |arguments| {
@@ -183,6 +193,7 @@ pub fn session_cli(file: &Path, input: impl io::BufRead, output: impl io::Write)
         },
         input,
         output,
+        spill,
     )
 }
 

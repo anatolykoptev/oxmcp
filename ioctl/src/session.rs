@@ -12,13 +12,14 @@ fn render_with_search<Call>(
     call: &mut Call,
     request: &[u8],
     search: Option<Search>,
+    spill: bool,
 ) -> Result<(Vec<u8>, bool, Saved)>
 where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
 {
     serde_json::from_slice::<Map<String, Value>>(request).context("expected a JSON object")?;
     let (bytes, status) = call(request)?;
-    let (out, saved) = render_result(&bytes, status, search)?;
+    let (out, saved) = render_with_spill(&bytes, status, search, spill)?;
     let json = status != RUN_TEXT && serde_json::from_slice::<Value>(&out).is_ok();
     Ok((out, json, saved))
 }
@@ -29,10 +30,20 @@ pub(crate) fn render_result(
     status: i32,
     search: Option<Search>,
 ) -> Result<(Vec<u8>, Saved)> {
+    render_with_spill(bytes, status, search, true)
+}
+
+// Without `spill`, a large result stays inline and no file is written.
+fn render_with_spill(
+    bytes: &[u8],
+    status: i32,
+    search: Option<Search>,
+    spill: bool,
+) -> Result<(Vec<u8>, Saved)> {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let (delivered, saved) =
-        write_result_searching(bytes, false, true, status, search, &mut out, &mut err)?;
+        write_result_searching(bytes, false, spill, status, search, &mut out, &mut err)?;
     if !delivered {
         let message = String::from_utf8_lossy(&err);
         bail!("{}", message.strip_suffix('\n').unwrap_or(&message));
@@ -44,11 +55,11 @@ pub(crate) fn render_result(
     Ok((out, saved))
 }
 
-fn answer<Call>(call: &mut Call, request: &[u8]) -> Result<(Vec<u8>, Saved)>
+fn answer<Call>(call: &mut Call, request: &[u8], spill: bool) -> Result<(Vec<u8>, Saved)>
 where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
 {
-    let (result, json, saved) = render_with_search(call, request, None)?;
+    let (result, json, saved) = render_with_search(call, request, None, spill)?;
     let mut line = Vec::with_capacity(result.len() + 32);
     line.extend_from_slice(br#"{"ok":true,"result":"#);
     if json {
@@ -74,10 +85,12 @@ fn failure(error: &anyhow::Error) -> Result<Vec<u8>> {
 }
 
 // Answer one JSON object per input line with one JSON line each, until EOF.
+// With `spill` unset, large results stay in their response line.
 pub(crate) fn run<Call>(
     mut call: Call,
     mut input: impl BufRead,
     mut output: impl Write,
+    spill: bool,
 ) -> Result<()>
 where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
@@ -87,7 +100,7 @@ where
             match read_request(&mut input, MAX_TOOL_INPUT).context("reading a request")? {
                 Request::Eof => return Ok(()),
                 Request::TooLong => Err(anyhow::anyhow!("tool arguments exceed 8 MiB")),
-                Request::Line(request) => answer(&mut call, &request),
+                Request::Line(request) => answer(&mut call, &request, spill),
             };
         let (mut line, saved) = match answered {
             Ok(answered) => answered,
@@ -117,14 +130,22 @@ mod tests {
     where
         Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
     {
-        let (out, json, saved) = render_with_search(call, request, search)?;
+        let (out, json, saved) = render_with_search(call, request, search, true)?;
         saved.keep();
         Ok((out, json))
     }
 
-    fn session(input: &[u8], mut call: impl FnMut(&[u8]) -> Result<(Vec<u8>, i32)>) -> Vec<String> {
+    fn session(input: &[u8], call: impl FnMut(&[u8]) -> Result<(Vec<u8>, i32)>) -> Vec<String> {
+        session_spilling(input, true, call)
+    }
+
+    fn session_spilling(
+        input: &[u8],
+        spill: bool,
+        mut call: impl FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
+    ) -> Vec<String> {
         let mut output = Vec::new();
-        run(&mut call, Cursor::new(input), &mut output).unwrap();
+        run(&mut call, Cursor::new(input), &mut output, spill).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.is_empty() || text.ends_with('\n'));
         text.lines().map(str::to_owned).collect()
@@ -338,7 +359,7 @@ mod tests {
         let big = format!(r#"{{"data":"{}"}}"#, "x".repeat(SPILL_BYTES));
         let mut attempted = Vec::new();
         let call = |_: &[u8]| Ok((big.clone().into_bytes(), RUN_SUCCEEDED));
-        run(call, Cursor::new(b"{}\n"), Failing(&mut attempted)).unwrap_err();
+        run(call, Cursor::new(b"{}\n"), Failing(&mut attempted), true).unwrap_err();
         let response: Value = serde_json::from_slice(&attempted).unwrap();
         let notice = response["result"].as_str().unwrap();
         check_discard(notice, big.len() + 1);
@@ -355,7 +376,59 @@ mod tests {
                 Ok(())
             }
         }
-        let error = run(echo, Cursor::new(b"{}\n{}\n"), Closed).unwrap_err();
+        let error = run(echo, Cursor::new(b"{}\n{}\n"), Closed, true).unwrap_err();
         assert_eq!(format!("{error}"), "writing a response");
+    }
+
+    #[test]
+    fn disabled_spilling_keeps_large_results_inline_on_one_connection() {
+        let text = "t".repeat(2 * SPILL_BYTES);
+        let big = format!(r#"{{"data":"{}"}}"#, "x".repeat(SPILL_BYTES));
+        let image = format!(
+            r#"[{{"type":"image","data":"{}","mimeType":"image/png"}}]"#,
+            "A".repeat(SPILL_BYTES)
+        );
+        let error = format!(
+            r#"{{"isError":true,"error":"{}"}}"#,
+            "e".repeat(3 * SPILL_BYTES)
+        );
+        let mut calls = 0;
+        let lines = session_spilling(b"{}\n{}\n{}\n{}\n{}\n", false, |_| {
+            calls += 1;
+            match calls {
+                1 => Ok((serde_json::to_vec(&text)?, RUN_TEXT)),
+                2 => Ok((big.clone().into_bytes(), RUN_SUCCEEDED)),
+                3 => Ok((image.clone().into_bytes(), RUN_CONTENT)),
+                4 => Ok((error.clone().into_bytes(), RUN_FAILED)),
+                _ => bail!("mount changed"),
+            }
+        });
+        // One call per request, one line per call, and nothing replayed.
+        assert_eq!(calls, 5);
+        assert_eq!(lines.len(), 5);
+        for line in &lines[..3] {
+            assert!(!line.contains("result saved to"), "{line}");
+        }
+        let response = |index: usize| serde_json::from_str::<Value>(&lines[index]).unwrap();
+        assert_eq!(response(0)["result"].as_str().unwrap(), text);
+        assert_eq!(lines[1], format!(r#"{{"ok":true,"result":{big}}}"#));
+        assert_eq!(lines[2], format!(r#"{{"ok":true,"result":{image}}}"#));
+        assert_eq!(response(3)["error"].as_str().unwrap(), error);
+        assert_eq!(lines[4], r#"{"ok":false,"error":"mount changed"}"#);
+
+        // The default still saves the same results to files and keeps the JSON lines.
+        let lines = session(b"{}\n", |_| Ok((big.clone().into_bytes(), RUN_SUCCEEDED)));
+        let notice = serde_json::from_str::<Value>(&lines[0]).unwrap();
+        check_delivery(notice["result"].as_str().unwrap(), &format!("{big}\n"));
+
+        // Input limits and bad requests are unchanged without spilling.
+        let lines = session_spilling(b"[1]\n", false, echo);
+        assert!(lines[0].starts_with(r#"{"ok":false,"error":"expected a JSON object: "#));
+        let mut input = vec![b'x'; MAX_TOOL_INPUT + 1];
+        input.push(b'\n');
+        assert_eq!(
+            session_spilling(&input, false, echo),
+            [r#"{"ok":false,"error":"tool arguments exceed 8 MiB"}"#]
+        );
     }
 }
