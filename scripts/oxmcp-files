@@ -12,11 +12,12 @@ import stat
 import tempfile
 
 MAX_BYTES = 32768
+METADATA = r"sha256=(?P<digest>[0-9a-f]{64}) lead=(?P<lead>[012n])"
 BEGIN = re.compile(
-    r"^<!-- oxmcp-files:begin v1 sha256=([0-9a-f]{64}) lead=([012n]) -->(\r?)$",
+    rf"^<!-- oxmcp-files:begin v(?:1 {METADATA}|2) -->(?P<cr>\r?)$",
     re.MULTILINE,
 )
-END = re.compile(r"^<!-- oxmcp-files:end -->\r?$", re.MULTILINE)
+END = re.compile(rf"^<!-- oxmcp-files:end(?: v2 {METADATA})? -->\r?$", re.MULTILINE)
 
 
 def _read(path: Path) -> str | None:
@@ -39,7 +40,7 @@ def separator(lead: str, eol: str) -> str:
 
 
 def _find(path: Path, text: str | None):
-    """Return (begin, end) matches of the owned block, or None."""
+    """Return the managed block's markers and separator metadata, or None."""
     if text is None:
         return None
     begins = list(BEGIN.finditer(text))
@@ -49,12 +50,14 @@ def _find(path: Path, text: str | None):
     if not begins:
         return None
     begin, end = begins[0], ends[0]
-    if end.start() <= begin.end():
+    if end.start() <= begin.end() or bool(begin["digest"]) == bool(end["digest"]):
         raise ValueError(f"{path} has an ambiguous oxmcp-files block")
+    metadata = begin if begin["digest"] else end
+    lead = metadata["lead"]
     inner = text[begin.end() + 1 : end.start()].replace("\r\n", "\n")
-    if not inner.endswith("\n") or digest(inner[:-1], begin.group(2)) != begin.group(1):
+    if not inner.endswith("\n") or digest(inner[:-1], lead) != metadata["digest"]:
         raise ValueError(f"{path} has an edited oxmcp-files block")
-    return begin, end
+    return begin, end, lead
 
 
 def _check_path(project: Path, target: Path) -> None:
@@ -88,24 +91,23 @@ def plan(project: Path, client: str, body: str | None):
             return active, texts[active], texts[active]
         path = owners[0]
         text = texts[path]
-        begin, end = blocks[path]
-        eol = "\r\n" if begin.group(3) else "\n"
+        begin, end, lead = blocks[path]
+        eol = "\r\n" if begin["cr"] else "\n"
         before = text[: begin.start()]
         after = text[end.end() + 1 :]
-        joiner = separator(begin.group(2), eol)
+        joiner = separator(lead, eol)
         if not after and joiner and before.endswith(joiner):
             before = before[: -len(joiner)]
         restored = before + after
-        return path, text, None if not restored and begin.group(2) == "n" else restored
+        return path, text, None if not restored and lead == "n" else restored
 
     if owners and active not in owners:
         raise ValueError(f"remove the block in {owners[0]} first, {active} takes precedence")
     text = texts[active] or ""
     existing = blocks[active]
     if existing:
-        begin, end = existing
-        eol = "\r\n" if begin.group(3) else "\n"
-        lead = begin.group(2)
+        begin, end, lead = existing
+        eol = "\r\n" if begin["cr"] else "\n"
         before, after = text[: begin.start()], text[end.end() + 1 :]
     else:
         eol = "\r\n" if "\r\n" in text else "\n"
@@ -115,10 +117,15 @@ def plan(project: Path, client: str, body: str | None):
             lead = "n" if texts[active] is None else "0"
         before = text + separator(lead, eol)
         after = ""
+    metadata = f"sha256={digest(body, lead)} lead={lead}"
+    if client == "codex":
+        opening, closing = "begin v2", f"end v2 {metadata}"
+    else:
+        opening, closing = f"begin v1 {metadata}", "end"
     block = (
-        f"<!-- oxmcp-files:begin v1 sha256={digest(body, lead)} lead={lead} -->{eol}"
+        f"<!-- oxmcp-files:{opening} -->{eol}"
         f"{body.replace(chr(10), eol)}{eol}"
-        f"<!-- oxmcp-files:end -->{eol}"
+        f"<!-- oxmcp-files:{closing} -->{eol}"
     )
     result = before + block + after
     if client == "codex" and len(result.encode()) > MAX_BYTES:
@@ -146,7 +153,7 @@ def _command(root: Path, item: str, flag: str) -> Path:
     return path
 
 
-def instructions(root: Path, reads: list[str], large: list[str], adaptive: bool) -> str:
+def instructions(client: str, root: Path, reads: list[str], large: list[str], adaptive: bool) -> str:
     if large and not adaptive:
         raise ValueError("--large-read requires --adaptive")
     if adaptive and not (reads or large):
@@ -164,9 +171,42 @@ def instructions(root: Path, reads: list[str], large: list[str], adaptive: bool)
     big = dict.fromkeys(large)
     if ordinary.keys() & big.keys():
         raise ValueError("--read and --large-read must not repeat a tool")
-    lines = [f'- {item} → `"{_command(root, item, "--read")}"`' for item in ordinary]
+    lines = []
+    for group, flag, label in ((ordinary, "--read", ""), (big, "--large-read", " [large]")):
+        for item in group:
+            path = _command(root, item, flag)
+            if client == "codex":
+                lines.append(f"- `{item}`{label}")
+            else:
+                lines.append(f'- {item}{label} → `"{path}"`')
+    if client == "codex":
+        command = '`"MOUNT/SERVER/tools/TOOL" \'JSON_OBJECT\'`'
+        if adaptive:
+            heading = "Adaptive OxMCP reads"
+            routing = "For listed authorized reads prefer equivalent native MCP if available, else the folder."
+            if big:
+                routing += (
+                    " For subsets of [large] results always use the folder. "
+                    "Pipe `COMMAND --spill=false 'JSON_OBJECT'` to a local filter in one call."
+                )
+        elif ordinary:
+            heading = "Project tool routing"
+            routing = "For listed authorized reads use the folder even if equivalent native MCP is exposed."
+        else:
+            heading = "OxMCP reads"
+            routing = (
+                'For authorized reads prefer the folder. Discover unknown tools with `"MOUNT/search" --tools TERM`, '
+                "then use --help if needed. Keep relevant output only. Use native tools for missing paths and authorized writes."
+            )
+        guidance = [
+            f"## {heading}\n",
+            routing,
+            f"Run {command} directly. Replace MOUNT, SERVER and TOOL with literal values.",
+            f"{arguments} "
+            "Keep other routes and permissions. Respect denials. Never replay uncertain calls.",
+        ]
+        return "\n".join([*guidance, *lines, f"Mount root: `{root}`"])
     if adaptive:
-        lines.extend(f'- {item} [large] → `"{_command(root, item, "--large-read")}"`' for item in big)
         selection = (
             "For a subset of a [large] result, use the mounted command even if native MCP is available. "
             "In one shell call pipe `COMMAND --spill=false 'JSON_OBJECT'` to a local filter such as jq. "
@@ -244,7 +284,7 @@ def main() -> None:
             raise ValueError("--read requires --mount")
         if args.remove and (args.adaptive or args.large_read):
             raise ValueError("--adaptive and --large-read require --mount")
-        body = None if args.remove else instructions(args.mount, args.read, args.large_read, args.adaptive)
+        body = None if args.remove else instructions(args.client, args.mount, args.read, args.large_read, args.adaptive)
         path, old, new = plan(project, args.client, body)
         if old == new:
             print(f"Unchanged {path}")
