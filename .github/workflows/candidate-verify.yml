@@ -20,7 +20,7 @@ jobs:
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
           base: 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e
-          head: 1daafe78404dc5265c55231ef5c2c6e9e5a944b6
+          head: 9a2ee4029dd8779000008f2cd655c3723c0bd9a7
           args: --agent codex
           json-path: oxred-candidate.json
   paired:
@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 1daafe78404dc5265c55231ef5c2c6e9e5a944b6
+          ref: 9a2ee4029dd8779000008f2cd655c3723c0bd9a7
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -87,13 +87,13 @@ jobs:
       - name: Revert just the setup script and confirm the existing NFS test fails
         run: |
           set -eu
-          git restore --source=4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e -- scripts/oxmcp-files
+          git restore --source=1daafe78404dc5265c55231ef5c2c6e9e5a944b6 -- scripts/oxmcp-files
           if cargo test --locked -p oxmcp --test macos_mount -- --ignored > "$RUNNER_TEMP/revert.log" 2>&1; then
             echo "Unexpected pass on the old setup script"
             exit 1
           fi
           tail -32 "$RUNNER_TEMP/revert.log"
-          grep -F 'oxmcp-files:begin v2' "$RUNNER_TEMP/revert.log"
+          grep -F 'missing inline subset pipeline' "$RUNNER_TEMP/revert.log"
           git restore -- scripts/oxmcp-files
       - name: Exercise candidate on NFS
         run: cargo test --locked -p oxmcp --test macos_mount -- --ignored
