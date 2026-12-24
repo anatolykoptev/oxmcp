@@ -19,8 +19,8 @@ jobs:
           cache: false
       - uses: anatolykoptev/oxred@2e2ad5e0573faa2cc3e7d5956f6e7263b6df8031
         with:
-          base: 236b65a08208b60ba7d63e3d49c65db69e1621e7
-          head: 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e
+          base: 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e
+          head: 1daafe78404dc5265c55231ef5c2c6e9e5a944b6
           args: --agent codex
           json-path: oxred-candidate.json
   paired:
@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e
+          ref: 1daafe78404dc5265c55231ef5c2c6e9e5a944b6
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -41,13 +41,10 @@ jobs:
           set -eu
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
-          for build in candidate; do
-            if [ "$build" = reference ]; then git switch --detach 5b1428c22819e4757b0d0a6d50bfba87410888bc; else git switch --detach 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e; fi
-            git rev-parse HEAD
-            cargo build --release --locked -p oxmcp -p oxmcp-tool
-            mkdir "/tmp/$build"
-            cp target/release/oxmcp target/release/oxmcp-tool "/tmp/$build"
-          done
+          git rev-parse HEAD
+          cargo build --release --locked -p oxmcp -p oxmcp-tool
+          mkdir /tmp/candidate
+          cp target/release/oxmcp target/release/oxmcp-tool /tmp/candidate
           cd /tmp/candidate
           shasum -a 256 oxmcp oxmcp-tool > SHA256SUMS
           cat SHA256SUMS
@@ -57,199 +54,46 @@ jobs:
           path: /tmp/candidate
           retention-days: 3
           if-no-files-found: error
-      - name: Measure owner reuse on real NFS
+      - name: Compare project instructions on real mounts
         run: |
           set -eu
-          python3 -u - /tmp/candidate /tmp/candidate <<'PY'
-          from contextlib import contextmanager
+          git show 4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e:scripts/oxmcp-files > "$RUNNER_TEMP/old-setup"
+          python3 -u - "$RUNNER_TEMP/old-setup" <<'PYTHON'
+          import os, subprocess as sp, sys, tempfile
           from pathlib import Path
-          import subprocess as sp, time, os, sys, json, statistics, tempfile, shutil
-          from statistics import median
-          d=Path(tempfile.mkdtemp(dir='/tmp'))
-          fixture=Path('tests/mcp_server.py').resolve()
-          py=sys.executable
-          m=d/'mnt'
-          m.mkdir()
-          cache=d/'cache'
-          cache.mkdir(mode=0o700)
-          now=time.monotonic
-          def wait(predicate,p):
-              until=now()+15
-              while not predicate():
-                  assert p.poll() is None and now()<until, list(m.iterdir())
-                  time.sleep(.003)
-          @contextmanager
-          def mounted(bin,args):
-              assert not os.path.ismount(m)
-              t=now()
-              p=sp.Popen([bin/'oxmcp','mount','--cache-dir',cache,m,*args],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE)
+          exe = '/tmp/candidate/oxmcp'
+          scripts = [sys.argv[1], Path('scripts/oxmcp-files').resolve()]
+          fixture = Path('tests/mcp_server.py').resolve()
+          d = Path(tempfile.mkdtemp(dir='/tmp'))
+          guides = {}
+          for name in ['mount-a','mount-b']:
+              mount = d / name
+              pid = int(sp.check_output([exe, 'owner', '--cache-dir', d/'cache', mount, '--server','demo','stdio://','--read-only-tools','--command',sys.executable,fixture,'--tools-only'],timeout=30))
               try:
-                  yield p,t
-              except:
-                  if p.poll() is not None: print(p.stderr.read().decode()[-700:])
-                  raise
+                  for client in ['claude','codex']:
+                      for version, script in enumerate(scripts):
+                          project = Path(tempfile.mkdtemp(dir=d))
+                          sp.run([sys.executable, script, client, '--mount',mount,'--adaptive','--read','demo/lookup','--large-read','demo/fail','--apply'],cwd=project,check=True,stdout=sp.DEVNULL)
+                          text = (project / ('AGENTS.md' if client=='codex' else '.claude/rules/oxmcp.md')).read_bytes()
+                          guides[client,version,name] = text
               finally:
-                  if p.poll() is None:
-                      sp.run([bin/'oxmcp','unmount',str(p.pid)],check=True,timeout=15,capture_output=True)
-                  p.wait(timeout=15)
-                  assert not os.path.ismount(m)
-          def server(name,*args):
-              return ['--server',name,'stdio://','--command',*args]
-          def stats(tag,x):
-              print(tag,'n',len(x),'p50',round(median(x),3),'p95',round(sorted(x)[(95*len(x)-1)//100],3))
-          bins=[Path(x).resolve() for x in sys.argv[1:3]]
-          good=d/'good'
-          other=d/'other'
-          healthy=server('healthy',py,fixture,'--tools-only','--request-log',good)
-          tool=m/'healthy/tools/do_stuff'
-          def run(cmd,n):
-              return sp.check_output([*cmd,json.dumps(dict(foo=n))],timeout=10)
-          from concurrent.futures import ThreadPoolExecutor
-          exe=bins[1]/'oxmcp'
-          log=d/'requests'
-          def args(path,tag='shared',idle='60'):
-              return ['--cache-dir',d/('cache-'+tag),'--idle-timeout',idle,path,'--server','demo','stdio://','--read-only-tools','--command',py,fixture,'--tools-only','--request-log',log]
-          def start(path,tag='shared',idle='60'):
-              t=now()
-              result=sp.run([exe,'owner',*args(path,tag,idle)],capture_output=True,timeout=25)
-              assert not result.returncode,result.stderr
-              pid=int(result.stdout)
-              assert os.path.ismount(path)
-              return pid,1000*(now()-t)
-          def stop(pid,path):
-              sp.run([exe,'unmount',str(pid)],timeout=15,check=True)
-              until=now()+20
-              while os.path.ismount(path) or sp.run(['ps','-p',str(pid)],stdout=sp.DEVNULL).returncode==0:
-                  assert now()<until
-                  time.sleep(.025)
-          def read(path,n):
-              t=now()
-              out=run([path/'demo/tools/lookup'],n)
-              assert json.loads(out)=={'foo':n},out[:100]
-              return 1000*(now()-t)
-          def tree(*roots):
-              ids=set(roots)
-              table=[tuple(map(int,r.split())) for r in sp.check_output(['ps','-axo','pid=,ppid=,rss='],text=True).splitlines()]
-              while True:
-                  old=len(ids)
-                  ids.update(p for p,pp,r in table if pp in ids)
-                  if old==len(ids):break
-              return len(ids),round(sum(r for p,_,r in table if p in ids)/1024,2)
-          def handshakes():
-              events=log.read_text().splitlines()
-              print('observed backend methods',events[:18])
-              return sum(event in ('server/discover','initialize') for event in events)
-          with ThreadPoolExecutor(2) as pool:
-              attempts=list(pool.map(lambda _: sp.run([exe,'owner',*args(m)],capture_output=True,timeout=20),range(2)))
-              owners=[int(r.stdout) for r in attempts if r.returncode==0]
-              print('simultaneous starts',len(owners),[r.stderr[:260] for r in attempts])
-              assert len(owners)==1
-              pid=owners[0]
-              try:
-                  print('two simultaneous clients ms',list(pool.map(lambda n:read(m,n),range(2))))
-                  assert handshakes()==1
-                  print('one owner plus backend processes and MiB',tree(pid))
-                  second=d/'separate'
-                  other,_=start(second,'separate')
-                  try:
-                      read(second,8)
-                      print('two owners plus backends processes and MiB',tree(pid,other))
-                      assert handshakes()==2
-                  finally:stop(other,second)
-                  stats('shared warm read ms',[read(m,n) for n in range(100)])
-              finally:stop(pid,m)
-          abandoned=d/'abandoned'
-          with open(os.devnull,'rb') as bad:
-              lost=sp.run([exe,'owner',*args(abandoned,'lost')],stdout=bad,stderr=sp.PIPE,timeout=25)
-              assert lost.returncode!=0
-          time.sleep(2)
-          assert not os.path.ismount(abandoned)
-          print('lost PID output cleanup OK')
-          dur=[]; cold=[]; warm=[]
-          for n in range(30):
-              path=d/('owner'+str(n))
-              pid,elapsed=start(path,'cold'+str(n))
-              try:
-                  dur.append(elapsed)
-                  cold.append(elapsed+read(path,n))
-                  warm.append(read(path,n+1))
-              finally:stop(pid,path)
-          stats('owner startup ms',dur)
-          stats('first call including owner startup ms',cold)
-          stats('additional client call ms',warm)
-          with mounted(bins[1],['--server','demo','stdio://','--read-only-tools','--command',py,fixture,'--tools-only']) as (fresh,t):
-              wait(lambda: (m/'demo/tools/lookup').is_file(),fresh)
-              read(m,3)
-              stats('foreground warm read ms',[read(m,n) for n in range(100)])
-              control=d/'control'
-              side,_=start(control,'control')
-              try:
-                  read(control,4)
-                  values=[[],[]]
-                  for i in range(100):
-                      for arm in [i%2,1-i%2]:
-                          values[arm].append(read([m,control][arm],i))
-                  stats('paired foreground ms',values[0])
-                  stats('paired owner ms',values[1])
-              finally:stop(side,control)
-              print('foreground plus backend processes and MiB',tree(fresh.pid))
-          pid,_=start(m,'idle','2')
-          try:
-              read(m,4)
-              before=tree(pid)
-              until=now()+17
-              while tree(pid)[0]>1 and now()<until:time.sleep(.4)
-              after=tree(pid)
-              print('idle processes and MiB',before,after)
-              state=(m/'status').read_text()
-              print('framework server status',state[:500])
-              assert before[0]>1
-              if after[0]>1:
-                  assert 'idle-blocked:' in state and '.app' in state,state
-              read(m,5)
-              assert tree(pid)[0]>1
-          finally:stop(pid,m)
-          starts=d/'starts'
-          changed=d/'writable'
-          node=shutil.which('node')
-          assert node
-          backend=d/'eligible.cjs'
-          backend.write_text(r"""
-          const fs = require('fs')
-          const [starts, log, changed] = process.argv.slice(2)
-          fs.appendFileSync(starts, process.pid+'\n')
-          const input = require('readline').createInterface({input: process.stdin})
-          input.on('line', line => {
-            const {id,method,params} = JSON.parse(line)
-            if (id===undefined) return
-            let result
-            if (method==='initialize') result={protocolVersion:params.protocolVersion, capabilities:{tools:{}}, serverInfo:{name:'idle',version:'1'}}
-            else if (method==='tools/list') result={tools:[{name:'lookup',description:'Echo input',inputSchema:{type:'object',properties:{foo:{type:'integer'}}},annotations:{readOnlyHint:!fs.existsSync(changed)}}]}
-            else if (method==='tools/call') {
-              fs.appendFileSync(log, params.name+'\n')
-              result={content:[{type:'text',text:JSON.stringify(params.arguments)}],structuredContent:params.arguments}
-            } else {
-              console.log(JSON.stringify({jsonrpc:'2.0',id,error:{code:-32601,message:'unsupported'}}))
-              return
-            }
-            console.log(JSON.stringify({jsonrpc:'2.0',id,result}))
-          })
-          """)
-          idlelog=d/'eligible-log'
-          eligible=[exe,'owner','--cache-dir',d/'eligible-cache','--idle-timeout','60',m,'--server','demo','stdio://','--read-only-tools','--command',node,backend,starts,idlelog,changed]
-          pid=int(sp.check_output(eligible,timeout=25))
-          try:
-              read(m,7)
-              read(m,8)
-              assert len(starts.read_text().splitlines())==1
-              before=tree(pid)
-              time.sleep(75)
-              after=tree(pid)
-              print('eligible before/after idle 75s processes and MiB',before,after)
-              assert before[0]==2 and after[0]==1,(m/'status').read_text()
-              read(m,9)
-              assert len(starts.read_text().splitlines())==2
-              assert idlelog.read_text().splitlines()==['lookup']*3
-              print('owner unchanged, one restart, three exact dispatches OK')
-          finally:stop(pid,m)
-          PY
+                  sp.run([exe,'unmount',str(pid)],check=True,timeout=20)
+          for client in ['claude','codex']:
+              for version in range(2):
+                  a,b = [guides[client,version,name] for name in ['mount-a','mount-b']]
+                  print(client,version,'bytes',len(a),'common bytes',len(os.path.commonprefix([a,b])))
+          print('Claude same',all(guides['claude',0,k]==guides['claude',1,k] for k in ['mount-a','mount-b']))
+          PYTHON
+      - name: Revert just the setup script and confirm the existing NFS test fails
+        run: |
+          set -eu
+          git restore --source=4a81e9fab31f7e9dd43c2a7a4709bb4f40294a1e -- scripts/oxmcp-files
+          if cargo test --locked -p oxmcp --test macos_mount -- --ignored > "$RUNNER_TEMP/revert.log" 2>&1; then
+            echo "Unexpected pass on the old setup script"
+            exit 1
+          fi
+          tail -32 "$RUNNER_TEMP/revert.log"
+          grep -F 'oxmcp-files:begin v2' "$RUNNER_TEMP/revert.log"
+          git restore -- scripts/oxmcp-files
+      - name: Exercise candidate on NFS
+        run: cargo test --locked -p oxmcp --test macos_mount -- --ignored
