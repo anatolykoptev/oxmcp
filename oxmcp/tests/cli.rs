@@ -1256,7 +1256,7 @@ fn result_search_prints_every_literal_hit_by_default_and_ranks_only_without_one(
     assert_eq!(found(&[&path, "..."]), found(&["--literal", &path, "..."]));
     // A query with no word cannot be ranked, so the literal summary stands alone.
     assert_eq!(
-        found(&[&path, "---"]),
+        found(&["--", &path, "---"]),
         "lines=1 matches=0 phrase=0 shown=0 truncated=no\n"
     );
     assert!(
