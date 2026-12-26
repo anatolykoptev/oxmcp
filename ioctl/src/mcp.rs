@@ -146,11 +146,19 @@ fn tool_list(name: &str, listing: &Listing) -> Value {
     json!({"tools": [tool_entry(name, listing)]})
 }
 
+// A rendered tool result. `structured` is set only for an inline selected field.
+struct Outcome {
+    text: String,
+    is_error: bool,
+    saved: Saved,
+    structured: Option<Value>,
+}
+
 // The files the call saved are put in `saved`, to be kept once the reply is delivered.
 // Only a tool named in `tools` is called.
 fn tool_call(
     tools: &Value,
-    call: &mut impl FnMut(&str, Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
+    call: &mut impl FnMut(&str, Map<String, Value>) -> Result<Outcome, Failure>,
     mut params: Value,
     saved: &mut Saved,
 ) -> Result<Value, Failure> {
@@ -169,10 +177,13 @@ fn tool_call(
         Value::Object(arguments) => arguments,
         _ => return Err(fail(INVALID_PARAMS, "arguments must be an object")),
     };
-    let (text, is_error, files) = call(&name, arguments)?;
-    *saved = files;
-    let mut result = json!({"content": [{"type": "text"}], "isError": is_error});
-    result["content"][0]["text"] = Value::String(text);
+    let outcome = call(&name, arguments)?;
+    *saved = outcome.saved;
+    let mut result = json!({"content": [{"type": "text"}], "isError": outcome.is_error});
+    result["content"][0]["text"] = Value::String(outcome.text);
+    if let Some(structured) = outcome.structured {
+        result["structuredContent"] = structured;
+    }
     Ok(result)
 }
 
@@ -229,7 +240,7 @@ fn render(
     result: Result<(Vec<u8>, i32)>,
     query: Option<Search>,
     select: Option<&str>,
-) -> (String, bool, Saved) {
+) -> Outcome {
     let output = result.and_then(|(bytes, status)| {
         if let Some(pointer) = select
             && status != crate::RUN_FAILED
@@ -253,22 +264,37 @@ fn render(
                 estimate <= MAX_TOOL_INPUT,
                 "JSON field selection exceeds the parse budget"
             );
-            let value: Value =
+            let mut value: Value =
                 serde_json::from_slice(json).context("invalid JSON for field selection")?;
             let field = value
-                .pointer(pointer)
+                .pointer_mut(pointer)
                 .context("selected JSON field is missing")?;
-            return render_result(&serde_json::to_vec(field)?, crate::RUN_SUCCEEDED, None);
+            let selected = serde_json::to_vec(field)?;
+            let (text, saved) = render_result(&selected, crate::RUN_SUCCEEDED, None)?;
+            // A spilled field is replaced by a notice, so only an unchanged text is typed.
+            let structured = (text == selected).then(|| json!({"value": field.take()}));
+            return Ok((text, saved, structured));
         }
-        render_result(&bytes, status, query)
+        let (text, saved) = render_result(&bytes, status, query)?;
+        Ok((text, saved, None))
     });
     match output {
-        Ok((text, saved)) => {
+        Ok((text, saved, structured)) => {
             let text = String::from_utf8(text)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-            (text, false, saved)
+            Outcome {
+                text,
+                is_error: false,
+                saved,
+                structured,
+            }
         }
-        Err(error) => (format!("{error:#}"), true, Saved::default()),
+        Err(error) => Outcome {
+            text: format!("{error:#}"),
+            is_error: true,
+            saved: Saved::default(),
+            structured: None,
+        },
     }
 }
 
@@ -336,11 +362,11 @@ impl<T: Send> Group<T> {
                     Ok((bytes, members)) => (Ok((bytes, crate::RUN_SUCCEEDED)), members),
                     Err(error) => (Err(error), Saved::default()),
                 };
-                let (text, is_error, mut saved) = render(result, None, None);
-                if !is_error {
-                    saved.absorb(members);
+                let mut outcome = render(result, None, None);
+                if !outcome.is_error {
+                    outcome.saved.absorb(members);
                 }
-                Ok((text, is_error, saved))
+                Ok(outcome)
             },
             input,
             output,
@@ -368,9 +394,11 @@ fn group_call<T: Send>(
         let (request, query) =
             prepare(listing, fields).map_err(|e| anyhow::anyhow!("{key}: {}", e.message))?;
         jobs.push((key, move || {
-            let (text, error, saved) =
-                render(invoke(tool, &request), query, listing.select.as_deref());
-            (json!({"text":text,"isError":error}), saved)
+            let outcome = render(invoke(tool, &request), query, listing.select.as_deref());
+            (
+                json!({"text":outcome.text,"isError":outcome.is_error}),
+                outcome.saved,
+            )
         }));
     }
     let mut replies = Map::new();
@@ -417,7 +445,7 @@ fn has_reference(value: &Value) -> bool {
 // Files saved for the reply are put in `saved`.
 fn answer<Call>(tools: &Value, call: &mut Call, line: Vec<u8>, saved: &mut Saved) -> Option<Value>
 where
-    Call: FnMut(&str, Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
+    Call: FnMut(&str, Map<String, Value>) -> Result<Outcome, Failure>,
 {
     let Ok(mut message) = serde_json::from_slice::<Value>(&line) else {
         return Some(error_reply(
@@ -536,7 +564,7 @@ pub(crate) fn route<T>(
 fn serve_requests(
     tools: &Value,
     budget: Option<&crate::ByteBudget>,
-    mut call: impl FnMut(&str, Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
+    mut call: impl FnMut(&str, Map<String, Value>) -> Result<Outcome, Failure>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
@@ -901,11 +929,59 @@ mod tests {
     #[test]
     fn selection_rejects_dense_arrays_before_allocating_the_tree() {
         let bytes = format!(r#"{{"ok":true,"rows":[{}0]}}"#, "0,".repeat(200_000)).into_bytes();
-        let (text, is_error, _) = render(Ok((bytes, RUN_SUCCEEDED)), None, Some("/ok"));
+        let outcome = render(Ok((bytes, RUN_SUCCEEDED)), None, Some("/ok"));
         assert_eq!(
-            (text.as_str(), is_error),
+            (outcome.text.as_str(), outcome.is_error),
             ("JSON field selection exceeds the parse budget", true)
         );
+    }
+
+    #[test]
+    fn only_an_inline_selected_field_is_also_returned_as_structured_content() {
+        let big = "x".repeat(SPILL_BYTES);
+        let mut results = vec![
+            (br#"{"v":null}"#.to_vec(), RUN_SUCCEEDED),
+            (br#"{"v":{"k":[1,"x"]}}"#.to_vec(), RUN_SUCCEEDED),
+            (serde_json::to_vec(&json!({"v":big})).unwrap(), RUN_SUCCEEDED),
+            (br#"{"w":1}"#.to_vec(), RUN_SUCCEEDED),
+            (br#"{"v":1}"#.to_vec(), RUN_FAILED),
+        ]
+        .into_iter();
+        let listing = Listing {
+            select: Some("/v".into()),
+            ..Listing::default()
+        };
+        let mut output = Vec::new();
+        run(
+            "lookup",
+            &listing,
+            |_| Ok(results.next().unwrap()),
+            Cursor::new(call_request("{}").repeat(5)),
+            &mut output,
+        )
+        .unwrap();
+        let replies = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let result = |index: usize| &replies[index]["result"];
+        assert_eq!(result(0)["structuredContent"], json!({"value":null}));
+        assert_eq!(result(0)["content"][0]["text"], "null");
+        assert_eq!(
+            result(1)["structuredContent"],
+            json!({"value":{"k":[1,"x"]}})
+        );
+        assert_eq!(result(1)["content"][0]["text"], r#"{"k":[1,"x"]}"#);
+        let notice = result(2)["content"][0]["text"].as_str().unwrap();
+        check_delivery(
+            notice,
+            &format!("{}\n", serde_json::to_string(&big).unwrap()),
+        );
+        assert_eq!(result(3)["isError"], true);
+        assert_eq!(result(4)["isError"], true);
+        for index in 2..5 {
+            assert!(result(index).get("structuredContent").is_none());
+        }
     }
 
     #[test]
