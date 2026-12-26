@@ -40,7 +40,7 @@ jobs:
         run: |
           set -eu
           sw_vers
-          sysctl hw.memsize machdep.cpu.brand_string
+          sysctl hw.memsize hw.logicalcpu machdep.cpu.brand_string
           git rev-parse HEAD
           mkdir /tmp/previous "$RUNNER_TEMP/previous"
           git archive 56f96dcf9bd4059b16444e97fa194fe0501fdb5d | tar -x -C "$RUNNER_TEMP/previous"
