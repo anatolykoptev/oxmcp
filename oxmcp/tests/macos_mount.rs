@@ -1150,13 +1150,36 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 };
                 eventually(Duration::from_secs(30), || Ok(tool("fast").is_file()))
                     .with_context(|| mount.diagnostic())?;
+                let visibility = || {
+                    format!(
+                        "slow server after release: {:?}, mount log: {}",
+                        fs::read_to_string(mount.root.join("status")).map_err(|e| e.kind()),
+                        mount.diagnostic()
+                    )
+                };
                 assert!(!gate.exists());
                 assert_eq!(call("fast")?, json!({"fixture": "fast:do_stuff"}));
-                assert!(!tool("slow").exists(), "slow server listed before release");
+                // Prime negative lookups under the held backend so release must invalidate them.
+                for missing in ["slow/tools", "slow/tools/do_stuff"] {
+                    assert_eq!(
+                        fs::symlink_metadata(mount.root.join(missing))
+                            .map_err(|error| error.kind())
+                            .err(),
+                        Some(std::io::ErrorKind::NotFound),
+                        "{missing} listed before release: {}",
+                        visibility()
+                    );
+                }
                 fs::write(&gate, "")?;
+                assert_eq!(call("fast")?, json!({"fixture": "fast:do_stuff"}));
                 eventually(Duration::from_secs(30), || Ok(tool("slow").is_file()))
-                    .with_context(|| mount.diagnostic())?;
-                assert_eq!(call("slow")?, json!({"fixture": "slow:do_stuff"}));
+                    .with_context(visibility)?;
+                assert_eq!(
+                    call("slow")?,
+                    json!({"fixture": "slow:do_stuff"}),
+                    "{}",
+                    visibility()
+                );
                 stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
             }
             _ => {
