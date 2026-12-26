@@ -870,7 +870,12 @@ mod tests {
 
     #[test]
     fn a_large_document_keeps_complete_decoded_lines_and_the_original_file() {
-        let upstream = json!({"content": format!("intro\r\n# Café\n\n{}","x".repeat(SPILL_BYTES))});
+        let text = format!(
+            "intro\r\n# Café\n\n\t\"quoted\"  \n{}\n{}",
+            "x".repeat(200),
+            "y".repeat(SPILL_BYTES)
+        );
+        let upstream = json!({"content": text});
         let listing = Listing {
             read_only: true,
             input_schema: Some(json!({"type":"object","properties":{}})),
@@ -888,7 +893,8 @@ mod tests {
         let reply: Value = serde_json::from_slice(&output).unwrap();
         let preview = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(preview.contains("0: \"intro\"\n1: \"# Café\"\n2: \"\"\n"));
-        assert!(!preview.contains("3: "));
+        assert!(preview.contains(r#"3: "\t\"quoted\"  ""#));
+        assert!(!preview.contains("4: "));
         check_delivery(preview, &format!("{upstream}\n"));
     }
 

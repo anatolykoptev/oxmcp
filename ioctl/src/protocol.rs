@@ -662,12 +662,15 @@ fn document_preview(bytes: &[u8]) -> Option<String> {
     }
     let mut preview = format!("Field {}\n", serde_json::to_string(key).ok()?);
     let header = preview.len();
+    // Keep unsolicited context short, allowing a longer opening paragraph.
+    const PREFIX_BYTES: usize = 192;
     for (index, line) in text.lines().enumerate() {
-        if preview.len() + line.len() > SPILL_HEAD {
+        let limit = if index < 3 { SPILL_HEAD } else { PREFIX_BYTES };
+        if preview.len() + line.len() > limit {
             break;
         }
         let row = format!("{index}: {}\n", serde_json::to_string(line).ok()?);
-        if preview.len() + row.len() > SPILL_HEAD {
+        if preview.len() + row.len() > limit {
             break;
         }
         preview.push_str(&row);
@@ -691,7 +694,7 @@ fn print_or_spill(
         #[cfg(any(target_os = "macos", test))]
         Some("") if extension == "json" => document_preview(rendered).map(|text| {
             (
-                "Document preview (partial, zero-based lines of the decoded field):",
+                "Document preview (partial, zero-based JSON strings without line endings):",
                 text,
             )
         }),
