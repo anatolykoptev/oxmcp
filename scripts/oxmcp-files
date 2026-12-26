@@ -219,16 +219,20 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
             "Keep other routes and permissions. Respect denials. Never replay uncertain calls.",
         ]
         return "\n".join([*guidance, *lines, f"Mount root: `{root}`"])
-    if adaptive:
-        selection = (
-            "For a subset of a [large] result, use the mounted command even if native MCP is available. "
-            "In one shell call pipe `COMMAND --spill=false 'JSON_OBJECT'` to a local filter such as jq. "
-            "In other cases, " if big else "By default, "
+    def subset(command: str) -> str:
+        return (
+            f"In one shell call pipe `{command} --spill=false 'JSON_OBJECT'` to a local filter such as jq: "
+            "plain output of a large result can spill to a file and break JSON pipelines. "
+            "Never send unbounded output to the model."
         )
+
+    if adaptive:
+        scope = "any result, even one not marked [large]," if big else "any result,"
         return (
             "## Adaptive OxMCP reads\n\n"
-            "For these authorized reads only. " + selection
-            + "prefer the equivalent native MCP function when exposed. "
+            f"For these authorized reads only. For a subset of {scope} use the mounted command "
+            f"even if native MCP is available. {subset('COMMAND')} "
+            "In other cases, prefer the equivalent native MCP function when exposed. "
             "If absent, run the listed command with one quoted JSON object.\n"
             + "\n".join(lines)
             + f"\n{arguments} Keep other routes and permissions unchanged. Respect denials. Never replay an uncertain call."
@@ -238,15 +242,18 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
             "## Project tool routing\n\n"
             "For these authorized reads use the shell command below with the JSON object as "
             "one quoted argument, even when a matching native MCP function is listed. "
-            "Do not call the matching MCP function. Run the command directly without lookup.\n"
+            "Do not call the matching MCP function. Run the command directly without lookup. "
+            f"For a subset of any result: {subset('COMMAND')}\n"
             + "\n".join(lines)
             + f"\n{arguments} Keep other routes unchanged. Respect denials. Never replay an uncertain call."
         )
+    tool_path = f'"{root}/SERVER/tools/TOOL"'
     return (
         "## OxMCP reads\n\n"
         f'For authorized reads prefer the mounted folder `{root}` via shell. '
         f'Run a known tool directly as `"{root}/SERVER/tools/TOOL" \'JSON_OBJECT\'`. '
         f'For unknown names use `"{root}/search" --tools TERM`, then the selected tool with --help if needed. '
+        f"For a subset of any result: {subset(tool_path)} "
         f"{arguments} Keep only relevant output. Use native tools for missing paths and authorized writes. "
         "Honor denials and never repeat a request after uncertain delivery."
     )
