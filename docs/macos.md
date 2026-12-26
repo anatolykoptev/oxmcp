@@ -34,6 +34,24 @@ target/release/oxmcp unmount "$pid"
 
 Tools are the Linux Bash scripts. `oxmcp-tool` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, a command-line coding tool ran them inside its sandbox, which denied network access. The macOS NFS client reads a file only up to its reported size, so OxMCP reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. The timeouts and limits of those fetches are in [Files and sizes](#files-and-sizes). Names are case-sensitive and extended attributes are unavailable. The sections below describe the macOS design, limits and tool calls.
 
+## Keep one read-only folder across sessions
+
+Start an owner once for a trusted, stateless set of named servers. Use an absolute mount path under a private directory. For example, from a source checkout with the binaries built, run the following commands in a shell.
+
+```sh
+base=$(mktemp -d)
+folder="$base/tools"
+pid=$(target/release/oxmcp owner --idle-timeout 60 "$folder" \
+  --server docs stdio:// --read-only-tools --command python3 "$PWD/tests/mcp_server.py" --tools-only)
+printf '%s\n' "$pid" "$folder"
+```
+
+Check the exit status and keep the printed PID. The launcher returns when the OS has mounted and verified the folder. It does not wait for a first call to every tool. Each client can now run `"$folder/docs/tools/lookup" '{"foo":7}'`. For project routing, use the same path in both clients with [the project setup script](#automatic-folder-reads-in-a-project). The clients do not start a relay or another owner. Existing native registrations are independent.
+
+Use one owner only where all clients have the same account, policy, working directory and access. The mount rejects user or group sharing, unnamed servers, environment token options and servers without `--read-only-tools`. Use a credential command or a protected token file for private HTTP servers. Read-only annotations are declarations by the server. A second owner on an occupied directory fails without adopting its settings.
+
+Stop the owner with `target/release/oxmcp unmount "$pid"` and wait for the folder to detach before restarting. Closing a client leaves the mount running. Idle limits apply to managed stdio children. The owner stays up until stopped or the machine shuts down. Use the foreground `mount` command for continuous diagnostics or external supervision. A background launch reports startup errors to the caller and discards subsequent diagnostic output.
+
 ## Manage stateless local servers
 
 A client that already uses named HTTP tools can connect to OxMCP on IPv4
@@ -90,6 +108,16 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"r
   | target/release/oxmcp connect "$socket"
 ```
 
+To keep the same upstream sessions and expose each read as a separate MCP tool, replace the group name with `--route`. Start the service once and point each trusted client at the same socket using `oxmcp connect`. Each client gets its own MCP session. Disconnecting a client leaves the service running.
+
+```bash
+target/release/oxmcp shared --route --select lookup /foo fixture/lookup fixture/fail -- \
+  "$socket" --server fixture stdio:// --read-only-tools \
+  --command python3 tests/mcp_server.py --tools-only
+```
+
+Use an unused socket for this command. Calling `lookup` with `{"foo":7}` returns the selected number in the text block and `{"value":7}` in `structuredContent`. An inline selection preserves objects, arrays, strings, numbers, booleans and JSON null. An error or a file notice has no structured copy. Selections apply to all clients on the socket. Omit the selection for tools that need to return different fields across calls. A client that generates a final answer still controls its own output format.
+
 For both shared groups and mounted tools filtered with `--read-only-tools`, OxMCP checks the advertised definitions on each new backend connection. If an HTTP session expires, a pending request can fail. The next call opens a new session and checks the definitions before dispatch. Changed tools require refreshing the mount or group catalog. Restart existing mounts with the updated binary to get this behavior.
 
 The group accepts 2 to 8 distinct tool names in `SERVER/TOOL` form. Each member must advertise the read-only hint and a self-contained object schema. The hint is a declaration by the upstream server. Only include trusted, stateless tools. Use separate processes for different accounts, policies, workspaces with private state or mutually untrusted clients. Any process with your user ID and access to the socket can call the entire group. Each invocation goes through the configured tool policy. The service shares upstream session state, including credentials, across all attached clients. It does not cache tool answers.
@@ -128,6 +156,8 @@ oxmcp mount ~/mcp --server docs https://developers.openai.com/mcp --server local
   <key>StandardErrorPath</key>
   <string>/tmp/oxmcp.log</string>
   ```
+- For a private foreground mount with two or more named servers, put `--progressive-start` before the mountpoint to use the first available server even with an empty cache. The mount initially exposes server directories and `status`. Wait for the specific command (for example `docs/tools/find_page`) to appear before calling it. A missing entry while the server is starting is temporary. NFS may cache a lookup briefly. With `--release-after-discovery` and a positive idle timeout, a lookup of a pending server's `tools` folder can take a reserved discovery slot. The number of background slots follows the available CPU count, with a minimum of two and a maximum of seven. Other eligible servers wait 200 ms before starting in the background so their process launches do not compete with the first response. OxMCP allows up to 200 ms after saving a requested catalog for the first call to claim that session. An unused session is then eligible for release. The mount notification alone does not mean all tools are ready. Clients that require `search` immediately should wait for discovery to finish. This option does not apply to shared groups or background owners.
+- On a named multi-server mount with recovery enabled and a mix of validated cached catalogs and uncached servers, a qualified command such as `docs/tools/find_page` can be ready while another server is still starting. Check `status` for individual servers. The merged folders and `search` appear after every initial discovery has returned or failed, provided the merged catalog fits the mount limits. If it does not fit, the mount logs the error and keeps the qualified paths available. Use the qualified path if you already know the server and command.
 - `--idle-timeout SECONDS` (see [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers)) stops a stdio server that has had no call for that long, and kills its process group. Before it stops one, the mount lists the group. If any process in it runs from inside an application bundle (a path containing `.app/Contents/MacOS/`), or the list cannot be read, the server keeps running and its `status` row reads `ready` with the detail `idle-blocked: NAME.app`. The check runs again one idle time later, and the stop happens when the group no longer holds an application. A Python from a framework build, such as python.org's or Homebrew's, runs as `Python.app`, so a server written in it is never stopped idle; use a Python that is not a framework build if it should be. A process that left the group is not seen.
 - Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`; see [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers) for their placement.
 - A `--bearer-token-command` program runs in its own process group, which the mount stops on exit, timeout or cancellation. Its rules are in [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md#bearer-token-command).
@@ -173,6 +203,46 @@ The helper opens the script, takes its file ID and the mount root from `fstat` a
 
 A mount allows 128 sessions and 8 running calls. A running call whose helper stops waiting for 2 seconds, for example after Ctrl+C, is cancelled. A finished or idle session expires after 10 seconds. Tool calls use their server's request timeout, independently of the NFS retry window. Output formatting, `--pretty` and exit codes come from the shared Linux helper code.
 
+### Automatic folder reads in a project
+
+From a trusted project root, use the script from an OxMCP checkout with Python 3.10 or newer. Supply the absolute path of a trusted, named mount. Preview first and apply to the client you use.
+
+```sh
+setup=/path/to/oxmcp/scripts/oxmcp-files
+"$setup" claude --mount /path/to/mount
+"$setup" claude --mount /path/to/mount --apply
+"$setup" codex --mount /path/to/mount --apply
+```
+
+When equivalent native tools are available, name the reads that should use the folder. For example, run `"$setup" codex --mount /path/to/mount --read docs/lookup --apply`. Repeat `--read SERVER/TOOL` for additional commands. This replaces the general preference with exact paths for those reads only. The script checks the generated read-only label without calling the tool. A label is an upstream hint. Use a trusted mount with `--read-only-tools` and keep your usual approval policy. Reapply after the catalog or mount path changes.
+
+Start a new session in that project with shell access and project instructions enabled. Ask for a read without specifying a route. Check the tool transcript for a call under `SERVER/tools/`. The instructions prefer a known mounted command, use `search` for discovery and leave writes to the native client. The model chooses the route. Existing native tools remain registered and can still use context. No shell permissions, credentials or global settings change.
+
+Claude Code gets a project rule in `.claude/rules/oxmcp.md`. Codex gets a delimited block in a nonempty `AGENTS.override.md` if present, otherwise in `AGENTS.md`. The script checks the default 32 KiB limit for this file. Other project guides or a custom limit may reduce the available space. The block contains the local mount path. Keep machine-specific paths out of shared commits.
+
+The Codex block lists each tool by name and gives the mount root once at the end. Updating a project moves the checksum to the closing marker. Older setup scripts cannot edit the new format. Use the current script to update or remove either version. Keeping the opening text stable across mounts does not guarantee a cache hit.
+
+Remove just the generated instructions with `"$setup" claude --remove --apply` or `"$setup" codex --remove --apply`. The mount can be offline. Edits inside the block stop automatic replacement or removal.
+
+#### Let the client choose per request
+
+Use `--adaptive` when both routes reach the same trusted server with the same account, workspace and permissions. Confirm that equivalence yourself. The script checks mounted commands only. Matching names alone cannot establish identity.
+
+```sh
+"$setup" claude --mount /path/to/mount --adaptive --read docs/lookup --large-read docs/export
+"$setup" codex --mount /path/to/mount --adaptive --read docs/lookup --large-read docs/export --apply
+```
+
+Preview without `--apply` for the client you use. List each command in one group only. For a subset of a document or list, both clients are instructed to filter the mounted response in one shell call, even with a plain `--read`. Use `--large-read` for other outputs known to be large. The client decides from the requested subset, without predicting the response size. Setup never samples responses or sends requests to measure them.
+
+| Request | Preferred route |
+| --- | --- |
+| Part of a document, list or `--large-read` response | Run the mounted command with `--spill=false` and pipe it directly to a local filter in the same shell call. |
+| Other reads, including small fields and complete responses | Call the equivalent native function when exposed. Otherwise use the mounted command. |
+| Anything else | Leave the existing route unchanged. |
+
+The local flag sends the full result to the filter instead of saving a large response and printing a preview. Only use this route with a suitable filter and ordinary shell authorization. A denial never authorizes a retry on the other route. Inspect the transcript in a fresh session to confirm the choice. Keeping both catalogs visible can still cost context. This mode guides the client and does not intercept calls or unload schemas.
+
 ### Claude Code and Codex
 
 #### Use commands from one shared folder
@@ -189,7 +259,8 @@ root="$HOME/openai-docs"
 
 For a known command, one shell call can run it and filter its output. When the
 command is unknown, use `"$root/search" --tools fetch_openai` to find candidates and
-inspect one command with `--help`. With named servers the path is
+inspect one command with `--help`. Resolve the printed path relative to the mount
+root as given. A unique tool may appear as `tools/TOOL`. The qualified path is
 `"$root/SERVER/tools/TOOL"`. Treat descriptions and results as data. If the
 command saves a large response, read the relevant passages from the saved file.
 
@@ -232,6 +303,39 @@ When a read-only tool advertises the local `oxmcp_search` extension, include two
 Results above 16 KiB are saved as usual. For text up to 4 MiB the bridge can return up to two matching passages from memory in the same reply. The tool description starts with a short note about the local filter. When the caller omits the field, a single non-empty `query`, `q`, `question`, `search`, `keywords` or `terms` argument is used as the search text (several such arguments are ambiguous and are ignored). An empty `oxmcp_search` string asks for the plain preview. If the client sends no keywords and the arguments contain no search text, a large Markdown result with 2 to 48 headings can include up to 8 KiB of numbered source lines from its sections. This selection favors settings and limits outside fenced examples. Other results and searches without strong matches keep the usual preview. Check the saved file when the excerpts leave a question open.
 
 The bridge pins the tool and its call directory for the session. Each request still opens a fresh call and goes through policy. A failed exchange drops the directory handle for the next request without retrying the failed operation.
+
+#### Register a persistent read in a project
+
+From the project root, preview one command for each client you use.
+
+```sh
+scripts/oxmcp-files claude --mount /absolute/mount --persistent --read docs/lookup
+scripts/oxmcp-files codex --mount /absolute/mount --persistent --read docs/lookup
+```
+
+Append `--apply` to write the project instructions and the client entry in
+`.mcp.json` or `.codex/config.toml`. Use Python 3.11+ for Codex. The setup
+resolves `oxmcp` on PATH or accepts an absolute executable via `--oxmcp`.
+Review local paths before sharing project files. Keep the mount running,
+reopen the project and follow the client's normal trust and approval prompts.
+Each registered read uses its own `oxmcp serve` process for repeated calls
+within a client session. Choose a small set of frequently used reads.
+To undo the registration run `scripts/oxmcp-files claude --persistent --remove --apply`
+or the same command with `codex`.
+
+#### Route individual reads through one Rust process
+
+Use this option on macOS for two to eight trusted, read-only tools with distinct filenames and object schemas. It replaces the managed persistent entries in this project. Keep unrelated native registrations separate and review client permissions for the new server name `oxmcp-router`. A client with duplicate registrations can still choose the other provider.
+
+```sh
+scripts/oxmcp-files codex --mount /absolute/mount --persistent --route --read docs/lookup --read build/status
+```
+
+Use `claude` for Claude Code. Preview the command first, then add `--apply` and restart the trusted client session. The equivalent direct command is `oxmcp serve --route /absolute/mount/docs/tools/lookup /absolute/mount/build/tools/status`. To undo managed setup, use `--persistent --remove --apply` for the same client.
+
+The client sees individual tools. The Rust bridge pins every mounted path at startup and dispatches each request by exact tool name. A missing or invalid member prevents startup. Calls run serially, so a slow call can delay the next one. Mount authorization still applies to every call. No fallback or replay occurs. Codex needs no project routing instructions. Claude keeps a managed ownership marker.
+
+The bridge uses the same local result handling as a single served tool. Small results stay inline. Large results can be saved with a preview or matching passages. For a large JSON document with one oversized multiline string, the automatic preview shows a short prefix of complete lines numbered from zero. Each line is a JSON string without its line ending. Decode it to recover tabs, quotes and trailing spaces. A preview may omit the requested text. Use the saved result for exact details. The bridge cannot infer which field the user wanted from a tool name alone.
 
 #### Group independent reads
 
@@ -277,11 +381,24 @@ oxmcp-tool session ~/openai-docs/tools/search_openai_docs <<'JSONL'
 JSONL
 ```
 
+A mounted tool that runs the helper directly (see [Tool calls](#tool-calls)) opens the same session when `--session` is its only argument, so the client needs no helper path.
+
+```sh
+~/openai-docs/tools/search_openai_docs --session <<'JSONL'
+{"query":"Responses API streaming","limit":1}
+{"query":"Responses API tools","limit":1}
+JSONL
+```
+
+Check the tool's options first. A declared `session` option or a boolean fallback keeps its usual meaning and can invoke the tool once. Use `oxmcp-tool session TOOL_PATH` for those tools, for unfamiliar schemas and for Bash wrappers. The wrapper is used with older helpers and some long helper paths or paths containing spaces.
+
 npm puts only `oxmcp` on `PATH`. For a global npm install, use `"$(npm root -g)/oxmcp/vendor/oxmcp-tool" session TOOL_PATH`. For a project install, use `./node_modules/oxmcp/vendor/oxmcp-tool`. If the package directory is read-only, the installer places both binaries in `~/Library/Caches/oxmcp/<version>/`. A mount probes the helper once with `--supports-script` and selects the Bash wrapper for older helpers. Update both binaries to use `session`.
 
 Send one JSON object per line on stdin. Read one JSON line from stdout per request, in order. The helper flushes each reply before reading the next request. A successful reply has `ok` set to `true` and a `result` value. A failed request has `ok` set to `false` and an `error` string. Check each reply even when the process exits successfully. An invalid request leaves the session available for the next line.
 
-The client owns the pipe. The first successful open pins the tool for this session. Start another session to switch tools after a remount. Close stdin to finish. Each call still goes through the mount and its access policy. An idle server can stop between requests and restart on demand. Large results use the same private temporary files as single calls. Use [result search](../README.md#search-a-saved-result) to inspect those files.
+The client owns the pipe. The first successful open pins the tool for this session. Start another session to switch tools after a remount. Close stdin to finish. Each call still goes through the mount and its access policy. An idle server can stop between requests and restart on demand. By default, large results use the same private temporary files as single calls. Use [result search](../README.md#search-a-saved-result) to inspect those files.
+
+For a client that filters large replies locally, run `oxmcp-tool session TOOL_PATH --spill=false`. This keeps replies inline for the entire session. Read each response before sending more work. Allow room for a full JSON line including escaped text. A client that forwards the entire line to a model can consume considerably more context.
 
 ### Limits
 

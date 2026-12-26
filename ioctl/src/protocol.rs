@@ -514,6 +514,11 @@ pub(crate) fn check_discard(notice: &str, bytes: usize) {
 }
 
 impl Saved {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn keep(mut self) {
         #[cfg(test)]
         DELIVERED.with_borrow_mut(|paths| paths.extend(self.0.iter().cloned()));
@@ -644,6 +649,40 @@ pub fn read_request(input: &mut impl BufRead, limit: usize) -> io::Result<Reques
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn document_preview(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > crate::bm25::AUTO_LIMIT
+        || crate::lookup::parse_allocation(bytes)? > MAX_TOOL_INPUT
+    {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let mut documents = value.as_object()?.iter().filter_map(|(key, value)| {
+        let text = value.as_str()?;
+        (text.len() > SPILL_BYTES && text.contains('\n')).then_some((key, text))
+    });
+    let (key, text) = documents.next()?;
+    if documents.next().is_some() || key.len() > SPILL_HEAD {
+        return None;
+    }
+    let mut preview = format!("Field {}\n", serde_json::to_string(key).ok()?);
+    let header = preview.len();
+    // Keep unsolicited context short, allowing a longer opening paragraph.
+    const PREFIX_BYTES: usize = 192;
+    for (index, line) in text.lines().enumerate() {
+        let limit = if index < 3 { SPILL_HEAD } else { PREFIX_BYTES };
+        if preview.len() + line.len() > limit {
+            break;
+        }
+        let row = format!("{index}: {}\n", serde_json::to_string(line).ok()?);
+        if preview.len() + row.len() > limit {
+            break;
+        }
+        preview.push_str(&row);
+    }
+    (preview.len() > header).then_some(preview)
+}
+
 fn print_or_spill(
     files: &mut SpillFiles,
     rendered: &[u8],
@@ -657,6 +696,13 @@ fn print_or_spill(
         && rendered.len() > 2 * SPILL_HEAD;
     let preview = match files.query.as_ref().map(|search| search.terms.as_str()) {
         _ if !spill || (inline && !targeted) => None,
+        #[cfg(any(target_os = "macos", test))]
+        Some("") if extension == "json" => document_preview(rendered).map(|text| {
+            (
+                "Document preview (partial, zero-based JSON strings without line endings):",
+                text,
+            )
+        }),
         Some("") if extension == "txt" => crate::bm25::sections(rendered).map(|text| {
             (
                 "Section excerpts (partial, with line numbers). Search the file if needed.",

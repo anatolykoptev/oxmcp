@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures::future::BoxFuture;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::catalog_cache;
@@ -32,6 +32,10 @@ pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
 const IDLE_FLAG: &str = "--idle-timeout";
+const PROGRESSIVE_FLAG: &str = "--progressive-start";
+const RELEASE_FLAG: &str = "--release-after-discovery";
+/// How many cold discoveries of releasing servers run at once.
+const RELEASING_DISCOVERIES: usize = 8;
 const TIMEOUT_FLAG: &str = "--request-timeout";
 /// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.5.0.
 const TIMEOUT_ALIAS: &str = "--tool-timeout";
@@ -116,6 +120,77 @@ pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
     (url.scheme() == "http" && !loopback).then_some(BearerRefusal::PlainHttp)
 }
 
+// The first path lookup and the helper opening it are separate NFS requests.
+// Give each a bounded head start over speculative work. No lookup waits on discovery.
+// Taking a lease still leaves the RPC and the NFS result transfer on the critical path.
+// Keep speculative process launches out of the first response budget.
+const HANDOFF_BUDGET: Duration = Duration::from_millis(200);
+
+struct DiscoverySlots {
+    background: Arc<Semaphore>,
+    requested: Option<Arc<Semaphore>>,
+}
+
+impl DiscoverySlots {
+    fn new(progressive: bool) -> Self {
+        let background = if progressive {
+            // Keep two slots even on small hosts so a slow discovery cannot block all
+            // background progress. One more slot is reserved for explicit demand.
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or_else(|error| {
+                    report(format_args!("determining discovery parallelism: {error}"));
+                    2
+                })
+                .clamp(2, RELEASING_DISCOVERIES - 1)
+        } else {
+            RELEASING_DISCOVERIES
+        };
+        Self {
+            background: Arc::new(Semaphore::new(background)),
+            requested: progressive.then(|| Arc::new(Semaphore::new(1))),
+        }
+    }
+
+    // Taken for the first discoveries in server order, before their tasks run, so that task
+    // polling order does not decide which servers start first. It is one of the background
+    // slots, not an extra one, and no process starts before `hold` returns.
+    fn reserve(&self) -> Option<OwnedSemaphorePermit> {
+        self.requested.as_ref()?;
+        // No slot left: the server queues for one like any later discovery.
+        self.background.clone().try_acquire_owned().ok()
+    }
+
+    // A reserved slot waits out the handoff budget like a queued discovery, and is used at
+    // once when the server's tools are requested.
+    async fn hold(permit: OwnedSemaphorePermit, access: &Access) -> (OwnedSemaphorePermit, bool) {
+        tokio::select! {
+            biased;
+            () = access.tools.notified() => (permit, true),
+            () = tokio::time::sleep(HANDOFF_BUDGET) => (permit, false),
+        }
+    }
+
+    async fn acquire(&self, demand: Option<&Access>) -> (OwnedSemaphorePermit, bool) {
+        let background = self.background.clone().acquire_owned();
+        if let (Some(access), Some(priority)) = (demand, &self.requested) {
+            tokio::select! {
+                biased;
+                permit = async {
+                    access.tools.notified().await;
+                    priority.clone().acquire_owned().await
+                } => (permit.expect("the priority slot stays open"), true),
+                permit = async {
+                    tokio::time::sleep(HANDOFF_BUDGET).await;
+                    background.await
+                } => (permit.expect("discovery slots stay open"), false),
+            }
+        } else {
+            (background.await.expect("discovery slots stay open"), false)
+        }
+    }
+}
+
 pub struct Server {
     name: Option<String>,
     uri: String,
@@ -125,6 +200,10 @@ pub struct Server {
     request_timeout: Option<Duration>,
     // Zero is an explicit "never", which a named server can use to override the mount default.
     idle_timeout: Option<Duration>,
+    progressive_start: bool,
+    release_after_discovery: bool,
+    // Shared by the servers a mount releases after discovery: caps how many discover at once.
+    discovery_slots: Option<Arc<DiscoverySlots>>,
     token_command: Option<PathBuf>,
     #[cfg(unix)]
     token_file: Option<crate::token::TokenFile>,
@@ -153,6 +232,9 @@ impl Server {
             token_env: None,
             request_timeout: None,
             idle_timeout: None,
+            progressive_start: false,
+            release_after_discovery: false,
+            discovery_slots: None,
             token_command: None,
             #[cfg(unix)]
             token_file: None,
@@ -400,6 +482,30 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
+    /// Whether the parsed mount asked for `--progressive-start`.
+    pub fn any_progressive_start(servers: &[Self]) -> bool {
+        servers.iter().any(|server| server.progressive_start)
+    }
+
+    /// An independent owner cannot borrow a client's credentials or tool policy.
+    #[cfg(target_os = "macos")]
+    pub fn validate_owner(&self) -> Result<()> {
+        ensure!(
+            !self.progressive_start,
+            "{PROGRESSIVE_FLAG} requires a foreground mount"
+        );
+        ensure!(self.name.is_some(), "owner requires named servers");
+        ensure!(
+            self.pins_tools(),
+            "owner requires --read-only-tools on every server"
+        );
+        ensure!(
+            self.token_env.is_none(),
+            "owner requires a token command or file instead of --bearer-token-env"
+        );
+        Ok(())
+    }
+
     // Both file-backed groups and shared groups admit only filtered read-only tools.
     pub(crate) fn pins_tools(&self) -> bool {
         cfg!(target_os = "macos") && self.tool_filter.read_only
@@ -410,6 +516,13 @@ impl Server {
     fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
             .filter(|idle| !idle.is_zero() && self.uri == "stdio://")
+    }
+
+    /// Whether the mount stops this server after its first discovery. The idle stop is what
+    /// gives a stdio server a process group of its own on every Unix, so a server without one
+    /// is never released.
+    fn releases_after_discovery(&self) -> bool {
+        self.release_after_discovery && self.idle_timeout().is_some()
     }
 
     fn default_idle_timeout(&mut self, idle: Option<Duration>) {
@@ -620,6 +733,8 @@ fn timeouts_before_server(mut options: &[OsString]) -> bool {
 struct LeadingOptions {
     timeout: Option<Duration>,
     idle: Option<Duration>,
+    progressive: bool,
+    release: bool,
     policy: Option<PathBuf>,
     policy_timeout: Option<Duration>,
     cache_dir: Option<PathBuf>,
@@ -632,6 +747,8 @@ fn leading_options<'a>(
 ) -> Result<(&'a [OsString], LeadingOptions)> {
     let mut timeout = None;
     let mut idle = None;
+    let mut progressive = false;
+    let mut release = false;
     let mut policy = None;
     let mut policy_timeout = None;
     let mut cache_dir = None;
@@ -647,6 +764,16 @@ fn leading_options<'a>(
             }
             [flag, ..] if flag == IDLE_FLAG => {
                 args = take_idle_timeout(args, &mut idle)?;
+            }
+            [flag, tail @ ..] if flag == PROGRESSIVE_FLAG => {
+                ensure!(!progressive, "duplicate {PROGRESSIVE_FLAG}");
+                progressive = true;
+                args = tail;
+            }
+            [flag, tail @ ..] if flag == RELEASE_FLAG => {
+                ensure!(!release, "duplicate {RELEASE_FLAG}");
+                release = true;
+                args = tail;
             }
             [flag, ..] if flag == "--policy-command" => {
                 ensure!(policy.is_none(), "duplicate --policy-command");
@@ -710,6 +837,8 @@ fn leading_options<'a>(
         LeadingOptions {
             timeout,
             idle,
+            progressive,
+            release,
             policy,
             policy_timeout,
             cache_dir,
@@ -739,6 +868,8 @@ fn parse_mount_options<'a>(
         LeadingOptions {
             mut timeout,
             mut idle,
+            progressive,
+            release,
             policy,
             policy_timeout,
             cache_dir,
@@ -799,9 +930,15 @@ fn parse_mount_options<'a>(
                 deprecated,
             )?);
         }
+        ensure!(
+            !progressive || (servers.len() > 1 && share.is_none()),
+            "{PROGRESSIVE_FLAG} requires a private mount with multiple named servers"
+        );
+        servers[0].progressive_start = progressive;
         servers[0].policy_command = policy;
         for server in &mut servers {
             server.cache_dir = cache_dir.clone();
+            server.release_after_discovery = release;
             server.default_idle_timeout(idle);
         }
         return Ok((
@@ -811,12 +948,17 @@ fn parse_mount_options<'a>(
             share,
         ));
     }
+    ensure!(
+        !progressive,
+        "{PROGRESSIVE_FLAG} requires multiple named servers"
+    );
     let [mount, options @ ..] = options else {
         bail!("expected MCP server options");
     };
     let mut server = Server::parse(None, first, options, &mut timeout, &mut idle, deprecated)?;
     server.policy_command = policy;
     server.cache_dir = cache_dir;
+    server.release_after_discovery = release;
     server.default_idle_timeout(idle);
     Ok((
         Path::new(mount),
@@ -876,6 +1018,28 @@ impl Connector {
             .name
             .clone()
             .unwrap_or_else(|| "MCP server".into())
+    }
+
+    // Held for the whole of a discovery that ends in releasing the server. A cancelled mount
+    // drains the queue fast: a discovery that starts after the cancel stops before it spawns a
+    // process.
+    async fn discovery_slot(
+        &self,
+        demand: Option<&Access>,
+        reserved: Option<OwnedSemaphorePermit>,
+    ) -> (Option<OwnedSemaphorePermit>, bool) {
+        let Some(slots) = &self.server.discovery_slots else {
+            return (None, false);
+        };
+        let (permit, requested) = match (reserved, demand) {
+            (Some(permit), Some(access)) => DiscoverySlots::hold(permit, access).await,
+            _ => slots.acquire(demand).await,
+        };
+        (Some(permit), requested)
+    }
+
+    fn reserve_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.server.discovery_slots.as_ref()?.reserve()
     }
 
     fn auth<'a>(&self, token: Option<&'a str>) -> Option<credential::Auth<'a>> {
@@ -1011,6 +1175,9 @@ struct Revalidation {
     // What the mounted tree shows. A server that failed at mount has none until a retry
     // installs its catalog.
     mounted: std::sync::Mutex<Option<mcp::RecordingDigest>>,
+    // Only a deferred first discovery pays its own projection before publishing through
+    // this path. Credit its permanent charges, never another reader or a scoped script.
+    initial_cost: std::sync::OnceLock<(usize, usize)>,
     template: tree::Paths,
     tools: ToolForm,
     // The servers of the mount that read this cache file, and the lock for replacing it. A stop
@@ -1032,6 +1199,7 @@ impl Revalidation {
                 connector,
                 cache,
                 mounted: std::sync::Mutex::new(mounted),
+                initial_cost: Default::default(),
                 template,
                 tools,
                 file,
@@ -1055,7 +1223,7 @@ impl Revalidation {
         )
         .await
         .context("timed out")??;
-        Ok(source.recording())
+        Ok(source.into_recording())
     }
 
     // A server that sends a bearer token keeps the file bound to the token every request of
@@ -1160,8 +1328,12 @@ impl tree::Reader for Revalidation {
             if self.template.mount_servers() < 2 {
                 return Ok(None);
             }
+            let (bytes, nodes) = self.initial_cost.get().copied().unwrap_or_default();
             self.template
-                .reserve_growth(cost, attempt.nodes())
+                .reserve_growth(
+                    cost.saturating_sub(bytes),
+                    attempt.nodes().saturating_sub(nodes),
+                )
                 .map(Some)
         })
     }
@@ -1409,6 +1581,35 @@ fn supervise(
     Supervisor::new(connect, initial, idle)
 }
 
+/// What a server's start settles before any live discovery: a catalog replayed from its cache,
+/// or the connection settings a live discovery needs.
+enum Prepared {
+    Ready(Started),
+    Cold(Cold),
+}
+
+struct Cold {
+    connector: Arc<Connector>,
+    paths: tree::Paths,
+    template: Option<tree::Paths>,
+}
+
+fn revalidation_for(
+    connector: &Arc<Connector>,
+    template: Option<tree::Paths>,
+    tools: &ToolForm,
+    mounted: Option<mcp::RecordingDigest>,
+) -> Option<Arc<Revalidation>> {
+    let cache = connector.cache.clone()?;
+    Some(Revalidation::new(
+        Arc::clone(connector),
+        cache,
+        mounted,
+        template?,
+        tools.clone(),
+    ))
+}
+
 async fn start_server(
     server: Server,
     token_envs: Arc<[String]>,
@@ -1416,8 +1617,20 @@ async fn start_server(
     tools: &ToolForm,
     paths: tree::Paths,
 ) -> Result<Started> {
-    let bytes = paths.bytes.clone();
-    let naming = paths.naming();
+    match prepare_server(server, token_envs, tools, paths).await? {
+        Prepared::Ready(started) => Ok(started),
+        Prepared::Cold(cold) => discover_server(cold, &mut cancelled, tools).await,
+    }
+}
+
+// Replays the server's validated cache entry, if it has one. A missing or rejected entry never
+// makes a tool callable: the server stays `Cold` for a live discovery.
+async fn prepare_server(
+    server: Server,
+    token_envs: Arc<[String]>,
+    tools: &ToolForm,
+    paths: tree::Paths,
+) -> Result<Prepared> {
     let name = server.name.clone();
     let cache = server.cache(&server.bearer_token());
     let replay = cache.as_ref().map(|_| paths.for_replay());
@@ -1428,39 +1641,28 @@ async fn start_server(
         cache: cache.clone(),
     });
     let label = connector.label();
-    let revalidation = {
-        let (connector, cache, tools) = (Arc::clone(&connector), cache.clone(), tools.clone());
-        move |mounted| {
-            cache.zip(template).map(|(cache, template)| {
-                Revalidation::new(connector, cache, mounted, template, tools)
-            })
-        }
-    };
-    if let (Some(cache), Some(paths)) = (&cache, replay)
+    if let (Some(cache), Some(replay)) = (&cache, replay)
         && let Some(recording) = connector.replayable(cache).await
     {
-        let replayed = paths.reservation();
+        let replayed = replay.reservation();
         let mounted = recording.digest();
         match mcp::catalog(
             &mcp::Source::replay(recording),
             &connector.server.resources,
             &connector.server.tool_filter,
             tools,
-            paths,
+            replay,
         )
         .await
         {
             Ok(tree) => {
-                return Ok(Started {
+                let revalidation = revalidation_for(&connector, template, tools, Some(mounted));
+                return Ok(Prepared::Ready(Started {
                     tree,
                     name,
-                    supervisor: supervise(
-                        Arc::clone(&connector),
-                        Ok(None),
-                        revalidation(Some(mounted)),
-                    ),
+                    supervisor: supervise(Arc::clone(&connector), Ok(None), revalidation),
                     retry: None,
-                });
+                }));
             }
             Err(replay_error) => {
                 replayed.release();
@@ -1470,21 +1672,82 @@ async fn start_server(
             }
         }
     }
+    Ok(Prepared::Cold(Cold {
+        connector,
+        paths,
+        template,
+    }))
+}
+
+// A server the mount does not wait for: an empty directory, and a supervisor that shows
+// `starting` until its first discovery installs the catalog or fails into the retries.
+fn pending_server(cold: Cold, tools: &ToolForm) -> Result<Started> {
+    let Cold {
+        connector,
+        paths,
+        template,
+    } = cold;
+    let tree = tree::Tree::empty(paths.bytes.clone(), paths.naming())?;
+    let revalidation = revalidation_for(&connector, template, tools, None);
+    let supervisor = supervise(
+        Arc::clone(&connector),
+        Err(String::new()),
+        revalidation.clone(),
+    );
+    supervisor.begin_retry();
+    Ok(Started {
+        tree,
+        name: connector.server.name.clone(),
+        supervisor,
+        retry: Some(Retry {
+            connector,
+            paths: paths.for_replay(),
+            revalidation,
+            access: Arc::default(),
+            first: AtomicBool::new(true),
+        }),
+    })
+}
+
+async fn discover_server(
+    cold: Cold,
+    cancelled: &mut watch::Receiver<()>,
+    tools: &ToolForm,
+) -> Result<Started> {
+    let Cold {
+        connector,
+        paths,
+        template,
+    } = cold;
+    let _slot = connector.discovery_slot(None, None).await;
+    let bytes = paths.bytes.clone();
+    let naming = paths.naming();
+    let name = connector.server.name.clone();
+    let cache = connector.cache.clone();
+    let label = connector.label();
     let live = paths.reservation();
     let retry_paths = (naming == NamingPolicy::Posix).then(|| paths.for_replay());
     let ledger = connector.ledger();
-    let discovered = connect_server(&connector, &mut cancelled, tools, paths, ledger.clone()).await;
+    let discovered = connect_server(&connector, cancelled, tools, paths, ledger.clone()).await;
     let (tree, initial, mounted) = match discovered {
         Ok((tree, connected, recording)) => {
-            if let Some(cache) = &cache {
-                settle(cache, &label, ledger.as_deref(), Some(&recording));
-            }
+            let stored = cache
+                .as_ref()
+                .is_some_and(|cache| settle(cache, &label, ledger.as_deref(), Some(&recording)));
             let mounted = recording.digest();
-            (
-                tree,
-                Ok(Some(Live::new(label, connected, None, None))),
-                Some(mounted),
-            )
+            // The stored catalog is what a restart revalidates against, as after a cached mount.
+            let release = stored
+                && connector.server.releases_after_discovery()
+                && connected.guard.held().is_none();
+            let live = if release {
+                if let Err(error) = connected.session.cancel().await {
+                    report(format_args!("closing {label}: {error:#}"));
+                }
+                None
+            } else {
+                Some(Live::new(label, connected, None, None))
+            };
+            (tree, Ok(live), Some(mounted))
         }
         Err(error) => {
             if let Some(cache) = &cache {
@@ -1498,12 +1761,13 @@ async fn start_server(
             (tree::Tree::empty(bytes, naming)?, Err(text), None)
         }
     };
-    let revalidation = revalidation(mounted);
+    let revalidation = revalidation_for(&connector, template, tools, mounted);
     let retry = retry_paths.filter(|_| initial.is_err()).map(|paths| Retry {
         connector: Arc::clone(&connector),
         paths,
         revalidation: revalidation.clone(),
         access: Arc::default(),
+        first: AtomicBool::new(false),
     });
     Ok(Started {
         tree,
@@ -1553,15 +1817,20 @@ fn settle(
     label: &str,
     ledger: Option<&credential::Ledger>,
     recording: Option<&mcp::Recording>,
-) {
-    if let Some(credential) = bind(cache, label, ledger, recording.is_some())
-        && let Some(recording) = recording
-        && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, credential, recording)
-    {
+) -> bool {
+    let Some(credential) = bind(cache, label, ledger, recording.is_some()) else {
+        return false;
+    };
+    let Some(recording) = recording else {
+        return false;
+    };
+    if let Err(error) = catalog_cache::store(&cache.dir, &cache.key, credential, recording) {
         report(format_args!(
             "catalog cache: could not store the recording for {label}: {error:#}"
         ));
+        return false;
     }
+    true
 }
 
 /// What the background retry of a failed server's discovery needs. The paths collector is a
@@ -1571,6 +1840,33 @@ pub(crate) struct Retry {
     paths: tree::Paths,
     revalidation: Option<Arc<Revalidation>>,
     pub(crate) access: Arc<Access>,
+    // Set for a server the mount published while its first discovery was still to run, until
+    // that discovery begins.
+    first: AtomicBool,
+}
+
+impl Retry {
+    pub(crate) fn is_first(&self) -> bool {
+        self.first.load(Ordering::Relaxed)
+    }
+}
+
+// The first discovery of a published server that fails gives up its place among the mount's
+// initial outcomes. The retries after it are ordinary recovery.
+fn discovery_failed(
+    first: bool,
+    server: usize,
+    vfs: Option<&Vfs>,
+    tools: &ToolForm,
+    detail: String,
+) -> Attempt {
+    if first {
+        report(format_args!("{detail}"));
+        if let Some(vfs) = vfs {
+            vfs.resolve_initial(server, tools);
+        }
+    }
+    Attempt::Failed(detail)
 }
 
 // A successful attempt installs the catalog it found and hands the connected session to the
@@ -1584,10 +1880,18 @@ async fn rediscover(
     vfs: &Weak<Vfs>,
     tools: &ToolForm,
     cancelled: &mut watch::Receiver<()>,
+    reserved: Option<OwnedSemaphorePermit>,
 ) -> Attempt {
+    let first = retry.first.swap(false, Ordering::Relaxed);
     let connector = &retry.connector;
+    let (_slot, requested) = tokio::select! {
+        biased;
+        _ = cancelled.changed() => return Attempt::Cancelled,
+        acquired = connector.discovery_slot(first.then_some(&retry.access), reserved) => acquired,
+    };
     let label = connector.label();
     let paths = retry.paths.for_replay();
+    let charges = paths.bytes.clone();
     let reservation = paths.reservation();
     let ledger = connector.ledger();
     let discovered = connect_server(connector, cancelled, tools, paths, ledger.clone()).await;
@@ -1601,7 +1905,8 @@ async fn rediscover(
             if error.downcast_ref::<StartupCancelled>().is_some() {
                 return Attempt::Cancelled;
             }
-            return Attempt::Failed(redact_endpoint(format!("{error:#}"), &connector.server.uri));
+            let detail = redact_endpoint(format!("{error:#}"), &connector.server.uri);
+            return discovery_failed(first, server, vfs.upgrade().as_deref(), tools, detail);
         }
     };
     let credential = connector
@@ -1614,22 +1919,42 @@ async fn rediscover(
         stop_link(&live).await;
         return Attempt::Cancelled;
     };
-    match vfs.install(server, tree, tools, live) {
+    match vfs.install(server, tree, tools, Arc::clone(&live)) {
         Ok(()) => {
             if let Some(revalidation) = &retry.revalidation {
+                if first {
+                    let _ = revalidation
+                        .initial_cost
+                        .set((charges.charged(), reservation.nodes()));
+                }
                 *revalidation.mounted.lock().unwrap() = Some(recording.digest());
                 // Shutdown waits for this attempt, so nothing stops the write part-way.
-                if let Some(credential) = credential
-                    && let Err(error) = revalidation
+                if let Some(credential) = credential {
+                    match revalidation
                         .publish(credential, recording, &Arc::default())
                         .await
-                {
-                    report(format_args!(
-                        "catalog cache: could not store the recording for {label}: {error:#}"
-                    ));
+                    {
+                        Ok(()) if connector.server.releases_after_discovery() => {
+                            let supervisor = &vfs.supervisors[server];
+                            if requested {
+                                tokio::select! {
+                                    _ = cancelled.changed() => return Attempt::Cancelled,
+                                    _ = supervisor.wait_for_claim(&live) => {}
+                                    _ = tokio::time::sleep(HANDOFF_BUDGET) => {}
+                                }
+                            }
+                            supervisor.release_unused(&live).await;
+                        }
+                        Ok(()) => {}
+                        Err(error) => report(format_args!(
+                            "catalog cache: could not store the recording for {label}: {error:#}"
+                        )),
+                    }
                 }
             }
-            report(format_args!("{label}: discovery succeeded after a retry"));
+            if !first {
+                report(format_args!("{label}: discovery succeeded after a retry"));
+            }
             Attempt::Done
         }
         Err(Refusal::ShuttingDown(live)) => {
@@ -1640,7 +1965,8 @@ async fn rediscover(
         Err(Refusal::Graft(live, error)) => {
             reservation.release();
             stop_link(&live).await;
-            Attempt::Failed(format!("adding the catalog of {label}: {error:#}"))
+            let detail = format!("adding the catalog of {label}: {error:#}");
+            discovery_failed(first, server, Some(&*vfs), tools, detail)
         }
     }
 }
@@ -1696,7 +2022,7 @@ async fn connect_server(
                 guard,
                 expired,
             };
-            Ok((tree, connected, source.recording()))
+            Ok((tree, connected, source.into_recording()))
         }
         Err(error) => {
             if let Err(close) = service.cancel().await {
@@ -1711,6 +2037,7 @@ async fn connect_server(
 /// stops it at shutdown. It also runs the background retries of the servers that failed at
 /// mount.
 pub struct Sessions {
+    mount: Weak<Vfs>,
     pub(crate) supervisors: Vec<Arc<Supervisor<Live>>>,
     cancel: watch::Sender<()>,
     retries: JoinSet<()>,
@@ -1720,6 +2047,7 @@ impl Sessions {
     fn new(supervisors: Vec<Arc<Supervisor<Live>>>) -> Self {
         Self {
             supervisors,
+            mount: Weak::new(),
             cancel: watch::channel(()).0,
             retries: JoinSet::new(),
         }
@@ -1728,14 +2056,17 @@ impl Sessions {
     /// Retry each failed server's discovery in the background until it succeeds or the mount
     /// shuts down. Dropping the sessions ends the retries too.
     pub(crate) fn retry(&mut self, vfs: &Arc<Vfs>, tools: &ToolForm, retries: Vec<Option<Retry>>) {
+        self.mount = Arc::downgrade(vfs);
         for (server, retry) in retries.into_iter().enumerate() {
             let Some(retry) = retry else { continue };
             let supervisor = Arc::clone(&self.supervisors[server]);
-            let vfs = Arc::downgrade(vfs);
+            let vfs = self.mount.clone();
             let tools = tools.clone();
             let cancelled = self.cancel.subscribe();
             let retry = Arc::new(retry);
             let access = Arc::clone(&retry.access);
+            let first = retry.is_first();
+            let mut reserved = first.then(|| retry.connector.reserve_slot()).flatten();
             let attempt = {
                 let cancelled = cancelled.clone();
                 move || -> BoxFuture<'static, Attempt> {
@@ -1743,16 +2074,27 @@ impl Sessions {
                     let vfs = vfs.clone();
                     let tools = tools.clone();
                     let mut cancelled = cancelled.clone();
+                    let reserved = reserved.take();
                     Box::pin(async move {
-                        rediscover(&retry, server, &vfs, &tools, &mut cancelled).await
+                        rediscover(&retry, server, &vfs, &tools, &mut cancelled, reserved).await
                     })
                 }
             };
-            recovery::spawn(&mut self.retries, supervisor, access, cancelled, attempt);
+            recovery::spawn(
+                &mut self.retries,
+                supervisor,
+                access,
+                cancelled,
+                first,
+                attempt,
+            );
         }
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
+        if let Some(mount) = self.mount.upgrade() {
+            mount.publishing.lock().unwrap().closed = true;
+        }
         self.cancel.send_replace(());
         let mut stopped = Ok(());
         while let Some(result) = self.retries.join_next().await {
@@ -1787,16 +2129,22 @@ pub(crate) struct Mounted {
 }
 
 pub(crate) async fn start_servers(
-    servers: Vec<Server>,
+    mut servers: Vec<Server>,
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
     mode: crate::ScriptMode,
+    early: bool,
 ) -> Result<Option<Mounted>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
+    );
+    let progressive = Server::any_progressive_start(&servers);
+    ensure!(
+        !progressive || (early && servers.len() > 1),
+        "{PROGRESSIVE_FLAG} requires macOS startup with recovery"
     );
     let names = servers.iter().filter_map(|server| server.name.as_deref());
     let mut paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
@@ -1806,43 +2154,78 @@ pub(crate) async fn start_servers(
     let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
+    let slots = servers
+        .iter()
+        .any(Server::releases_after_discovery)
+        .then(|| Arc::new(DiscoverySlots::new(progressive)));
+    for server in &mut servers {
+        server.discovery_slots = slots.clone().filter(|_| server.releases_after_discovery());
+    }
     for (index, (server, paths)) in servers.into_iter().zip(paths).enumerate() {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
         let tools = tools.clone();
         pending.spawn(async move {
-            (
-                index,
-                start_server(server, token_envs, cancelled, &tools, paths).await,
-            )
+            let prepared = if early {
+                prepare_server(server, token_envs, &tools, paths).await
+            } else {
+                start_server(server, token_envs, cancelled, &tools, paths)
+                    .await
+                    .map(Prepared::Ready)
+            };
+            (index, prepared)
         });
     }
     let mut started = Vec::new();
+    let mut cold = Vec::new();
     let mut failure = None;
     let mut stop_requested = false;
     tokio::pin!(stop);
     loop {
-        let result = tokio::select! {
-            biased;
-            _ = &mut stop, if !stop_requested => {
-                stop_requested = true;
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = &mut stop, if !stop_requested => {
+                    stop_requested = true;
+                    cancel.send_replace(());
+                    continue;
+                }
+                result = pending.join_next() => result,
+            };
+            let Some(result) = result else { break };
+            let error = match result {
+                Ok((index, Ok(Prepared::Ready(server)))) => {
+                    started.push((index, server));
+                    continue;
+                }
+                Ok((index, Ok(Prepared::Cold(server)))) => {
+                    cold.push((index, server));
+                    continue;
+                }
+                Ok((_, Err(error))) => error,
+                Err(error) => error.into(),
+            };
+            if failure.is_none() {
+                failure = Some(error);
                 cancel.send_replace(());
-                continue;
             }
-            result = pending.join_next() => result,
-        };
-        let Some(result) = result else { break };
-        let error = match result {
-            Ok((index, Ok(server))) => {
-                started.push((index, server));
-                continue;
-            }
-            Ok((_, Err(error))) => error,
-            Err(error) => error.into(),
-        };
-        if failure.is_none() {
-            failure = Some(error);
-            cancel.send_replace(());
+        }
+        // For a progressive mount the server directories and status are useful even
+        // before the first catalog arrives. Otherwise keep the cold startup barrier.
+        if stop_requested
+            || failure.is_some()
+            || cold.is_empty()
+            || !started.is_empty()
+            || progressive
+        {
+            break;
+        }
+        for (index, server) in cold.drain(..) {
+            let (mut cancelled, tools) = (cancelled.clone(), tools.clone());
+            pending.spawn(async move {
+                let found = discover_server(server, &mut cancelled, &tools).await;
+                (index, found.map(Prepared::Ready))
+            });
         }
     }
     if stop_requested || failure.is_some() {
@@ -1856,6 +2239,18 @@ pub(crate) async fn start_servers(
         }
         return Err(failure.unwrap());
     }
+    let qualified_only = !cold.is_empty();
+    for (index, server) in cold {
+        match pending_server(server, &tools) {
+            Ok(server) => started.push((index, server)),
+            Err(error) => {
+                let supervisors = started.into_iter().map(|(_, s)| s.supervisor).collect();
+                // The tree error is the one that surfaces; a failed stop adds nothing to it.
+                let _ = stop_servers(supervisors).await;
+                return Err(error);
+            }
+        }
+    }
     // The merged tree records each backend by its position in the supervisors slice.
     started.sort_unstable_by_key(|(index, _)| *index);
     let mut catalogs = Vec::with_capacity(started.len());
@@ -1868,7 +2263,11 @@ pub(crate) async fn start_servers(
         names.push(server.name);
         retries.push(server.retry);
     }
-    let tree = finalize(catalogs, &tools);
+    let tree = if qualified_only {
+        qualified(catalogs)
+    } else {
+        finalize(catalogs, &tools)
+    };
     match tree {
         Ok(tree) => Ok(Some(Mounted {
             tree,
@@ -1893,16 +2292,27 @@ fn finalize(
     let mut tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
         catalogs.pop().unwrap().1
     } else {
-        tree::Tree::merge(
-            catalogs
-                .into_iter()
-                .map(|(name, tree)| (name.expect("server names in a named mount"), tree))
-                .collect(),
-        )?
+        tree::Tree::merge(named(catalogs))?
     };
     tree.add_status()?;
     tree.finish(tools)?;
     Ok(tree)
+}
+
+/// The namespace of a mount that publishes before every server has discovered its catalog:
+/// each server's directory and `status`. The merged namespaces and `search` follow once every
+/// server's first outcome is known.
+fn qualified(catalogs: Vec<(Option<String>, tree::Tree)>) -> Result<tree::Tree> {
+    let mut tree = tree::Tree::import(named(catalogs))?;
+    tree.add_status()?;
+    Ok(tree)
+}
+
+fn named(catalogs: Vec<(Option<String>, tree::Tree)>) -> Vec<(String, tree::Tree)> {
+    catalogs
+        .into_iter()
+        .map(|(name, tree)| (name.expect("server names in a named mount"), tree))
+        .collect()
 }
 
 /// Drop userinfo, query and fragment from every copy of the server URL in an error text: the
@@ -1993,6 +2403,70 @@ fn rfc3339(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_lookup_can_pass_a_full_background_queue() {
+        let slots = DiscoverySlots::new(true);
+        let limit = slots.background.available_permits();
+        assert!((2..RELEASING_DISCOVERIES).contains(&limit));
+        let background = slots
+            .background
+            .clone()
+            .acquire_many_owned(limit as u32)
+            .await
+            .unwrap();
+        let demand = Access::default();
+        demand.request_tools();
+        let (permit, requested) =
+            tokio::time::timeout(HANDOFF_BUDGET, slots.acquire(Some(&demand)))
+                .await
+                .unwrap();
+        assert!(requested);
+        assert_eq!(slots.requested.as_ref().unwrap().available_permits(), 0);
+        drop((permit, background));
+        let start = tokio::time::Instant::now();
+        let (_, requested) = slots.acquire(Some(&Access::default())).await;
+        assert!(!requested);
+        assert_eq!(start.elapsed(), HANDOFF_BUDGET);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_cohort_holds_the_background_slots_in_server_order() {
+        let slots = DiscoverySlots::new(true);
+        let limit = slots.background.available_permits();
+        let mut reserved: Vec<_> = (0..limit).map(|_| slots.reserve()).collect();
+        assert!(reserved.iter().all(Option::is_some));
+        assert!(slots.reserve().is_none());
+        assert_eq!(slots.background.available_permits(), 0);
+
+        // A later server queues for a background slot until a reserved one finishes.
+        let later = Access::default();
+        assert!(
+            tokio::time::timeout(HANDOFF_BUDGET * 4, slots.acquire(Some(&later)))
+                .await
+                .is_err()
+        );
+
+        // A reserved server with no explicit lookup waits out the budget, then runs on its slot.
+        let start = tokio::time::Instant::now();
+        let (permit, requested) =
+            DiscoverySlots::hold(reserved.remove(0).unwrap(), &Access::default()).await;
+        assert!(!requested);
+        assert_eq!(start.elapsed(), HANDOFF_BUDGET);
+
+        // An explicit lookup starts it at once, on the same slot and not the priority one.
+        let demand = Access::default();
+        demand.request_tools();
+        let start = tokio::time::Instant::now();
+        let (urgent, requested) = DiscoverySlots::hold(reserved.remove(0).unwrap(), &demand).await;
+        assert!(requested);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(slots.requested.as_ref().unwrap().available_permits(), 1);
+        assert_eq!(slots.background.available_permits(), 0);
+
+        drop((permit, urgent));
+        assert_eq!(slots.background.available_permits(), 2);
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
@@ -2539,6 +3013,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(Path::new("/tmp/oxmcp-cache")); 2]
         );
+        assert!(!Server::any_progressive_start(&servers));
+        let progressive = ["--progressive-start"]
+            .into_iter()
+            .chain(named)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let (_, servers, _, _) = parse_mount(&progressive).unwrap();
+        assert!(Server::any_progressive_start(&servers));
         let single = [
             "--cache-dir",
             "/tmp/oxmcp-cache",
@@ -2810,6 +3292,7 @@ mod tests {
     #[test]
     fn idle_timeout_defaults_every_stdio_server_and_a_named_one_overrides_it() {
         let args = [
+            "--release-after-discovery",
             "--idle-timeout",
             "600",
             "/mount",
@@ -2850,6 +3333,27 @@ mod tests {
             ]
         );
         assert_eq!(servers[0].command, ["program", "--idle-timeout", "9"]);
+        // Only a stdio server with an idle stop is released; the option is not a server's own.
+        assert_eq!(
+            servers
+                .iter()
+                .map(Server::releases_after_discovery)
+                .collect::<Vec<_>>(),
+            [true, false, true, false]
+        );
+        let duplicate = [
+            "--release-after-discovery",
+            "--release-after-discovery",
+            "stdio://",
+            "/mount",
+            "--",
+            "program",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            parse_mount(&duplicate).err().unwrap().to_string(),
+            "duplicate --release-after-discovery"
+        );
     }
 
     #[test]
@@ -3375,6 +3879,7 @@ mod tests {
             ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
             crate::ScriptMode::Bash,
+            false,
         )
         .await
         .unwrap()
@@ -3655,7 +4160,7 @@ mod tests {
         for _ in 0..2 {
             let mut cancelled = cancelled.clone();
             let Attempt::Failed(error) =
-                rediscover(&retry, 0, &Weak::new(), &tools, &mut cancelled).await
+                rediscover(&retry, 0, &Weak::new(), &tools, &mut cancelled, None).await
             else {
                 panic!("the server fails its discovery every time");
             };
@@ -3668,6 +4173,15 @@ mod tests {
     // Mutation: write the recording with `settle` in `rediscover`, not `publish` -> this goes RED.
     #[tokio::test]
     async fn a_retried_server_sets_aside_the_share_of_every_server_that_reads_its_cache_file() {
+        check_shared_recording(false).await;
+    }
+
+    #[tokio::test]
+    async fn first_discovery_charges_only_the_unpaid_projection_of_its_own_reader() {
+        check_shared_recording(true).await;
+    }
+
+    async fn check_shared_recording(deferred: bool) {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("fail");
         std::fs::write(&marker, b"").unwrap();
@@ -3712,12 +4226,16 @@ mod tests {
         std::fs::remove_file(&marker).unwrap();
 
         let mut cancelled = cancelled.clone();
+        retries[0]
+            .first
+            .store(deferred, std::sync::atomic::Ordering::Relaxed);
         let attempt = rediscover(
             &retries[0],
             0,
             &Arc::downgrade(&vfs),
             &tools,
             &mut cancelled,
+            None,
         )
         .await;
         assert!(matches!(attempt, Attempt::Done));
@@ -3727,7 +4245,17 @@ mod tests {
             .paths
             .taken()
             .expect("the retried server's share");
-        assert_eq!(retries[1].paths.taken(), Some(share));
+        let sibling = retries[1]
+            .paths
+            .taken()
+            .expect("the other reader's full share");
+        if deferred {
+            assert!(share.0 < sibling.0);
+            assert_eq!(share.1, 0);
+            assert!(sibling.1 > 0);
+        } else {
+            assert_eq!(sibling, share);
+        }
         sessions.shutdown().await.unwrap();
     }
 

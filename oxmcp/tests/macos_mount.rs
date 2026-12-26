@@ -56,6 +56,399 @@ fn stdout(output: &Output) -> Result<&str> {
     Ok(std::str::from_utf8(&output.stdout)?)
 }
 
+fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
+    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/oxmcp-files");
+    let project = dir.join("project");
+    fs::create_dir(&project)?;
+    let guide = project.join("AGENTS.md");
+    let original = b"# Existing\r\nKeep this.";
+    fs::write(&guide, original)?;
+    for (client, file) in [
+        ("claude", project.join(".claude/rules/oxmcp.md")),
+        ("codex", project.join("AGENTS.override.md")),
+    ] {
+        if client == "codex" {
+            fs::write(&file, original)?;
+        }
+        let run = |args: &[&str]| {
+            run_command(
+                Command::new(&setup)
+                    .current_dir(&project)
+                    .arg(client)
+                    .args(args),
+            )
+        };
+        let path = root.to_str().context("fixture mount path")?;
+        let baseline = if client == "codex" {
+            &original[..]
+        } else {
+            &[]
+        };
+        stdout(&run(&["--mount", path])?)?;
+        assert_eq!(file.try_exists()?, client == "codex");
+        if client == "codex" {
+            fs::write(
+                &file,
+                concat!(
+                    "# Existing\r\nKeep this.\r\n\r\n",
+                    "<!-- oxmcp-files:begin v1 sha256=",
+                    "45823358f556f67d04756bae20f0f3829a8ef0d8eb535b6f35cc2877ad555789",
+                    " lead=2 -->\r\nOld generated instructions.\r\n<!-- oxmcp-files:end -->\r\n",
+                ),
+            )?;
+        }
+        let apply = ["--mount", path, "--apply"];
+        stdout(&run(&apply)?)?;
+        let installed = fs::read_to_string(&file)?;
+        assert!(installed.as_bytes().starts_with(baseline));
+        if client == "codex" {
+            assert!(installed.contains("<!-- oxmcp-files:begin v2 -->\r\n## OxMCP reads"));
+            assert!(!installed.contains("Old generated instructions."));
+        }
+        assert!(installed.contains(r#"`"MOUNT/SERVER/tools/TOOL" 'JSON_OBJECT'`"#));
+        assert!(installed.contains(r#"`"MOUNT/search" --tools TERM`"#));
+        assert!(installed.contains("returned path relative to MOUNT"));
+        assert!(installed.contains("--help"));
+        assert!(installed.contains(&format!("Mount root: `{path}`")));
+        assert_eq!(installed.matches(path).count(), 1);
+        assert!(!project.join(".mcp.json").exists());
+        assert!(!project.join(".codex/config.toml").exists());
+        stdout(&run(&apply)?)?;
+        assert_eq!(fs::read_to_string(&file)?, installed);
+        let (lookup, fail, large_row) = if client == "codex" {
+            let lookup = "`docs.v2/lookup`".to_owned();
+            let fail = "`docs.v2/fail`".to_owned();
+            let large_row = format!("- {fail} [large]");
+            (lookup, fail, large_row)
+        } else {
+            let lookup = format!("\"{path}/docs.v2/tools/lookup\"");
+            let fail = format!("\"{path}/docs.v2/tools/fail\"");
+            let large_row = format!("- docs.v2/fail [large] → `{fail}`");
+            (lookup, fail, large_row)
+        };
+        let select = |name: &str| run(&["--mount", path, "--read", name, "--apply"]);
+        stdout(&select("docs.v2/lookup")?)?;
+        let installed = fs::read_to_string(&file)?;
+        assert!(installed.contains(&lookup));
+        if client == "claude" {
+            assert!(!installed.contains("SERVER/tools/TOOL"));
+        } else {
+            assert!(!installed.contains(" --tools TERM"));
+        }
+        assert!(installed.contains("Include oxmcp_search only if the command declares it."));
+        for name in ["docs.v2/do_stuff", "../lookup", "docs.v2/.."] {
+            assert!(!select(name)?.status.success(), "{name}");
+            assert_eq!(fs::read_to_string(&file)?, installed);
+        }
+        assert!(!installed.contains("## Adaptive OxMCP reads"));
+        let adaptive = |extra: &[&str]| {
+            let mut args = vec!["--mount", path, "--apply"];
+            args.extend_from_slice(extra);
+            run(&args)
+        };
+        stdout(&adaptive(&[
+            "--adaptive",
+            "--read",
+            "docs.v2/lookup",
+            "--read",
+            "docs.v2/lookup",
+            "--large-read",
+            "docs.v2/fail",
+            "--large-read",
+            "docs.v2/fail",
+        ])?)?;
+        let adaptive_text = fs::read_to_string(&file)?;
+        assert!(adaptive_text.as_bytes().starts_with(baseline));
+        assert!(adaptive_text.contains("## Adaptive OxMCP reads"));
+        assert!(adaptive_text.contains("native MCP"));
+        assert!(adaptive_text.contains("--spill=false"));
+        assert_eq!(adaptive_text.matches(&lookup).count(), 1);
+        assert_eq!(adaptive_text.matches(&fail).count(), 1);
+        assert!(adaptive_text.contains(&large_row));
+        assert!(!adaptive_text.contains("docs.v2/lookup [large]"));
+        if client == "codex" {
+            assert!(!adaptive_text.contains("`docs.v2/lookup` [large]"));
+            assert_eq!(adaptive_text.matches(path).count(), 1);
+            let pipeline = r#"`"MOUNT/SERVER/tools/TOOL" --spill=false 'JSON_OBJECT' | FILTER`"#;
+            assert!(
+                adaptive_text.contains(pipeline),
+                "missing inline subset pipeline"
+            );
+            assert_eq!(adaptive_text.matches("MOUNT/SERVER/tools/TOOL").count(), 1);
+            assert!(adaptive_text.contains(&format!(
+                "{large_row}\r\nMount root: `{path}`\r\n<!-- oxmcp-files:end v2 sha256="
+            )));
+        }
+        stdout(&adaptive(&["--adaptive", "--large-read", "docs.v2/fail"])?)?;
+        let large_only = fs::read_to_string(&file)?;
+        assert!(large_only.contains("## Adaptive OxMCP reads"));
+        assert!(large_only.contains(&fail) && !large_only.contains(&lookup));
+        stdout(&adaptive(&["--adaptive", "--read", "docs.v2/lookup"])?)?;
+        let ordinary_only = fs::read_to_string(&file)?;
+        assert!(ordinary_only.contains(&lookup) && !ordinary_only.contains("[large]"));
+        assert!(ordinary_only.contains("native MCP directly for compact results"));
+        assert!(!installed.contains("native MCP directly for compact results"));
+        assert!(ordinary_only.contains("use the mounted command even if native MCP is available"));
+        for guide in [&installed, &ordinary_only] {
+            assert!(guide.contains("part of a document or list"));
+            assert!(guide.contains("--spill=false 'JSON_OBJECT' | FILTER"));
+            assert!(guide.contains("directly without discovery"));
+            assert!(guide.contains("Never replay uncertain calls"));
+        }
+        for args in [
+            &["--adaptive"][..],
+            &["--large-read", "docs.v2/fail"],
+            &["--adaptive", "--large-read", "docs.v2/do_stuff"],
+            &["--adaptive", "--large-read", "../fail"],
+            &["--adaptive", "--read", "docs.v2/do_stuff"],
+            &[
+                "--adaptive",
+                "--read",
+                "docs.v2/lookup",
+                "--large-read",
+                "docs.v2/lookup",
+            ],
+        ] {
+            assert!(!adaptive(args)?.status.success(), "{args:?}");
+            assert_eq!(fs::read_to_string(&file)?, ordinary_only, "{args:?}");
+        }
+        for flag in ["--adaptive", "--large-read"] {
+            let mut args = vec!["--remove", "--apply", flag];
+            if flag == "--large-read" {
+                args.push("docs.v2/fail");
+            }
+            assert!(!run(&args)?.status.success(), "{args:?}");
+            assert_eq!(fs::read_to_string(&file)?, ordinary_only, "{args:?}");
+        }
+        stdout(&select("docs.v2/lookup")?)?;
+        assert_eq!(fs::read_to_string(&file)?, installed);
+        let edited = installed.replace("authorized reads", "edited reads");
+        fs::write(&file, &edited)?;
+        let remove = ["--remove", "--apply"];
+        assert!(!run(&remove)?.status.success());
+        assert_eq!(fs::read_to_string(&file)?, edited);
+        fs::write(&file, installed)?;
+        stdout(&run(&remove)?)?;
+        if client == "codex" {
+            assert_eq!(fs::read(&file)?, original);
+        } else {
+            assert!(!file.try_exists()?);
+        }
+        assert_eq!(fs::read(&guide)?, original);
+        check_persistent_setup(&setup, &project, client, path, &file)?;
+    }
+    Ok(())
+}
+
+fn check_persistent_setup(
+    setup: &Path,
+    project: &Path,
+    client: &str,
+    root: &str,
+    file: &Path,
+) -> Result<()> {
+    let exe = fs::canonicalize(ADAPTER)?;
+    let exe = exe.to_str().context("fixture oxmcp path")?;
+    let (config, seed) = if client == "claude" {
+        (
+            project.join(".mcp.json"),
+            "{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"echo\"\n    }\n  }\n}\n",
+        )
+    } else {
+        (
+            project.join(".codex/config.toml"),
+            "model = \"x\"\n\n[mcp_servers.other]\ncommand = \"echo\"",
+        )
+    };
+    let run = |args: &[&str]| {
+        run_command(
+            Command::new(setup)
+                .current_dir(project)
+                .arg(client)
+                .args(args),
+        )
+    };
+    let call = |extra: &[&str]| run(&[&["--mount", root, "--persistent"][..], extra].concat());
+    let state = |path: &Path| -> Result<Option<Vec<u8>>> {
+        Ok(if path.try_exists()? {
+            Some(fs::read(path)?)
+        } else {
+            None
+        })
+    };
+    let initial = state(file)?;
+    let lookup = ["--oxmcp", exe, "--read", "docs.v2/lookup"];
+    let apply = [&lookup[..], &["--apply"][..]].concat();
+    let both = [&lookup[..], &["--read", "docs.v2/fail", "--apply"][..]].concat();
+    let key = "oxmcp-docs_v2-lookup";
+    fs::create_dir_all(config.parent().context("config directory")?)?;
+    fs::write(&config, seed)?;
+
+    stdout(&call(&lookup)?)?;
+    assert_eq!(fs::read_to_string(&config)?, seed);
+    assert_eq!(state(file)?, initial);
+
+    stdout(&call(&apply)?)?;
+    let installed = fs::read_to_string(&config)?;
+    let tool_path = format!("{root}/docs.v2/tools/lookup");
+    if client == "claude" {
+        let parsed: Value = serde_json::from_str(&installed)?;
+        assert_eq!(parsed["mcpServers"]["other"], json!({"command": "echo"}));
+        assert_eq!(
+            parsed["mcpServers"][key],
+            json!({"command": exe, "args": ["serve", "lookup", tool_path]})
+        );
+    } else {
+        assert!(installed.starts_with(seed));
+        assert!(installed.contains(&format!(
+            "[mcp_servers.{key}]\ncommand = {}\nargs = [\"serve\", \"lookup\", \"{tool_path}\"]\n",
+            Value::from(exe)
+        )));
+    }
+    assert!(fs::read_to_string(file)?.contains(&format!("MCP server `{key}`")));
+    stdout(&call(&apply)?)?;
+    assert_eq!(fs::read_to_string(&config)?, installed);
+    stdout(&call(&both)?)?;
+    assert!(fs::read_to_string(&config)?.contains("oxmcp-docs_v2-fail"));
+    stdout(&call(&apply)?)?;
+    assert_eq!(fs::read_to_string(&config)?, installed);
+
+    let route = [&both[..], &["--route"][..]].concat();
+    stdout(&call(&route)?)?;
+    let routed = fs::read_to_string(&config)?;
+    assert!(routed.contains("oxmcp-router"));
+    assert!(routed.contains("--route"));
+    assert!(!routed.contains(key));
+    if client == "codex" {
+        assert_eq!(state(file)?, initial);
+    }
+    assert!(
+        !call(&[&apply[..], &["--route"][..]].concat())?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&config)?, routed);
+    stdout(&call(&route)?)?;
+    assert_eq!(fs::read_to_string(&config)?, routed);
+    stdout(&call(&apply)?)?;
+    assert_eq!(fs::read_to_string(&config)?, installed);
+
+    let guide = state(file)?;
+    for extra in [
+        vec![
+            "--adaptive",
+            "--oxmcp",
+            exe,
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec![
+            "--large-read",
+            "docs.v2/fail",
+            "--oxmcp",
+            exe,
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec!["--oxmcp", exe, "--apply"],
+        vec![
+            "--oxmcp",
+            "bin/oxmcp",
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec![
+            "--oxmcp",
+            "/nonexistent/oxmcp",
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+        vec!["--oxmcp", exe, "--read", "docs.v2/do_stuff", "--apply"],
+    ] {
+        assert!(!call(&extra)?.status.success(), "{extra:?}");
+        assert_eq!(fs::read_to_string(&config)?, installed, "{extra:?}");
+        assert_eq!(state(file)?, guide, "{extra:?}");
+    }
+    for args in [
+        &[
+            "--mount",
+            root,
+            "--oxmcp",
+            exe,
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ][..],
+        &[
+            "--remove",
+            "--persistent",
+            "--read",
+            "docs.v2/lookup",
+            "--apply",
+        ],
+    ] {
+        assert!(!run(args)?.status.success(), "{args:?}");
+        assert_eq!(fs::read_to_string(&config)?, installed, "{args:?}");
+    }
+
+    let edited = if client == "claude" {
+        installed.replace(exe, "/another/oxmcp")
+    } else {
+        let appended = format!("{installed}enabled = false\n");
+        fs::write(&config, &appended)?;
+        assert!(
+            !run(&["--remove", "--persistent", "--apply"])?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&config)?, appended);
+        installed.replace("command = ", "command =  ")
+    };
+    fs::write(&config, &edited)?;
+    assert!(!call(&apply)?.status.success());
+    assert!(
+        !run(&["--remove", "--persistent", "--apply"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&config)?, edited);
+    fs::write(&config, &installed)?;
+
+    let moved = project.join("config.real");
+    fs::rename(&config, &moved)?;
+    symlink(&moved, &config)?;
+    assert!(!call(&apply)?.status.success());
+    assert!(
+        !run(&["--remove", "--persistent", "--apply"])?
+            .status
+            .success()
+    );
+    fs::remove_file(&config)?;
+    fs::rename(&moved, &config)?;
+    assert_eq!(state(file)?, guide);
+
+    if client == "claude" {
+        assert!(!run(&["--remove", "--apply"])?.status.success());
+    } else {
+        stdout(&run(&["--remove", "--apply"])?)?;
+    }
+    assert_eq!(fs::read_to_string(&config)?, installed);
+    stdout(&run(&["--remove", "--persistent", "--apply"])?)?;
+    assert_eq!(fs::read_to_string(&config)?, seed);
+
+    fs::remove_file(&config)?;
+    stdout(&call(&apply)?)?;
+    assert!(config.try_exists()?);
+    stdout(&run(&["--remove", "--persistent", "--apply"])?)?;
+    assert!(!config.try_exists()?);
+    assert_eq!(state(file)?, initial);
+    Ok(())
+}
+
 fn eventually(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     let start = Instant::now();
     loop {
@@ -118,7 +511,7 @@ struct RunningMount {
 }
 
 impl RunningMount {
-    fn start(work: &Path, existing: bool, case_variant: bool) -> Result<Self> {
+    fn start(adapter: &Path, work: &Path, existing: bool, case_variant: bool) -> Result<Self> {
         let parent = work.join("parent");
         fs::create_dir(&parent)?;
         let root = parent.join("Mount point");
@@ -136,16 +529,47 @@ impl RunningMount {
         let exit_marker = work.join("exited");
         let runtime_base = work.join("runtime");
         fs::create_dir(&runtime_base)?;
-        let child = Command::new(ADAPTER)
+        let mut command = Command::new(adapter);
+        command
             .env("TMPDIR", &runtime_base)
             .args(["mount", "--cache-dir"])
-            .arg(work.join("cache"))
-            .arg("stdio://")
-            .arg(target)
-            .args(["--", "python3"])
-            .arg(fixture)
-            .args(["--wide-directory", "--exit-marker"])
-            .arg(&exit_marker)
+            .arg(work.join("cache"));
+        if work.ends_with("progressive") {
+            // The second server starts only once the gate file exists.
+            let hold = r#"until test -f "$1"; do sleep 0.05; done; shift; exec python3 "$@""#;
+            command
+                .arg("--progressive-start")
+                .arg(target)
+                .args(["--server", "fast", "stdio://", "--command", "python3"])
+                .arg(&fixture)
+                .args(["--fixture-name", "fast", "--exit-marker"])
+                .arg(&exit_marker)
+                .args(["--server", "slow", "stdio://", "--command"])
+                .args(["sh", "-c", hold, "sh"])
+                .arg(work.join("gate"))
+                .arg(&fixture)
+                .args(["--fixture-name", "slow", "--exit-marker"])
+                .arg(&exit_marker);
+        } else {
+            let target_args = if work.ends_with("clients") {
+                vec![
+                    target.as_os_str(),
+                    "--server".as_ref(),
+                    "docs.v2".as_ref(),
+                    "stdio://".as_ref(),
+                    "--command".as_ref(),
+                ]
+            } else {
+                vec!["stdio://".as_ref(), target.as_os_str(), "--".as_ref()]
+            };
+            command
+                .args(target_args)
+                .arg("python3")
+                .arg(&fixture)
+                .args(["--wide-directory", "--session-options", "--exit-marker"])
+                .arg(&exit_marker);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&log)?)
@@ -309,6 +733,107 @@ fn force_detach(path: &Path) -> Result<()> {
     eventually(Duration::from_secs(25), || Ok(!is_mounted(path)?))
 }
 
+struct DetachedOwner(u32);
+
+impl Drop for DetachedOwner {
+    fn drop(&mut self) {
+        let _ = run_command(Command::new(ADAPTER).args(["unmount", &self.0.to_string()]));
+    }
+}
+
+fn check_detached_owner(work: &Path) -> Result<()> {
+    let dir = work.join("owner");
+    fs::create_dir(&dir)?;
+    let runtime_base = dir.join("runtime");
+    fs::create_dir(&runtime_base)?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let requests = dir.join("requests");
+    let exit_marker = dir.join("exited");
+    let launch = |root: &Path, read_only: bool| {
+        let mut command = Command::new(ADAPTER);
+        command
+            .env("TMPDIR", &runtime_base)
+            .args(["owner", "--cache-dir"])
+            .arg(dir.join("cache"))
+            .arg(root)
+            .args(["--server", "fixture", "stdio://"]);
+        if read_only {
+            command.arg("--read-only-tools");
+        }
+        command
+            .args(["--command", "python3"])
+            .arg(&fixture)
+            .args(["--tools-only", "--request-log"])
+            .arg(&requests)
+            .arg("--exit-marker")
+            .arg(&exit_marker);
+        command
+    };
+
+    let unprotected = dir.join("Unprotected");
+    let rejected = run_command(&mut launch(&unprotected, false))?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(!unprotected.exists() && !is_mounted(&unprotected)?);
+    assert!(!requests.exists());
+    assert!(fs::read_dir(&runtime_base)?.next().is_none());
+
+    let root = dir.join("Shared mount");
+    let started = run_command(&mut launch(&root, true))?;
+    let text = stdout(&started)?;
+    let pid: u32 = text
+        .strip_suffix('\n')
+        .context("owner stdout has no trailing newline")?
+        .parse()
+        .with_context(|| format!("owner stdout is not a decimal PID: {text:?}"))?;
+    let owner = DetachedOwner(pid);
+    ensure!(is_mounted(&root)?, "owner returned before mounting");
+    assert_eq!(fs::read_dir(&runtime_base)?.count(), 1);
+    ensure!(root.join("fixture/tools/lookup").is_file());
+    assert!(!root.join("fixture/tools/do_stuff").exists());
+    let lookup = |value: u32| -> Result<Value> {
+        let output = run_command(
+            Command::new(root.join("fixture/tools/lookup"))
+                .current_dir(&dir)
+                .arg(format!(r#"{{"foo":{value}}}"#)),
+        )?;
+        Ok(serde_json::from_str(stdout(&output)?)?)
+    };
+    assert_eq!(lookup(1)?, json!({"foo": 1}));
+    assert_eq!(lookup(2)?, json!({"foo": 2}));
+
+    let second = run_command(&mut launch(&root, true))?;
+    assert!(!second.status.success());
+    assert!(second.stdout.is_empty());
+    assert!(is_mounted(&root)?);
+    assert_eq!(lookup(3)?, json!({"foo": 3}));
+    let methods = fs::read_to_string(&requests)?;
+    let count = |method: &str| methods.lines().filter(|line| *line == method).count();
+    assert_eq!(
+        count("server/discover") + count("initialize"),
+        1,
+        "one backend serves every caller: {methods}"
+    );
+    assert_eq!(count("tools/call"), 3);
+
+    drop(owner);
+    eventually(Duration::from_secs(15), || {
+        Ok(!root.exists() && fs::read_dir(&runtime_base)?.next().is_none())
+    })?;
+    ensure!(!is_mounted(&root)?, "NFS mount remains");
+    ensure!(exit_marker.is_file(), "fixture did not shut down");
+
+    let lost = dir.join("no PID output");
+    let failed = launch(&lost, true)
+        .stdout(File::open("/dev/null")?)
+        .output()?;
+    assert!(!failed.status.success());
+    eventually(Duration::from_secs(15), || {
+        Ok(!lost.exists() && fs::read_dir(&runtime_base)?.next().is_none())
+    })?;
+    Ok(())
+}
+
 #[test]
 fn hung_command_reports_its_name() {
     let error = command_output(
@@ -358,6 +883,13 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     }
     let temp = tempfile::tempdir_in("/tmp")?;
     let work = temp.path().canonicalize()?;
+    // The direct shebang needs a short helper path without spaces.
+    let adapter = work.join("oxmcp");
+    fs::copy(ADAPTER, &adapter)?;
+    fs::copy(
+        Path::new(ADAPTER).with_file_name("oxmcp-tool"),
+        work.join("oxmcp-tool"),
+    )?;
     let link = work.join("link");
     let target = work.join("directory");
     fs::create_dir(&target)?;
@@ -434,6 +966,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     assert_eq!(fs::read_to_string(replacement.join("keep"))?, "keep\n");
 
     for (test, existing) in [
+        ("clients", false),
         ("pid", false),
         ("interrupt", false),
         ("external", true),
@@ -444,11 +977,16 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         ("rename-held", true),
         ("case", true),
         ("warm", false),
+        ("progressive", false),
     ] {
         let dir = work.join(test);
         fs::create_dir(&dir)?;
-        let mut mount = RunningMount::start(&dir, existing, test == "case")?;
+        let mut mount = RunningMount::start(&adapter, &dir, existing, test == "case")?;
         match test {
+            "clients" => {
+                check_client_instructions(&dir, &mount.root)?;
+                stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
+            }
             "pid" => {
                 let listing = run_command(Command::new("/bin/ls").args(["-1"]).arg(&mount.root))?;
                 assert_eq!(
@@ -480,6 +1018,42 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     serde_json::from_str::<Value>(stdout(&flags)?)?,
                     json!({"value":"shell 'words'","foo":7,"enabled":true})
                 );
+                for path in ["tools/explicit_session", "tools/extra_session"] {
+                    let reply = mount.run(path, &["--session"])?;
+                    assert_eq!(
+                        serde_json::from_str::<Value>(stdout(&reply)?)?,
+                        json!({"session":true})
+                    );
+                }
+                let missing = mount.run("tools/string_session", &["--session"])?;
+                assert_eq!(missing.status.code(), Some(2));
+                assert!(missing.stdout.is_empty());
+                let session = run_command(
+                    Command::new("/bin/sh")
+                        .args([
+                            "-c",
+                            r#"exec "$1" --session <<'END'
+{"foo":7}
+[]
+{"foo":19}
+END"#,
+                            "session",
+                        ])
+                        .arg(mount.root.join("tools/do_stuff")),
+                )?;
+                let replies = stdout(&session)?
+                    .lines()
+                    .map(serde_json::from_str::<Value>)
+                    .collect::<serde_json::Result<Vec<_>>>()?;
+                assert_eq!(replies.len(), 3);
+                assert_eq!(replies[0], json!({"ok":true,"result":{"foo":7}}));
+                assert_eq!(replies[1]["ok"], false);
+                assert!(
+                    replies[1]["error"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("expected a JSON object"))
+                );
+                assert_eq!(replies[2], json!({"ok":true,"result":{"foo":19}}));
                 let args = mount.run("tools/do_stuff", &[r#"{"foo":17}"#])?;
                 assert_eq!(
                     serde_json::from_str::<Value>(stdout(&args)?)?,
@@ -592,11 +1166,12 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 continue;
             }
             "warm" => {
+                let adapter_path = adapter.to_str().context("non-UTF-8 test adapter path")?;
                 let running = |marker: &Path| -> Result<bool> {
                     let ps = run_command(Command::new("/bin/ps").args(["-ax", "-o", "command="]))?;
                     // The mount daemon's own command line carries the marker too.
                     Ok(stdout(&ps)?.lines().any(|line| {
-                        line.contains(marker.to_str().unwrap()) && !line.contains(ADAPTER)
+                        line.contains(marker.to_str().unwrap()) && !line.contains(adapter_path)
                     }))
                 };
                 // The first mount is cold: it starts the server and records its catalog.
@@ -610,7 +1185,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                     fs::remove_dir_all(dir.join("parent"))?;
                     fs::remove_dir_all(dir.join("runtime"))?;
                     fs::remove_file(dir.join("exited"))?;
-                    let mut warm = RunningMount::start(&dir, false, false)?;
+                    let mut warm = RunningMount::start(&adapter, &dir, false, false)?;
                     let status = fs::read_to_string(warm.root.join("status"))?;
                     ensure!(status.starts_with("-\tcold\t"), "{status:?}");
                     ensure!(warm.root.join("tools/do_stuff").is_file());
@@ -632,13 +1207,62 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 }
                 continue;
             }
+            "progressive" => {
+                struct Release(PathBuf);
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        // Best effort: lets the gated server exit when an assertion failed first.
+                        let _ = fs::write(&self.0, "");
+                    }
+                }
+                let gate = dir.join("gate");
+                let _release = Release(gate.clone());
+                let tool = |server: &str| mount.root.join(server).join("tools/do_stuff");
+                let call = |server: &str| -> Result<Value> {
+                    let output = mount.run(&format!("{server}/tools/do_stuff"), &["{}"])?;
+                    Ok(serde_json::from_str(stdout(&output)?)?)
+                };
+                eventually(Duration::from_secs(30), || Ok(tool("fast").is_file()))
+                    .with_context(|| mount.diagnostic())?;
+                let visibility = || {
+                    format!(
+                        "slow server after release: {:?}, mount log: {}",
+                        fs::read_to_string(mount.root.join("status")).map_err(|e| e.kind()),
+                        mount.diagnostic()
+                    )
+                };
+                assert!(!gate.exists());
+                assert_eq!(call("fast")?, json!({"fixture": "fast:do_stuff"}));
+                // Prime negative lookups under the held backend so release must invalidate them.
+                for missing in ["slow/tools", "slow/tools/do_stuff"] {
+                    assert_eq!(
+                        fs::symlink_metadata(mount.root.join(missing))
+                            .map_err(|error| error.kind())
+                            .err(),
+                        Some(std::io::ErrorKind::NotFound),
+                        "{missing} listed before release: {}",
+                        visibility()
+                    );
+                }
+                fs::write(&gate, "")?;
+                assert_eq!(call("fast")?, json!({"fixture": "fast:do_stuff"}));
+                eventually(Duration::from_secs(30), || Ok(tool("slow").is_file()))
+                    .with_context(visibility)?;
+                assert_eq!(
+                    call("slow")?,
+                    json!({"fixture": "slow:do_stuff"}),
+                    "{}",
+                    visibility()
+                );
+                stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
+            }
             _ => {
                 stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
             }
         }
         mount.wait_clean()?;
     }
-    Ok(())
+    check_detached_owner(&work)
 }
 
 #[test]

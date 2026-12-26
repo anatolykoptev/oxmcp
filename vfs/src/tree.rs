@@ -969,6 +969,14 @@ impl Tree {
 
     /// Import server trees, then hard-link their files into the merged namespaces.
     pub(crate) fn merge(servers: Vec<(String, Tree)>) -> Result<Self> {
+        let mut tree = Self::import(servers)?;
+        tree.alias_namespaces()?;
+        tree.nodes[0].sort_children();
+        Ok(tree)
+    }
+
+    /// Import server trees below a directory for each server, without the merged namespaces.
+    pub(crate) fn import(servers: Vec<(String, Tree)>) -> Result<Self> {
         let bytes = servers
             .first()
             .context("missing server tree")?
@@ -1031,61 +1039,66 @@ impl Tree {
                     }),
             );
         }
+        tree.roots = roots;
+        tree.labels = labels;
+        Ok(tree)
+    }
+
+    /// Hard-link the files of every server into the merged namespaces, in server order.
+    fn alias_namespaces(&mut self) -> Result<()> {
+        let (naming, roots, labels) = (self.naming, self.roots.clone(), self.labels.clone());
         for namespace in NAMESPACES {
             let origins: Vec<_> = roots
                 .iter()
-                .filter_map(|&root| tree.node(root)?.child(namespace))
+                .filter_map(|&root| self.node(root)?.child(namespace))
                 .collect();
             if origins.is_empty() {
                 continue;
             }
-            let root = tree.add_node(ROOT, namespace.into(), Entry::default())?;
+            let root = self.add_node(ROOT, namespace.into(), Entry::default())?;
             let mut pending = vec![(root, origins)];
             while let Some((parent, origins)) = pending.pop() {
                 if let [origin] = origins.as_slice() {
                     let origin = (origin - ROOT) as usize;
-                    for index in 0..tree.nodes[origin].children.len() {
-                        let (name, ino) = tree.nodes[origin].children[index].clone();
-                        tree.add_alias(parent, name, &[ino], &mut pending)?;
+                    for index in 0..self.nodes[origin].children.len() {
+                        let (name, ino) = self.nodes[origin].children[index].clone();
+                        self.add_alias(parent, name, &[ino], &mut pending)?;
                     }
                     continue;
                 }
                 let mut children = BTreeMap::<String, Vec<u64>>::new();
                 for origin in origins {
-                    for (name, ino) in &tree.nodes[(origin - ROOT) as usize].children {
+                    for (name, ino) in &self.nodes[(origin - ROOT) as usize].children {
                         children.entry(name.clone()).or_default().push(*ino);
                     }
                 }
                 for (name, origins) in children {
                     let conflict = origins.len() > 1
-                        && !origins.iter().all(|&ino| tree.mergeable(ino, namespace));
+                        && !origins.iter().all(|&ino| self.mergeable(ino, namespace));
                     if conflict {
                         for ino in origins {
-                            let label = &labels[tree.nodes[(ino - ROOT) as usize].server];
+                            let label = &labels[self.nodes[(ino - ROOT) as usize].server];
                             if naming == NamingPolicy::Windows {
                                 let alias = format!("{label}~{name}");
-                                if matches!(tree.node(ino).unwrap().entry.kind, Kind::Tool(_)) {
-                                    let child = tree.clone_windows_tool(parent, ino, &alias)?;
-                                    tree.link(parent, alias, child)?;
+                                if matches!(self.node(ino).unwrap().entry.kind, Kind::Tool(_)) {
+                                    let child = self.clone_windows_tool(parent, ino, &alias)?;
+                                    self.link(parent, alias, child)?;
                                 } else {
-                                    tree.add_alias(parent, alias, &[ino], &mut pending)?;
+                                    self.add_alias(parent, alias, &[ino], &mut pending)?;
                                 }
                             } else {
                                 let name = bounded(format!("{label}:{name}"));
-                                tree.add_alias(parent, name, &[ino], &mut pending)?;
+                                self.add_alias(parent, name, &[ino], &mut pending)?;
                             }
                         }
                     } else {
-                        tree.add_alias(parent, name, &origins, &mut pending)?;
+                        self.add_alias(parent, name, &origins, &mut pending)?;
                     }
                 }
-                tree.nodes[(parent - ROOT) as usize].sort_children();
+                self.nodes[(parent - ROOT) as usize].sort_children();
             }
         }
-        tree.nodes[0].sort_children();
-        tree.roots = roots;
-        tree.labels = labels;
-        Ok(tree)
+        Ok(())
     }
 
     pub(crate) fn empty(bytes: CatalogBudget, naming: NamingPolicy) -> Result<Self> {
@@ -1315,7 +1328,9 @@ impl Tree {
             else {
                 unreachable!()
             };
-            return self.add_search(helper, interpreter);
+            self.add_search(helper, interpreter)?;
+            self.nodes[0].sort_children();
+            return Ok(());
         };
         self.bytes.charge(self.nodes.len() * size_of::<usize>())?;
         let mut tails = vec![0; self.nodes.len()];
@@ -1384,6 +1399,16 @@ impl Tree {
     /// `tools`, `resources` or `skills` already hold stays with its owner, and the newcomer is
     /// published as `label:name`, where a fresh merge would prefix both.
     pub(crate) fn graft(&self, server: usize, source: Tree, tools: &ToolForm) -> Result<Self> {
+        self.grafted(server, source, Some(tools))
+    }
+
+    /// Add the catalog below the server's directory only. The merged namespaces and `search`
+    /// stay as they are, for a mount that has not yet settled every server's first outcome.
+    pub(crate) fn graft_qualified(&self, server: usize, source: Tree) -> Result<Self> {
+        self.grafted(server, source, None)
+    }
+
+    fn grafted(&self, server: usize, source: Tree, tools: Option<&ToolForm>) -> Result<Self> {
         let mut tree = self.clone();
         // The attempt that built `source` pays for what the graft adds, so a failure refunds it.
         tree.bytes = source.bytes.clone();
@@ -1404,7 +1429,7 @@ impl Tree {
             node.server = server;
             tree.nodes.push(node);
         }
-        if !tree.roots.is_empty() {
+        if tools.is_some() && !tree.roots.is_empty() {
             let label = tree.labels[server].clone();
             for namespace in NAMESPACES {
                 let Some(origin) = tree.nodes[(root - ROOT) as usize].child(namespace) else {
@@ -1424,14 +1449,40 @@ impl Tree {
         }
         if let (
             Some(search),
-            ToolForm::Bash {
+            Some(ToolForm::Bash {
                 helper,
                 interpreter,
-            },
+            }),
         ) = (tree.nodes[0].child("search"), tools)
         {
             let executable = tree.search_executable(helper, interpreter)?;
             tree.nodes[(search - ROOT) as usize].entry.kind = Kind::Search(executable);
+        }
+        Ok(tree)
+    }
+
+    /// The tree with the merged namespaces and the `search` script that a complete merge has.
+    /// Every inode and every listing keeps its place: the nodes this adds follow the last one.
+    pub(crate) fn aliased(&self, tools: &ToolForm) -> Result<Self> {
+        let mut tree = self.clone();
+        // This attempt pays for what it adds, so a failure refunds it.
+        let attempt = self.bytes.child();
+        tree.bytes = attempt.clone();
+        let built = tree.alias_namespaces().and_then(|()| {
+            for node in &mut tree.nodes[self.nodes.len()..] {
+                node.sort_children();
+            }
+            match tools {
+                ToolForm::Bash {
+                    helper,
+                    interpreter,
+                } => tree.add_search(helper, interpreter),
+                ToolForm::Executable(_) => Ok(()),
+            }
+        });
+        if let Err(error) = built {
+            attempt.refund();
+            return Err(error);
         }
         Ok(tree)
     }
@@ -1513,7 +1564,6 @@ impl Tree {
                 ..Entry::default()
             },
         )?;
-        self.nodes[0].sort_children();
         Ok(())
     }
 }
@@ -2056,6 +2106,101 @@ mod tests {
             new.node(ROOT).unwrap().nlink,
             old.node(ROOT).unwrap().nlink + 1
         );
+    }
+
+    // The server path of the inode behind every file of the merged namespaces.
+    fn merged_files(tree: &Tree) -> BTreeMap<String, String> {
+        let walk = |start: &str| {
+            let mut files = Vec::new();
+            let mut stack = vec![(inode_at(tree, start), start.to_owned())];
+            while let Some((dir, path)) = stack.pop() {
+                for (name, ino) in &tree.node(dir).unwrap().children {
+                    let path = format!("{path}/{name}");
+                    if tree.node(*ino).unwrap().is_directory() {
+                        stack.push((*ino, path));
+                    } else {
+                        files.push((path, *ino));
+                    }
+                }
+            }
+            files
+        };
+        let servers: BTreeMap<u64, String> = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(walk)
+            .map(|(path, ino)| (ino, path))
+            .collect();
+        NAMESPACES
+            .into_iter()
+            .filter(|namespace| tree.node(ROOT).unwrap().child(namespace).is_some())
+            .flat_map(walk)
+            .map(|(path, ino)| (path, servers[&ino].clone()))
+            .collect()
+    }
+
+    #[test]
+    fn merged_namespaces_added_after_qualified_grafts_match_a_complete_merge() {
+        let tools = ToolForm::bash("oxmcp-tool");
+        let catalogs: [(&[&str], &[&str]); 3] = [
+            (&["read"], &["notes://shared/guide", "notes://a/only"]),
+            (
+                &["read", "write"],
+                &["notes://shared/guide", "notes://b/only"],
+            ),
+            (&["list", "write"], &["notes://c/only"]),
+        ];
+        let found = |index: usize| {
+            let mut paths = Paths::for_mount(3, true).unwrap().remove(index);
+            catalog(&mut paths, catalogs[index].0, catalogs[index].1);
+            Tree::build(paths).unwrap()
+        };
+        let complete = mounted([
+            ("a", Some(catalogs[0])),
+            ("b", Some(catalogs[1])),
+            ("c", Some(catalogs[2])),
+        ]);
+        let expected = merged_files(&complete);
+        assert_eq!(expected["tools/a:read"], "a/tools/read");
+        assert_eq!(expected["tools/b:read"], "b/tools/read");
+        assert_eq!(expected["tools/b:write"], "b/tools/write");
+        assert_eq!(expected["tools/c:write"], "c/tools/write");
+        assert_eq!(expected["tools/list"], "c/tools/list");
+        for order in [[1, 2], [2, 1]] {
+            let empty = || Tree::empty(CatalogBudget::default(), NamingPolicy::Posix).unwrap();
+            let mut tree = Tree::import(vec![
+                ("a".into(), found(0)),
+                ("b".into(), empty()),
+                ("c".into(), empty()),
+            ])
+            .unwrap();
+            tree.add_status().unwrap();
+            for server in order {
+                tree = tree.graft_qualified(server, found(server)).unwrap();
+            }
+            let root = tree.node(ROOT).unwrap();
+            assert_eq!(
+                root.children
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b", "c", "status"]
+            );
+            let merged = tree.aliased(&tools).unwrap();
+            assert_eq!(merged_files(&merged), expected, "{order:?}");
+            for (ino, node) in tree.nodes.iter().enumerate() {
+                let kept = merged.node(ino as u64 + ROOT).unwrap();
+                assert_eq!(kept.children[..node.children.len()], node.children[..]);
+            }
+            assert_eq!(
+                inode_at(&merged, "b/tools/write"),
+                inode_at(&tree, "b/tools/write")
+            );
+            let search = match &merged.node(inode_at(&merged, "search")).unwrap().entry.kind {
+                Kind::Search(executable) => String::from_utf8(executable.image.to_vec()).unwrap(),
+                _ => panic!("search is a script"),
+            };
+            assert!(search.contains("tools/b:write") && search.contains("tools/list"));
+        }
     }
 
     #[test]

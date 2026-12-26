@@ -572,11 +572,15 @@ impl Adapter {
     async fn lookup_id(&self, dir: u64, name: &[u8]) -> Result<u64, nfsstat3> {
         let view = self.request_view();
         if dir < DIRECTORY_ID {
-            return if dir == ROOT && name == DIRECTORY.as_bytes() {
-                Ok(DIRECTORY_ID)
-            } else {
-                self.ids(&view)?.lookup(dir, name, lists(&view))
-            };
+            if dir == ROOT && name == DIRECTORY.as_bytes() {
+                return Ok(DIRECTORY_ID);
+            }
+            let ids = self.ids(&view)?;
+            let found = ids.lookup(dir, name, lists(&view));
+            if name == b"tools" && matches!(found, Err(NFS3ERR_NOENT)) {
+                self.vfs.request_tools(ids.entry(dir)?.ino);
+            }
+            return found;
         }
         if dir > ACK_ID && !Calls::is_result(dir) && name == b"close" {
             return self.calls.close(dir);

@@ -13,8 +13,9 @@ fn run_script(file: &std::path::Path, args: &[std::ffi::OsString]) -> anyhow::Re
     use oxmcp_vfs::{ToolArgs, parse_script, parse_tool_args};
 
     let mut bytes = Vec::new();
-    std::fs::File::open(file)
-        .with_context(|| format!("opening {}", file.display()))?
+    let descriptor =
+        std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    (&descriptor)
         .take(oxmcp_vfs::MAX_TOOL_INPUT as u64)
         .read_to_end(&mut bytes)?;
     let script = parse_script(&bytes)?;
@@ -37,6 +38,21 @@ fn run_script(file: &std::path::Path, args: &[std::ffi::OsString]) -> anyhow::Re
             input,
             prompt,
         }) => (pretty, spill, input, prompt),
+        Err(_)
+            if matches!(args, [flag] if flag == "--session")
+                && !script.options.contains_key("session")
+                && !script
+                    .input_schema
+                    .as_ref()
+                    .is_some_and(|schema| schema["properties"].get("session").is_some()) =>
+        {
+            oxmcp_ioctl::session_from_file(
+                descriptor,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Err(error) => {
             // A usage error exits 2, as the Bash script does.
             eprintln!("{error}\nRun this tool with --help for usage.");
