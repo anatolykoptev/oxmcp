@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 351fd83c37cae4ab16fd6a73b82be9984a73750f
+          ref: 62507c9f78017cfa0094152d5662472c6e7e4b4f
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -28,4 +28,11 @@ jobs:
           go install github.com/anatolykoptev/oxred@v0.2.14
           sudo apt-get update
           sudo apt-get install -y fuse3 pkg-config libssl-dev
-          oxred --repo "$PWD" --base 558af6245cc2549b735a35637b6d35a284a0ee3e --head 351fd83c37cae4ab16fd6a73b82be9984a73750f --json "$RUNNER_TEMP/check.json"
+          oxred --repo "$PWD" --base 558af6245cc2549b735a35637b6d35a284a0ee3e --head 62507c9f78017cfa0094152d5662472c6e7e4b4f --json "$RUNNER_TEMP/check.json"
+      - name: Repeat the connection rotation regression on Linux
+        if: always()
+        run: |
+          set -eu
+          for i in {1..20}; do
+            cargo test --locked -p oxmcp-vfs --lib http::tests::the_ledger_holds_the_token_each_request_sent_and_a_rotation_unbinds_it -- --exact
+          done
