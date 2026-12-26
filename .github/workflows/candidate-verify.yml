@@ -42,6 +42,13 @@ jobs:
           sw_vers
           sysctl hw.memsize machdep.cpu.brand_string
           git rev-parse HEAD
+          mkdir /tmp/previous "$RUNNER_TEMP/previous"
+          git archive bff89d71ce140af589203193c0400b7ff94b21bd | tar -x -C "$RUNNER_TEMP/previous"
+          (
+            cd "$RUNNER_TEMP/previous"
+            cargo build --release --locked -p oxmcp -p oxmcp-tool
+            cp target/release/oxmcp target/release/oxmcp-tool /tmp/previous
+          )
           cargo build --release --locked -p oxmcp -p oxmcp-tool
           mkdir /tmp/candidate
           cp target/release/oxmcp target/release/oxmcp-tool /tmp/candidate
@@ -89,6 +96,10 @@ jobs:
               return
             }
             const marker=process.argv[3]
+            const firstList=process.argv[4]
+            if(firstList && method==="tools/list" && !require("fs").existsSync(firstList)){
+              require("fs").writeFileSync(firstList,String(Date.now()))
+            }
             if(marker && method==="tools/list" && !require("fs").existsSync(marker)){
               setTimeout(()=>{
                 require("fs").writeFileSync(marker,"done")
@@ -183,14 +194,18 @@ jobs:
               mount=home/"mnt"
               mount.mkdir(exist_ok=True)
               args=["oxmcp","mount","--cache-dir",home/"cache","--idle-timeout","120"]
-              delayed=kind in ("barrier","progressive")
+              delayed=kind in ("previous","candidate")
+              if delayed:args[0]=f"/tmp/{kind}/oxmcp"
               if kind in ("cold","warm") or delayed:args+=COLD_FLAGS
-              if kind=="progressive":args+=["--progressive-start"]
+              if delayed:args+=["--progressive-start"]
               args+=[mount]
               marker=home/"listed"
+              stamp=home/"first-list"
               for name in names:
                   args+=["--server",name,"stdio://","--read-only-tools","--command",*command(name)]
                   if delayed and name==names[1]:args.append(marker)
+                  if delayed and name==names[0]:args+=["",stamp]
+              wall=time.time_ns()/1e6
               t=clock()
               daemon=sp.Popen(args,stderr=sp.PIPE,text=True)
               pipe=None
@@ -208,6 +223,7 @@ jobs:
                       if "Mounted " in line:break
                       print(line[:160])
                   else:raise RuntimeError("mount failed")
+                  mount_ms=ms(t)
                   tool=mount/names[0]/"tools/lookup"
                   if delayed:
                       def wait_for(path):
@@ -215,18 +231,31 @@ jobs:
                           while not path.is_file():
                               if clock()>until:raise RuntimeError(f"missing {path}")
                               time.sleep(.01)
+                      missed=not tool.is_file()
                       wait_for(tool)
-                      pipe=launch(["oxmcp-tool","session",tool,"--spill=false"])
+                      visible=ms(t)
+                      pipe=launch([f"/tmp/{kind}/oxmcp-tool","session",tool,"--spill=false"])
                       value=exchange(pipe,dict(foo=42))
                       elapsed=ms(t)
                       before=not marker.exists()
                       assert value["ok"] and value["result"]==expected(42),value
+                      repeats=[]
+                      for j in range(10):
+                          start=clock()
+                          v=exchange(pipe,dict(foo=j))
+                          repeats.append(ms(start))
+                          assert v["ok"] and v["result"]==expected(j)
                       stop(pipe)
                       pipe=None
                       wait_for(mount/"search")
                       assert marker.exists()
                       assert all((mount/n/"tools/lookup").is_file() for n in names)
-                      print("EARLY",json.dumps(dict(size=len(names),kind=kind,answer=elapsed,before=before,full=ms(t),peak=max([m[1] for m in samples]+[memory()[1]]))))
+                      full=ms(t)
+                      listed=round(float(stamp.read_text())-wall,3)
+                      print("EARLY",json.dumps(dict(size=len(names),kind=kind,mount=mount_ms,listed=listed,missed=missed,visible=visible,lag=round(visible-listed,3),call=round(elapsed-visible,3),answer=elapsed,before=before,repeat=st.median(repeats),full=full,peak=max([m[1] for m in samples]+[memory()[1]]))))
+                      if len(names)==10 and n==0:
+                          info=sp.check_output(["nfsstat","-m",mount],text=True)
+                          print("OPTIONS",kind,[line.strip() for line in info.splitlines() if "negnamecache" in line or "acdirmin" in line])
                       return
                   assert all((mount/n/"tools/lookup").is_file() for n in names)
                   ready=ms(t)
@@ -262,7 +291,8 @@ jobs:
                       home.mkdir()
                       mounted(names,home,kind)
                       mounted(names,home,"warm" if kind=="cold" else "cached",check=False)
-                  for kind in (["barrier","progressive"] if n!=1 else ["progressive","barrier"]):
+              for n in range(6):
+                  for kind in (["previous","candidate"] if n%2==0 else ["candidate","previous"]):
                       home=root/f"run{count}_{n}_{kind}"
                       home.mkdir()
                       mounted(names,home,kind)
