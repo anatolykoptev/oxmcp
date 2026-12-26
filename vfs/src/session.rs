@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail, ensure};
 use futures::future::BoxFuture;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::catalog_cache;
 use crate::recovery::{self, Access, Attempt};
@@ -123,12 +122,13 @@ pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
 
 // The first path lookup and the helper opening it are separate NFS requests.
 // Give each a bounded head start over speculative work. No lookup waits on discovery.
+// Taking a lease still leaves the RPC and the NFS result transfer on the critical path.
+// Keep speculative process launches out of the first response budget.
 const HANDOFF_BUDGET: Duration = Duration::from_millis(200);
 
 struct DiscoverySlots {
     background: Arc<Semaphore>,
     requested: Option<Arc<Semaphore>>,
-    head_start: CancellationToken,
 }
 
 impl DiscoverySlots {
@@ -137,11 +137,10 @@ impl DiscoverySlots {
         Self {
             background: Arc::new(Semaphore::new(RELEASING_DISCOVERIES - reserved)),
             requested: progressive.then(|| Arc::new(Semaphore::new(1))),
-            head_start: CancellationToken::new(),
         }
     }
 
-    async fn acquire(&self, demand: Option<&Access>) -> (OwnedSemaphorePermit, Option<DropGuard>) {
+    async fn acquire(&self, demand: Option<&Access>) -> (OwnedSemaphorePermit, bool) {
         let background = self.background.clone().acquire_owned();
         if let (Some(access), Some(priority)) = (demand, &self.requested) {
             tokio::select! {
@@ -149,22 +148,14 @@ impl DiscoverySlots {
                 permit = async {
                     access.tools.notified().await;
                     priority.clone().acquire_owned().await
-                } => (
-                    permit.expect("the priority slot stays open"),
-                    Some(self.head_start.clone().drop_guard()),
-                ),
+                } => (permit.expect("the priority slot stays open"), true),
                 permit = async {
-                    // Finishing the first handoff unblocks the whole mount immediately.
-                    // A slow or absent caller can never stall the other servers indefinitely.
-                    tokio::select! {
-                        _ = self.head_start.cancelled() => {}
-                        _ = tokio::time::sleep(HANDOFF_BUDGET) => {}
-                    }
+                    tokio::time::sleep(HANDOFF_BUDGET).await;
                     background.await
-                } => (permit.expect("discovery slots stay open"), None),
+                } => (permit.expect("discovery slots stay open"), false),
             }
         } else {
-            (background.await.expect("discovery slots stay open"), None)
+            (background.await.expect("discovery slots stay open"), false)
         }
     }
 }
@@ -1004,9 +995,9 @@ impl Connector {
     async fn discovery_slot(
         &self,
         demand: Option<&Access>,
-    ) -> (Option<OwnedSemaphorePermit>, Option<DropGuard>) {
+    ) -> (Option<OwnedSemaphorePermit>, bool) {
         let Some(slots) = &self.server.discovery_slots else {
-            return (None, None);
+            return (None, false);
         };
         let (permit, requested) = slots.acquire(demand).await;
         (Some(permit), requested)
@@ -1905,7 +1896,7 @@ async fn rediscover(
                     {
                         Ok(()) if connector.server.releases_after_discovery() => {
                             let supervisor = &vfs.supervisors[server];
-                            if requested.is_some() {
+                            if requested {
                                 tokio::select! {
                                     _ = cancelled.changed() => return Attempt::Cancelled,
                                     _ = supervisor.wait_for_claim(&live) => {}
@@ -2386,17 +2377,13 @@ mod tests {
             tokio::time::timeout(HANDOFF_BUDGET, slots.acquire(Some(&demand)))
                 .await
                 .unwrap();
-        assert!(requested.is_some());
+        assert!(requested);
         assert_eq!(slots.requested.as_ref().unwrap().available_permits(), 0);
-        drop((permit, background, requested));
+        drop((permit, background));
         let start = tokio::time::Instant::now();
         let (_, requested) = slots.acquire(Some(&Access::default())).await;
-        assert!(requested.is_none());
-        assert_eq!(start.elapsed(), Duration::ZERO);
-        let untouched = DiscoverySlots::new(true);
-        let (_, requested) = untouched.acquire(Some(&Access::default())).await;
-        assert!(requested.is_none());
-        assert!(start.elapsed() >= HANDOFF_BUDGET);
+        assert!(!requested);
+        assert_eq!(start.elapsed(), HANDOFF_BUDGET);
     }
 
     #[cfg(target_os = "macos")]
