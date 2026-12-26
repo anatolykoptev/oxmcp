@@ -1223,7 +1223,7 @@ impl Revalidation {
         )
         .await
         .context("timed out")??;
-        Ok(source.recording())
+        Ok(source.into_recording())
     }
 
     // A server that sends a bearer token keeps the file bound to the token every request of
@@ -2022,7 +2022,7 @@ async fn connect_server(
                 guard,
                 expired,
             };
-            Ok((tree, connected, source.recording()))
+            Ok((tree, connected, source.into_recording()))
         }
         Err(error) => {
             if let Err(close) = service.cancel().await {

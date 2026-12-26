@@ -169,8 +169,11 @@ impl Source {
         }
     }
 
-    pub(crate) fn recording(&self) -> Recording {
-        self.recording.lock().unwrap().clone()
+    pub(crate) fn into_recording(self) -> Recording {
+        match Arc::try_unwrap(self.recording) {
+            Ok(recording) => recording.into_inner().unwrap(),
+            Err(shared) => shared.lock().unwrap().clone(),
+        }
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -2872,7 +2875,13 @@ if mode >= 3:
         )
         .await
         .unwrap();
-        let json = serde_json::to_value(source.recording()).unwrap();
+        let snapshot = source.clone().into_recording();
+        let pages = source.recording.lock().unwrap().pages.as_ptr();
+        let finished = source.into_recording();
+        assert!(!finished.pages.is_empty());
+        assert_eq!(finished.pages.as_ptr(), pages);
+        assert!(finished == snapshot);
+        let json = serde_json::to_value(finished).unwrap();
         let recording: Recording = serde_json::from_value(json).unwrap();
         let replay = catalog(
             &Source::replay(recording),
@@ -2933,7 +2942,7 @@ if mode >= 3:
         )
         .await
         .unwrap();
-        let mut recording = source.recording();
+        let mut recording = source.into_recording();
         recording
             .pages
             .retain(|page| page.directory.as_deref() != Some("skill://live"));
