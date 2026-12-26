@@ -184,7 +184,12 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         stdout(&adaptive(&["--adaptive", "--read", "docs.v2/lookup"])?)?;
         let ordinary_only = fs::read_to_string(&file)?;
         assert!(ordinary_only.contains(&lookup) && !ordinary_only.contains("[large]"));
-        assert!(!ordinary_only.contains("--spill=false"));
+        for guide in [&installed, &ordinary_only] {
+            assert!(guide.contains("part of a long document or list"));
+            assert!(guide.contains("--spill=false 'JSON_OBJECT' | FILTER"));
+            assert!(guide.contains("directly without discovery"));
+            assert!(guide.contains("Never replay uncertain calls"));
+        }
         for args in [
             &["--adaptive"][..],
             &["--large-read", "docs.v2/fail"],

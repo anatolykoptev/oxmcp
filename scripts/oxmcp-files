@@ -190,73 +190,39 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
                 lines.append(f"- `{item}`{label}")
             else:
                 lines.append(f'- {item}{label} → `"{path}"`')
-    if client == "codex":
-        if adaptive:
-            heading = "Adaptive OxMCP reads"
-            routing = "For listed authorized reads prefer equivalent native MCP if available, else the folder."
-        elif ordinary:
-            heading = "Project tool routing"
-            routing = "For listed authorized reads use the folder even if equivalent native MCP is exposed."
-        else:
-            heading = "OxMCP reads"
-            routing = (
-                'For authorized reads prefer the folder. Discover unknown tools with `"MOUNT/search" --tools TERM`, '
-                "then use --help if needed. Keep relevant output only. Use native tools for missing paths and authorized writes."
-            )
-        if big:
-            invocation = (
-                "For [large] subsets always use the folder with a local filter in one call. "
-                """`"MOUNT/SERVER/tools/TOOL" --spill=false 'JSON_OBJECT' | FILTER` """
-                "For other folder reads pass one quoted JSON argument."
-            )
-        else:
-            invocation = """Run `"MOUNT/SERVER/tools/TOOL" 'JSON_OBJECT'` directly."""
-        guidance = [
-            f"## {heading}\n",
-            routing,
-            f"{invocation} Substitute the literal root, server and tool.",
-            f"{arguments} "
-            "Keep other routes and permissions. Respect denials. Never replay uncertain calls.",
-        ]
-        return "\n".join([*guidance, *lines, f"Mount root: `{root}`"])
-    def subset(command: str) -> str:
-        return (
-            f"In one shell call pipe `{command} --spill=false 'JSON_OBJECT'` to a local filter such as jq: "
-            "plain output of a large result can spill to a file and break JSON pipelines. "
-            "Never send unbounded output to the model."
-        )
-
+    codex = client == "codex"
+    command = '"MOUNT/SERVER/tools/TOOL"' if codex else "COMMAND"
+    pipeline = f"`{command} --spill=false 'JSON_OBJECT' | FILTER`"
+    subset = "For part of a long document or list"
+    if big:
+        subset += " or any [large] subset"
+    subset += f", use the folder in one shell call {pipeline}. Limit filter output."
     if adaptive:
-        scope = "any result, even one not marked [large]," if big else "any result,"
-        return (
-            "## Adaptive OxMCP reads\n\n"
-            f"For these authorized reads only. For a subset of {scope} use the mounted command "
-            f"even if native MCP is available. {subset('COMMAND')} "
-            "In other cases, prefer the equivalent native MCP function when exposed. "
-            "If absent, run the listed command with one quoted JSON object.\n"
-            + "\n".join(lines)
-            + f"\n{arguments} Keep other routes and permissions unchanged. Respect denials. Never replay an uncertain call."
+        heading = "Adaptive OxMCP reads"
+        routing = "Otherwise prefer equivalent native MCP if exposed, else the folder."
+    elif ordinary:
+        heading = "Project tool routing"
+        routing = "Use the folder even if native MCP is exposed."
+    else:
+        heading = "OxMCP reads"
+        routing = "Prefer the folder. Use native tools for missing paths and authorized writes."
+
+    suffix = [f"Mount root: `{root}`"] if codex else []
+    if lines:
+        invocation = "Run folder commands directly without discovery. Quote the JSON argument."
+    else:
+        mount = "MOUNT" if codex else root
+        invocation = (
+            f"""Run `"{mount}/SERVER/tools/TOOL" 'JSON_OBJECT'` directly. """
+            f'Only for unknown names use `"{mount}/search" --tools TERM`, then --help if needed.'
         )
-    if reads:
-        return (
-            "## Project tool routing\n\n"
-            "For these authorized reads use the shell command below with the JSON object as "
-            "one quoted argument, even when a matching native MCP function is listed. "
-            "Do not call the matching MCP function. Run the command directly without lookup. "
-            f"For a subset of any result: {subset('COMMAND')}\n"
-            + "\n".join(lines)
-            + f"\n{arguments} Keep other routes unchanged. Respect denials. Never replay an uncertain call."
-        )
-    tool_path = f'"{root}/SERVER/tools/TOOL"'
-    return (
-        "## OxMCP reads\n\n"
-        f'For authorized reads prefer the mounted folder `{root}` via shell. '
-        f'Run a known tool directly as `"{root}/SERVER/tools/TOOL" \'JSON_OBJECT\'`. '
-        f'For unknown names use `"{root}/search" --tools TERM`, then the selected tool with --help if needed. '
-        f"For a subset of any result: {subset(tool_path)} "
-        f"{arguments} Keep only relevant output. Use native tools for missing paths and authorized writes. "
-        "Honor denials and never repeat a request after uncertain delivery."
-    )
+    scope = "Listed authorized reads only." if lines else "Authorized reads only."
+    return "\n".join([
+        f"## {heading}\n",
+        f"{scope} {subset} {routing} {invocation}",
+        f"{arguments} Respect permissions and denials. Never replay uncertain calls.",
+        *lines, *suffix,
+    ])
 
 
 def _key(server: str, tool: str) -> str:
@@ -436,7 +402,7 @@ def main() -> None:
     parser.add_argument("--read", action="append", default=[], metavar="SERVER/TOOL",
                         help="pin this read to the folder, or prefer native MCP with --adaptive (repeatable)")
     parser.add_argument("--adaptive", action="store_true",
-                        help="prefer native MCP when exposed, else the mounted path. Needs --read or --large-read")
+                        help="filter long document and list subsets locally, otherwise prefer native MCP")
     parser.add_argument("--large-read", action="append", default=[], metavar="SERVER/TOOL",
                         help="with --adaptive, a read whose output is filtered locally via the folder, repeatable")
     parser.add_argument("--persistent", action="store_true",

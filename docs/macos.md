@@ -223,12 +223,12 @@ Use `--adaptive` when both routes reach the same trusted server with the same ac
 "$setup" codex --mount /path/to/mount --adaptive --read docs/lookup --large-read docs/export --apply
 ```
 
-Preview without `--apply` for the client you use. List each command in one group only. Choose `--large-read` based on typical response size. Setup never samples responses or sends requests to measure them.
+Preview without `--apply` for the client you use. List each command in one group only. For a subset of a long document or list, both clients are instructed to filter the mounted response in one shell call, even with a plain `--read`. Use `--large-read` for other outputs known to be large. The client estimates size from the task. Setup never samples responses or sends requests to measure them.
 
 | Request | Preferred route |
 | --- | --- |
-| Part of a `--large-read` response | Run the mounted command with `--spill=false` and pipe it directly to a local filter in the same shell call. |
-| A complete response or an ordinary `--read` | Call the equivalent native function when exposed. Otherwise use the mounted command. |
+| Part of a long document, list or `--large-read` response | Run the mounted command with `--spill=false` and pipe it directly to a local filter in the same shell call. |
+| Other reads, including small fields and complete responses | Call the equivalent native function when exposed. Otherwise use the mounted command. |
 | Anything else | Leave the existing route unchanged. |
 
 The local flag sends the full result to the filter instead of saving a large response and printing a preview. Only use this route with a suitable filter and ordinary shell authorization. A denial never authorizes a retry on the other route. Inspect the transcript in a fresh session to confirm the choice. Keeping both catalogs visible can still cost context. This mode guides the client and does not intercept calls or unload schemas.
