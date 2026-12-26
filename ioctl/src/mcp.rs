@@ -129,35 +129,47 @@ fn definition(name: &str, listing: &Listing, grouped: bool) -> (String, Value) {
     (description, schema)
 }
 
-fn tool_list(name: &str, listing: &Listing) -> Value {
+fn tool_entry(name: &str, listing: &Listing) -> Value {
     let (description, schema) = definition(name, listing, false);
-    let mut list = json!({"tools": [{
+    let mut tool = json!({
         "name": name,
         "description": description,
         "inputSchema": schema,
-    }]});
+    });
     if listing.read_only {
-        list["tools"][0]["annotations"] = json!({"readOnlyHint": true});
+        tool["annotations"] = json!({"readOnlyHint": true});
     }
-    list
+    tool
+}
+
+fn tool_list(name: &str, listing: &Listing) -> Value {
+    json!({"tools": [tool_entry(name, listing)]})
 }
 
 // The files the call saved are put in `saved`, to be kept once the reply is delivered.
+// Only a tool named in `tools` is called.
 fn tool_call(
-    name: &str,
-    call: &mut impl FnMut(Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
+    tools: &Value,
+    call: &mut impl FnMut(&str, Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
     mut params: Value,
     saved: &mut Saved,
 ) -> Result<Value, Failure> {
-    if params["name"] != name {
-        return Err(fail(INVALID_PARAMS, "unknown tool"));
+    let unknown = || fail(INVALID_PARAMS, "unknown tool");
+    let Some(Value::String(name)) = params.get_mut("name").map(Value::take) else {
+        return Err(unknown());
+    };
+    let listed = tools["tools"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|tool| tool["name"] == name.as_str()));
+    if !listed {
+        return Err(unknown());
     }
     let arguments = match params["arguments"].take() {
         Value::Null => Map::new(),
         Value::Object(arguments) => arguments,
         _ => return Err(fail(INVALID_PARAMS, "arguments must be an object")),
     };
-    let (text, is_error, files) = call(arguments)?;
+    let (text, is_error, files) = call(&name, arguments)?;
     *saved = files;
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
 }
@@ -311,10 +323,9 @@ impl<T: Send> Group<T> {
         output: impl Write,
     ) -> Result<()> {
         serve_requests(
-            name,
-            &self.listing,
+            &tool_list(name, &self.listing),
             budget,
-            |args| {
+            |_, args| {
                 let (result, members) = match group_call(&mut self.members, &invoke, args) {
                     Ok((bytes, members)) => (Ok((bytes, crate::RUN_SUCCEEDED)), members),
                     Err(error) => (Err(error), Saved::default()),
@@ -398,15 +409,9 @@ fn has_reference(value: &Value) -> bool {
 
 // The reply to one request line, or none for a notification or a response.
 // Files saved for the reply are put in `saved`.
-fn answer<Call>(
-    name: &str,
-    listing: &Listing,
-    call: &mut Call,
-    line: &[u8],
-    saved: &mut Saved,
-) -> Option<Value>
+fn answer<Call>(tools: &Value, call: &mut Call, line: &[u8], saved: &mut Saved) -> Option<Value>
 where
-    Call: FnMut(Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
+    Call: FnMut(&str, Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
 {
     let Ok(mut message) = serde_json::from_slice::<Value>(line) else {
         return Some(error_reply(
@@ -448,8 +453,8 @@ where
     let result = match method {
         "initialize" => initialize(&params),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(tool_list(name, listing)),
-        "tools/call" => tool_call(name, call, params, saved),
+        "tools/list" => Ok(tools.clone()),
+        "tools/call" => tool_call(tools, call, params, saved),
         _ => Err(fail(METHOD_NOT_FOUND, "method not found")),
     };
     Some(match result {
@@ -470,10 +475,9 @@ where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
 {
     serve_requests(
-        name,
-        listing,
+        &tool_list(name, listing),
         None,
-        |arguments| {
+        |_, arguments| {
             let (request, query) = prepare(listing, arguments)?;
             Ok(render(call(&request), query, listing.select.as_deref()))
         },
@@ -482,11 +486,45 @@ where
     )
 }
 
+/// Serve several read-only tools as separate MCP tools; a call reaches only the member it names.
+pub(crate) fn route<T>(
+    mut members: BTreeMap<String, (Listing, T)>,
+    mut invoke: impl FnMut(&mut T, &[u8]) -> Result<(Vec<u8>, i32)>,
+    input: impl BufRead,
+    output: impl Write,
+) -> Result<()> {
+    let mut tools = Vec::with_capacity(members.len());
+    for (key, (listing, _)) in &members {
+        anyhow::ensure!(listing.read_only, "{key} is not declared read-only");
+        anyhow::ensure!(listing.select.is_none(), "{key} selects a field");
+        anyhow::ensure!(
+            listing
+                .input_schema
+                .as_ref()
+                .is_some_and(|schema| schema["type"] == "object"),
+            "{key} needs an object schema"
+        );
+        tools.push(tool_entry(key, listing));
+    }
+    serve_requests(
+        &json!({"tools": tools}),
+        None,
+        |name, arguments| {
+            let (listing, tool) = members
+                .get_mut(name)
+                .expect("tool_call passes only listed names");
+            let (request, query) = prepare(listing, arguments)?;
+            Ok(render(invoke(tool, &request), query, None))
+        },
+        input,
+        output,
+    )
+}
+
 fn serve_requests(
-    name: &str,
-    listing: &Listing,
+    tools: &Value,
     budget: Option<&crate::ByteBudget>,
-    mut call: impl FnMut(Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
+    mut call: impl FnMut(&str, Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
@@ -512,7 +550,7 @@ fn serve_requests(
                     })
                     .transpose();
                 match reservation {
-                    Ok(_permit) => answer(name, listing, &mut call, &line, &mut saved),
+                    Ok(_permit) => answer(tools, &mut call, &line, &mut saved),
                     Err(error) => Some(error_reply(&Value::Null, error)),
                 }
             }
@@ -701,6 +739,116 @@ mod tests {
             replies[2]["result"]["content"][0]["text"],
             r#"{"plain":{"isError":false,"text":"{}"}}"#
         );
+    }
+
+    #[test]
+    fn a_route_lists_each_native_tool_and_calls_only_the_named_one() {
+        let listing = |field: &str| Listing {
+            read_only: true,
+            input_schema: Some(json!({"type":"object","properties":{field:{"type":"string"}}})),
+            ..Listing::default()
+        };
+        let members = || {
+            BTreeMap::from([
+                ("alpha".to_string(), (listing("query"), "alpha")),
+                ("beta".to_string(), (listing("url"), "beta")),
+            ])
+        };
+        let call = |id: u32, name: &str, arguments: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+            ) + "\n"
+        };
+        let large = format!("{}\n# Trace\ncoral lighthouse", "x".repeat(SPILL_BYTES));
+        let input = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+            + &call(2, "gamma", "{}")
+            + &call(3, "beta", r#"{"url":"u"}"#)
+            + &call(
+                4,
+                "alpha",
+                r#"{"query":"coral lighthouse","oxmcp_search":"coral lighthouse"}"#,
+            );
+        let mut calls = Vec::new();
+        let mut output = Vec::new();
+        route(
+            members(),
+            |tool, bytes| {
+                calls.push((*tool, serde_json::from_slice::<Value>(bytes)?));
+                Ok(match *tool {
+                    "beta" => (serde_json::to_vec("short")?, crate::RUN_TEXT),
+                    _ => (serde_json::to_vec(&large)?, crate::RUN_TEXT),
+                })
+            },
+            Cursor::new(input),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                ("beta", json!({"url":"u"})),
+                ("alpha", json!({"query":"coral lighthouse"})),
+            ]
+        );
+        let replies = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let tools = replies[0]["result"]["tools"].as_array().unwrap();
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        for (tool, field) in tools.iter().zip(["query", "url"]) {
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            let mut keys: Vec<_> = properties.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, [SEARCH, field]);
+            assert_eq!(tool["annotations"], json!({"readOnlyHint": true}));
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(SEARCH_HINT)
+            );
+        }
+        assert_eq!(replies[1]["error"]["code"], INVALID_PARAMS);
+        assert_eq!(replies[1]["error"]["message"], "unknown tool");
+        assert_eq!(replies[2]["result"]["content"][0]["text"], "short");
+        let hit = replies[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(hit.contains("coral lighthouse") && hit.len() < large.len());
+        check_delivery(hit, &large);
+
+        let rejected = [
+            Listing {
+                read_only: false,
+                ..listing("url")
+            },
+            Listing {
+                select: Some("/a".into()),
+                ..listing("url")
+            },
+            Listing {
+                input_schema: None,
+                ..listing("url")
+            },
+            Listing {
+                input_schema: Some(json!({"type":"array"})),
+                ..listing("url")
+            },
+        ];
+        for bad in rejected {
+            let mut members = members();
+            members.insert("beta".into(), (bad, "beta"));
+            route(
+                members,
+                |_, _| panic!("the tool must not run"),
+                Cursor::new(call(1, "beta", "{}")),
+                Vec::new(),
+            )
+            .unwrap_err();
+        }
     }
 
     #[test]

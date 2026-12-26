@@ -238,6 +238,23 @@ fn script_listing(script: &[u8]) -> Listing {
     })
 }
 
+/// List individual tools on a single connection and dispatch by their mounted names.
+pub fn serve_route_cli(
+    files: &[OsString],
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
+    ensure!(
+        files.iter().all(|file| Path::new(file).is_absolute()),
+        "TOOL_PATH must be absolute"
+    );
+    let mut members = std::collections::BTreeMap::new();
+    for (key, (path, _)) in group_files(files)? {
+        members.insert(key, mounted_listing(path)?);
+    }
+    crate::mcp::route(members, MountedTool::invoke, input, output)
+}
+
 /// Expose a fixed set of independent read-only tools through one named MCP call.
 pub fn serve_group_cli(
     name: &str,
