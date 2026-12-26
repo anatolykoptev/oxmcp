@@ -193,13 +193,16 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
     codex = client == "codex"
     command = '"MOUNT/SERVER/tools/TOOL"' if codex else "COMMAND"
     pipeline = f"`{command} --spill=false 'JSON_OBJECT' | FILTER`"
-    subset = "For part of a long document or list"
+    subset = "For part of a document or list (a line, excerpt, row or item)"
     if big:
         subset += " or any [large] subset"
-    subset += f", use the folder in one shell call {pipeline}. Limit filter output."
+    subset += ", use the mounted command"
+    if adaptive:
+        subset += " even if native MCP is available"
+    subset += f". Pipe to a local filter such as jq in one shell call {pipeline}. Return only the requested subset."
     if adaptive:
         heading = "Adaptive OxMCP reads"
-        routing = "Otherwise prefer equivalent native MCP if exposed, else the folder."
+        routing = "For other reads prefer equivalent native MCP if exposed, else the folder."
     elif ordinary:
         heading = "Project tool routing"
         routing = "Use the folder even if native MCP is exposed."
@@ -402,7 +405,7 @@ def main() -> None:
     parser.add_argument("--read", action="append", default=[], metavar="SERVER/TOOL",
                         help="pin this read to the folder, or prefer native MCP with --adaptive (repeatable)")
     parser.add_argument("--adaptive", action="store_true",
-                        help="filter long document and list subsets locally, otherwise prefer native MCP")
+                        help="filter document and list subsets locally, otherwise prefer native MCP")
     parser.add_argument("--large-read", action="append", default=[], metavar="SERVER/TOOL",
                         help="with --adaptive, a read whose output is filtered locally via the folder, repeatable")
     parser.add_argument("--persistent", action="store_true",

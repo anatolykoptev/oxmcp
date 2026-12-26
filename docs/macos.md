@@ -223,11 +223,11 @@ Use `--adaptive` when both routes reach the same trusted server with the same ac
 "$setup" codex --mount /path/to/mount --adaptive --read docs/lookup --large-read docs/export --apply
 ```
 
-Preview without `--apply` for the client you use. List each command in one group only. For a subset of a long document or list, both clients are instructed to filter the mounted response in one shell call, even with a plain `--read`. Use `--large-read` for other outputs known to be large. The client estimates size from the task. Setup never samples responses or sends requests to measure them.
+Preview without `--apply` for the client you use. List each command in one group only. For a subset of a document or list, both clients are instructed to filter the mounted response in one shell call, even with a plain `--read`. Use `--large-read` for other outputs known to be large. The client decides from the requested subset, without predicting the response size. Setup never samples responses or sends requests to measure them.
 
 | Request | Preferred route |
 | --- | --- |
-| Part of a long document, list or `--large-read` response | Run the mounted command with `--spill=false` and pipe it directly to a local filter in the same shell call. |
+| Part of a document, list or `--large-read` response | Run the mounted command with `--spill=false` and pipe it directly to a local filter in the same shell call. |
 | Other reads, including small fields and complete responses | Call the equivalent native function when exposed. Otherwise use the mounted command. |
 | Anything else | Leave the existing route unchanged. |
 
