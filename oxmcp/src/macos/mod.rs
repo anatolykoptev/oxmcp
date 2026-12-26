@@ -114,14 +114,15 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 
 /// Ask the installed helper whether it understands `script`, by an explicit flag rather than
 /// by parsing help text. An old helper rejects the flag, a hung one is killed after a moment.
-fn helper_supports_script(helper: &std::path::Path) -> bool {
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
+async fn helper_supports_script(helper: &std::path::Path) -> bool {
+    use std::process::Stdio;
+    use tokio::process::Command;
 
     if !helper.is_absolute() {
         return false;
     }
     let Ok(mut child) = Command::new(helper)
+        .kill_on_drop(true)
         .env_clear()
         .arg(oxmcp_vfs::SCRIPT_PROBE)
         .stdin(Stdio::null())
@@ -131,18 +132,12 @@ fn helper_supports_script(helper: &std::path::Path) -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        _ => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            false
         }
     }
 }
@@ -188,7 +183,7 @@ async fn mount(args: &[OsString], background: bool) -> Result<()> {
         &runtime_dir.nfs_path(),
         oxmcp_vfs::Server::any_progressive_start(&servers),
     )?;
-    let native = helper_supports_script(&helper);
+    let native = helper_supports_script(&helper).await;
     let options = mount_options(helper, request_timeout);
     let limits = OpenLimits {
         handles: 8192,

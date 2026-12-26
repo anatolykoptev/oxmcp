@@ -17,10 +17,16 @@ impl ProcessGroup {
         let Some(pid) = self.0 else {
             return Ok(());
         };
+        // Most discovery processes exit promptly on EOF. Keep WNOWAIT until the
+        // group is stopped, backing off for children that take longer to exit.
+        let mut delay = Duration::from_millis(1);
         loop {
             match exited(pid) {
                 Ok(true) => return Ok(()),
-                Ok(false) => tokio::time::sleep(Duration::from_millis(25)).await,
+                Ok(false) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_millis(25));
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }
