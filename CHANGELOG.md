@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.5.0](https://github.com/anatolykoptev/oxmcp/compare/v0.4.7...v0.5.0) (2026-12-26)
+
+
+### Added
+
+* reuse mounted tools and start independent servers progressively ([#118](https://github.com/anatolykoptev/oxmcp/issues/118)) ([61f8919](https://github.com/anatolykoptev/oxmcp/commit/61f8919d705a59874f75da71de92e3fea90aff3f))
+
 ## [0.4.7](https://github.com/anatolykoptev/oxmcp/compare/v0.4.6...v0.4.7) (2026-12-19)
 
 
