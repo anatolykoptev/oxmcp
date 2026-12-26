@@ -236,11 +236,7 @@ fn prepare(
     ))
 }
 
-fn render(
-    result: Result<(Vec<u8>, i32)>,
-    query: Option<Search>,
-    select: Option<&str>,
-) -> Outcome {
+fn render(result: Result<(Vec<u8>, i32)>, query: Option<Search>, select: Option<&str>) -> Outcome {
     let output = result.and_then(|(bytes, status)| {
         if let Some(pointer) = select
             && status != crate::RUN_FAILED
@@ -271,8 +267,9 @@ fn render(
                 .context("selected JSON field is missing")?;
             let selected = serde_json::to_vec(field)?;
             let (text, saved) = render_result(&selected, crate::RUN_SUCCEEDED, None)?;
-            // A spilled field is replaced by a notice, so only an unchanged text is typed.
-            let structured = (text == selected).then(|| json!({"value": field.take()}));
+            let structured = saved
+                .is_empty()
+                .then(|| Value::Object(Map::from_iter([("value".into(), field.take())])));
             return Ok((text, saved, structured));
         }
         let (text, saved) = render_result(&bytes, status, query)?;
@@ -973,6 +970,10 @@ mod tests {
             replies[2]["error"]["message"],
             "search unavailable for a selected field"
         );
+        assert_eq!(
+            replies[3]["result"]["structuredContent"],
+            json!({"value":false})
+        );
         assert_eq!(replies[3]["result"]["content"][0]["text"], "false");
         assert_eq!(replies[3]["result"]["isError"], false);
         assert_eq!(replies[4]["result"]["content"][0]["text"], "not ready");
@@ -1025,7 +1026,10 @@ mod tests {
         let mut results = vec![
             (br#"{"v":null}"#.to_vec(), RUN_SUCCEEDED),
             (br#"{"v":{"k":[1,"x"]}}"#.to_vec(), RUN_SUCCEEDED),
-            (serde_json::to_vec(&json!({"v":big})).unwrap(), RUN_SUCCEEDED),
+            (
+                serde_json::to_vec(&json!({"v":big})).unwrap(),
+                RUN_SUCCEEDED,
+            ),
             (br#"{"w":1}"#.to_vec(), RUN_SUCCEEDED),
             (br#"{"v":1}"#.to_vec(), RUN_FAILED),
         ]

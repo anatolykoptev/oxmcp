@@ -514,6 +514,11 @@ pub(crate) fn check_discard(notice: &str, bytes: usize) {
 }
 
 impl Saved {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn keep(mut self) {
         #[cfg(test)]
         DELIVERED.with_borrow_mut(|paths| paths.extend(self.0.iter().cloned()));

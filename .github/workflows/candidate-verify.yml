@@ -344,7 +344,7 @@ jobs:
                               "route-fixture","",log],stderr=sp.PIPE,text=True)
               try:
                   deadline=clock()+30
-                  while not socket.is_socket():
+                  while not socket.is_socket() or socket.stat().st_mode & 0o777 != 0o600:
                       assert owner.poll() is None,owner.stderr.read()
                       assert clock()<deadline
                       time.sleep(0.02)
