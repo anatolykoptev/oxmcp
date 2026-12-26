@@ -171,7 +171,9 @@ fn tool_call(
     };
     let (text, is_error, files) = call(&name, arguments)?;
     *saved = files;
-    Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+    let mut result = json!({"content": [{"type": "text"}], "isError": is_error});
+    result["content"][0]["text"] = Value::String(text);
+    Ok(result)
 }
 
 fn prepare(
@@ -261,7 +263,11 @@ fn render(
         render_result(&bytes, status, query)
     });
     match output {
-        Ok((text, saved)) => (String::from_utf8_lossy(&text).into_owned(), false, saved),
+        Ok((text, saved)) => {
+            let text = String::from_utf8(text)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+            (text, false, saved)
+        }
         Err(error) => (format!("{error:#}"), true, Saved::default()),
     }
 }
@@ -409,16 +415,18 @@ fn has_reference(value: &Value) -> bool {
 
 // The reply to one request line, or none for a notification or a response.
 // Files saved for the reply are put in `saved`.
-fn answer<Call>(tools: &Value, call: &mut Call, line: &[u8], saved: &mut Saved) -> Option<Value>
+fn answer<Call>(tools: &Value, call: &mut Call, line: Vec<u8>, saved: &mut Saved) -> Option<Value>
 where
     Call: FnMut(&str, Map<String, Value>) -> Result<(String, bool, Saved), Failure>,
 {
-    let Ok(mut message) = serde_json::from_slice::<Value>(line) else {
+    let Ok(mut message) = serde_json::from_slice::<Value>(&line) else {
         return Some(error_reply(
             &Value::Null,
             fail(PARSE_ERROR, "request is not JSON"),
         ));
     };
+    // The parsed message owns what it needs; release the raw line before the tool runs.
+    drop(line);
     let Some(message) = message.as_object_mut() else {
         return Some(error_reply(
             &Value::Null,
@@ -458,7 +466,11 @@ where
         _ => Err(fail(METHOD_NOT_FOUND, "method not found")),
     };
     Some(match result {
-        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Ok(result) => {
+            let mut reply = json!({"jsonrpc":"2.0","id":id});
+            reply["result"] = result;
+            reply
+        }
         Err(failure) => error_reply(&id, failure),
     })
 }
@@ -550,13 +562,18 @@ fn serve_requests(
                     })
                     .transpose();
                 match reservation {
-                    Ok(_permit) => answer(tools, &mut call, &line, &mut saved),
+                    Ok(_permit) => answer(tools, &mut call, line, &mut saved),
                     Err(error) => Some(error_reply(&Value::Null, error)),
                 }
             }
         };
         let Some(reply) = reply else { continue };
-        let mut line = serde_json::to_vec(&reply)?;
+        let text_len = reply["result"]["content"][0]["text"]
+            .as_str()
+            .map_or(0, str::len);
+        let mut line = Vec::with_capacity(text_len + 256);
+        serde_json::to_writer(&mut line, &reply)?;
+        drop(reply);
         line.push(b'\n');
         output.write_all(&line).context("writing a response")?;
         output.flush().context("writing a response")?;
