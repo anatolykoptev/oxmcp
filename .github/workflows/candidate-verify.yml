@@ -57,16 +57,6 @@ jobs:
           cat SHA256SUMS
       - name: Check existing macOS tests on NFS
         run: make preflight
-      - name: Stage verified macOS binaries for client measurements
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: macos-routed-${{ github.run_attempt }}
-          path: |
-            /tmp/candidate/oxmcp
-            /tmp/candidate/oxmcp-tool
-            /tmp/candidate/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 1
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24.16.0'
@@ -104,7 +94,7 @@ jobs:
             if(method==="initialize") result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name,version:"1"}}
             else if(method==="tools/list"){
               const names=process.argv[3]==="route-fixture"?["lookup","echo"]:["lookup"]
-              result={tools:names.map(name=>({name,description:"Echo input",inputSchema:{type:"object",properties:{foo:{type:"integer"}}},annotations:{readOnlyHint:true}}))}
+              result={tools:names.map(name=>({name,description:name==="echo"?"Reflect sample":"Echo input",inputSchema:{type:"object",properties:{foo:{type:"integer"}}},annotations:{readOnlyHint:true}}))}
             }
             else if(method==="tools/call" && ["lookup","echo"].includes(params.name)){
               if(params.arguments.foo===42)note("call")
@@ -182,6 +172,22 @@ jobs:
                       ch=Path(env["CODEX_HOME"])
                       ch.mkdir()
                       (ch/"config.toml").write_text(f'[projects."{project}"]\ntrust_level="trusted"\n')
+                  run(setup,client,"--mount",mount,"--apply")
+                  guide=project/(".claude/rules/oxmcp.md" if client=="claude" else "AGENTS.md")
+                  assert not config.exists() and guide.read_text().count(str(mount))==1
+                  hits=run(mount/"search","--tools","Reflect").splitlines()
+                  assert len(hits)==1,hits
+                  relative=hits[0].split("\t")[0]
+                  assert relative=="s000/tools/echo",relative
+                  command=mount/relative
+                  assert "foo" in run(command,"--help")
+                  assert json.loads(run(command,'{"foo":13}'))==dict(foo=13,fixture="s000:echo")
+                  replies=sp.check_output([command,"--session"],input='{"foo":1}\n{"foo":2}\n',
+                      env=env,cwd=project,text=True,timeout=30).splitlines()
+                  assert list(map(json.loads,replies))==[dict(ok=True,result=dict(foo=j,fixture="s000:echo")) for j in (1,2)]
+                  print("FOLDER",client,relative,"help, single and repeated reads OK")
+                  run(setup,client,"--remove","--apply")
+                  assert not guide.exists()
                   args=[setup,client,"--mount",mount,"--persistent","--oxmcp",binary,"--read","s000/lookup"]
                   run(*args)
                   assert not config.exists()

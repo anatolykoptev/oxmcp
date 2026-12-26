@@ -58,12 +58,13 @@ The mount is five files in `tools/`. Each one is a command with `--help` and fla
 
 OxMCP puts tools in a folder. When the agent knows the command, it runs it directly and filters stdout with `jq`, `grep` or `head`. When it needs to discover a tool, it can search the catalog and read just that tool's `--help`. Several sessions can use the same mount.
 
-| Measured on one Mac, 2026-12-10: two servers, 49 tools | Tokens |
-| --- | --- |
-| Client that loads the full `tools/list` | ~22.5k |
-| OxMCP: discover and call one tool | ~0.33k |
+| Discovery on one Mac, 2026-12-10, two servers with 49 tools | Estimated tokens |
+| --- | ---: |
+| All schemas from `tools/list`, including output schemas | 22,500 |
+| Deferred tool search, names only | 330 |
+| OxMCP discovery text | 330 |
 
-The roughly 60-fold difference measures discovery against loading every schema up front. A full session also includes client instructions, model replies and any extra turns spent finding a tool. Clients that defer schemas can already keep most of the catalog out of context. [Use the folder with Claude Code or Codex](docs/macos.md#claude-code-and-codex).
+In [this comparison](https://github.com/anatolykoptev/oxmcp/issues/35), the mount and deferred search both avoided loading the full catalog. The estimates cover discovery only. For a complete task, count the selected schema, tool arguments, results, client instructions and model turns separately. [Use the folder with Claude Code or Codex](docs/macos.md#claude-code-and-codex).
 
 ## Features
 

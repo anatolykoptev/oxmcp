@@ -211,20 +211,20 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
         heading = "OxMCP reads"
         routing = "Prefer the folder. Use native tools for missing paths and authorized writes."
 
-    suffix = [f"Mount root: `{root}`"] if codex else []
+    suffix = [f"Mount root: `{root}`"] if codex or not lines else []
     if lines:
         invocation = "Run folder commands directly without discovery. Quote the JSON argument."
     else:
-        mount = "MOUNT" if codex else root
         invocation = (
-            f"""Run `"{mount}/SERVER/tools/TOOL" 'JSON_OBJECT'` directly. """
-            f'Only for unknown names use `"{mount}/search" --tools TERM`, then --help if needed.'
+            """Run `"MOUNT/SERVER/tools/TOOL" 'JSON_OBJECT'` directly for known tools. """
+            'For unknown tools, use `"MOUNT/search" --tools TERM`, then run the single matching '
+            'command with `--help` to build the JSON object. Never list the whole catalog.'
         )
     scope = "Listed authorized reads only." if lines else "Authorized reads only."
     return "\n".join([
         f"## {heading}\n",
         f"{scope} {routing}\n{subset} {invocation}",
-        f"{arguments} Respect permissions and denials. Never replay uncertain calls.",
+        f"{arguments} Respect permissions and denials. Report ambiguity or failure. Never replay uncertain calls.",
         *lines, *suffix,
     ])
 
