@@ -4160,7 +4160,7 @@ mod tests {
         for _ in 0..2 {
             let mut cancelled = cancelled.clone();
             let Attempt::Failed(error) =
-                rediscover(&retry, 0, &Weak::new(), &tools, &mut cancelled).await
+                rediscover(&retry, 0, &Weak::new(), &tools, &mut cancelled, None).await
             else {
                 panic!("the server fails its discovery every time");
             };
@@ -4235,6 +4235,7 @@ mod tests {
             &Arc::downgrade(&vfs),
             &tools,
             &mut cancelled,
+            None,
         )
         .await;
         assert!(matches!(attempt, Attempt::Done));
