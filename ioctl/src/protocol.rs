@@ -644,6 +644,37 @@ pub fn read_request(input: &mut impl BufRead, limit: usize) -> io::Result<Reques
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn document_preview(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > crate::bm25::AUTO_LIMIT
+        || crate::lookup::parse_allocation(bytes)? > MAX_TOOL_INPUT
+    {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let mut documents = value.as_object()?.iter().filter_map(|(key, value)| {
+        let text = value.as_str()?;
+        (text.len() > SPILL_BYTES && text.contains('\n')).then_some((key, text))
+    });
+    let (key, text) = documents.next()?;
+    if documents.next().is_some() || key.len() > SPILL_HEAD {
+        return None;
+    }
+    let mut preview = format!("Field {}\n", serde_json::to_string(key).ok()?);
+    let header = preview.len();
+    for (index, line) in text.lines().enumerate() {
+        if preview.len() + line.len() > SPILL_HEAD {
+            break;
+        }
+        let row = format!("{index}: {}\n", serde_json::to_string(line).ok()?);
+        if preview.len() + row.len() > SPILL_HEAD {
+            break;
+        }
+        preview.push_str(&row);
+    }
+    (preview.len() > header).then_some(preview)
+}
+
 fn print_or_spill(
     files: &mut SpillFiles,
     rendered: &[u8],
@@ -657,6 +688,13 @@ fn print_or_spill(
         && rendered.len() > 2 * SPILL_HEAD;
     let preview = match files.query.as_ref().map(|search| search.terms.as_str()) {
         _ if !spill || (inline && !targeted) => None,
+        #[cfg(any(target_os = "macos", test))]
+        Some("") if extension == "json" => document_preview(rendered).map(|text| {
+            (
+                "Document preview (partial, zero-based lines of the decoded field):",
+                text,
+            )
+        }),
         Some("") if extension == "txt" => crate::bm25::sections(rendered).map(|text| {
             (
                 "Section excerpts (partial, with line numbers). Search the file if needed.",

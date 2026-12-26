@@ -324,7 +324,7 @@ Use `claude` for Claude Code. Preview the command first, then add `--apply` and 
 
 The client sees individual tools. The Rust bridge pins every mounted path at startup and dispatches each request by exact tool name. A missing or invalid member prevents startup. Calls run serially, so a slow call can delay the next one. Mount authorization still applies to every call. No fallback or replay occurs. Codex needs no project routing instructions. Claude keeps a managed ownership marker.
 
-The bridge uses the same local result handling as a single served tool. Small results stay inline. Large results can be saved with a preview or matching passages. A preview may omit the requested text. Use the saved result for exact details. The bridge cannot infer which field the user wanted from a tool name alone.
+The bridge uses the same local result handling as a single served tool. Small results stay inline. Large results can be saved with a preview or matching passages. For a large JSON document with one oversized multiline string, the automatic preview can show complete lines numbered from zero in that decoded field. A preview may omit the requested text. Use the saved result for exact details. The bridge cannot infer which field the user wanted from a tool name alone.
 
 #### Group independent reads
 

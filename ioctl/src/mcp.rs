@@ -852,6 +852,30 @@ mod tests {
     }
 
     #[test]
+    fn a_large_document_keeps_complete_decoded_lines_and_the_original_file() {
+        let upstream = json!({"content": format!("intro\r\n# Café\n\n{}","x".repeat(SPILL_BYTES))});
+        let listing = Listing {
+            read_only: true,
+            input_schema: Some(json!({"type":"object","properties":{}})),
+            ..Listing::default()
+        };
+        let mut output = Vec::new();
+        run(
+            "lookup",
+            &listing,
+            |_| Ok((serde_json::to_vec(&upstream)?, RUN_SUCCEEDED)),
+            Cursor::new(call_request("{}")),
+            &mut output,
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        let preview = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(preview.contains("0: \"intro\"\n1: \"# Café\"\n2: \"\"\n"));
+        assert!(!preview.contains("3: "));
+        check_delivery(preview, &format!("{upstream}\n"));
+    }
+
+    #[test]
     fn selection_rejects_dense_arrays_before_allocating_the_tree() {
         let bytes = format!(r#"{{"ok":true,"rows":[{}0]}}"#, "0,".repeat(200_000)).into_bytes();
         let (text, is_error, _) = render(Ok((bytes, RUN_SUCCEEDED)), None, Some("/ok"));
