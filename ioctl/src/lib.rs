@@ -8,7 +8,10 @@ pub mod lookup;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{invoke_cli, serve_cli, serve_group_cli, session_cli, shared_group};
+pub use macos::{
+    invoke_cli, serve_cli, serve_group_cli, serve_route_cli, session_cli, session_cli_with_spill,
+    session_from_file, shared_group,
+};
 #[cfg(any(target_os = "macos", test))]
 mod mcp;
 #[cfg(target_os = "macos")]

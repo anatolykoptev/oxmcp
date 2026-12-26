@@ -91,9 +91,16 @@ pub(super) async fn run(args: &[OsString]) -> Result<()> {
         .position(|a| a == "--")
         .context("missing -- before server options")?;
     let (group, options) = args.split_at(split);
-    let (name, files) = group.split_first().context("missing group name")?;
-    let name = name.to_str().context("invalid group name")?;
-    validate_name(name)?;
+    let (name, files) = group
+        .split_first()
+        .context("expected a group name or --route")?;
+    let name = if name == "--route" {
+        None
+    } else {
+        let name = name.to_str().context("invalid group name")?;
+        validate_name(name)?;
+        Some(name)
+    };
     let (path, mut servers, timeout, sharing) = parse_mount(&options[1..])?;
     ensure!(
         sharing.is_none(),
@@ -108,12 +115,16 @@ pub(super) async fn run(args: &[OsString]) -> Result<()> {
     };
     let result = async {
         let view = vfs.view();
-        let group = shared_group(files, &vfs, &view).await?;
+        let group = shared_group(name, files, &vfs, &view).await?;
+        if name.is_none() {
+            for tool in group.names() {
+                validate_name(tool).with_context(|| format!("routing {tool}"))?;
+            }
+        }
         let service = Arc::new(Service {
             vfs,
             view,
             group,
-            name: name.to_owned(),
             slots: Semaphore::new(calls::MAX_RUNNING),
             budget: ByteBudget::with_byte_limit(BUFFER_LIMIT),
         });
@@ -138,7 +149,6 @@ struct Service {
     vfs: Arc<Vfs>,
     view: Arc<View>,
     group: Group<u64>,
-    name: String,
     slots: Semaphore,
     budget: ByteBudget,
 }
@@ -148,7 +158,6 @@ impl Service {
         let runtime = Handle::current();
         socket.write_all(HELLO)?;
         self.group.clone().serve(
-            &self.name,
             Some(&self.budget),
             |ino, bytes| {
                 let mut stop = stop.clone();

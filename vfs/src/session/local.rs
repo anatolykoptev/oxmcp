@@ -145,7 +145,7 @@ impl LocalServer {
         source.record("initialize", None, vec![info.clone()]);
         let pending = previous
             .is_none_or(|old| old.pending.is_some() || old.info != info || old.tools != tools)
-            .then(|| Arc::new(source.recording()));
+            .then(|| Arc::new(source.into_recording()));
         let published = previous.and_then(|old| old.published.clone());
         let tools = match &published {
             Some(old) if *old == tools => Arc::clone(old),

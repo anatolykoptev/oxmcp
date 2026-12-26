@@ -249,6 +249,19 @@ def dispatch(method, params):
                 for name in names
             ],
         }
+        if "--route-options" in sys.argv and params.get("cursor"):
+            for i in range(9):
+                result["tools"].append({
+                    "name": f"read{i}", "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": True},
+                })
+        if "--session-options" in sys.argv and params.get("cursor"):
+            for name, fields in (
+                ("explicit_session", {"properties": {"session": {"type": "boolean"}}}),
+                ("extra_session", {"additionalProperties": {"type": ["boolean", "string"]}}),
+                ("string_session", {"properties": {"session": {"type": "string"}}}),
+            ):
+                result["tools"].append({"name": name, "inputSchema": {"type": "object", **fields}})
         if names == ["do_stuff"]:
             result["nextCursor"] = "t2"
         return result
@@ -424,6 +437,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
+        if "--offline-while" in sys.argv:
+            try:
+                offline = open(flag_value("--offline-while"), "r+")
+            except FileNotFoundError:
+                pass
+            else:
+                with offline:
+                    offline.write(self.path)
+                self.send_error(503)
+                return
         if "--token-log" in sys.argv:
             # The first 12 hex digits of the SHA-256 of the bearer token, never the token.
             sent = self.headers.get("Authorization", "").removeprefix("Bearer ")

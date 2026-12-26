@@ -69,7 +69,10 @@ struct MountedTool {
 
 impl MountedTool {
     fn open(path: &Path) -> Result<Self> {
-        let tool = File::open(path).context("opening mounted tool")?;
+        Self::bind(File::open(path).context("opening mounted tool")?)
+    }
+
+    fn bind(tool: File) -> Result<Self> {
         let calls = Some(channel(&tool)?);
         let inode = tool.metadata()?.ino();
         Ok(Self { tool, inode, calls })
@@ -170,8 +173,18 @@ pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
     )
 }
 
-/// Serve JSON-line tool calls from `input` to `output` until EOF.
+/// Serve JSON-line tool calls until EOF with the default output policy.
 pub fn session_cli(file: &Path, input: impl io::BufRead, output: impl io::Write) -> Result<()> {
+    session_cli_with_spill(file, true, input, output)
+}
+
+/// Keep large results inline when the client disables spilling.
+pub fn session_cli_with_spill(
+    file: &Path,
+    spill: bool,
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
     let mut bound = None;
     crate::session::run(
         |arguments| {
@@ -183,7 +196,18 @@ pub fn session_cli(file: &Path, input: impl io::BufRead, output: impl io::Write)
         },
         input,
         output,
+        spill,
     )
+}
+
+/// Serve JSON lines on the same open script whose argument metadata was read.
+pub fn session_from_file(
+    file: File,
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
+    let mut tool = MountedTool::bind(file)?;
+    crate::session::run(|arguments| tool.invoke(arguments), input, output, true)
 }
 
 /// Serve the mounted tool `file` as the MCP tool `name` over JSON-RPC lines until EOF.
@@ -227,6 +251,20 @@ fn script_listing(script: &[u8]) -> Listing {
     })
 }
 
+/// List individual tools on a single connection and dispatch by their mounted names.
+pub fn serve_route_cli(
+    files: &[OsString],
+    input: impl io::BufRead,
+    output: impl io::Write,
+) -> Result<()> {
+    ensure!(
+        files.iter().all(|file| Path::new(file).is_absolute()),
+        "TOOL_PATH must be absolute"
+    );
+    let members = mounted_members(group_files(files, 1)?)?;
+    Group::routed(members)?.serve(None, MountedTool::invoke, input, output)
+}
+
 /// Expose a fixed set of independent read-only tools through one named MCP call.
 pub fn serve_group_cli(
     name: &str,
@@ -234,19 +272,30 @@ pub fn serve_group_cli(
     input: impl io::BufRead,
     output: impl io::Write,
 ) -> Result<()> {
-    let mut members = std::collections::BTreeMap::new();
-    for (key, (path, select)) in group_files(files)? {
-        ensure!(path.is_absolute(), "TOOL_PATH must be absolute");
-        let (mut listing, tool) = mounted_listing(path)?;
-        listing.select = select;
-        members.insert(key, (listing, tool));
-    }
-    Group::new(members)?.serve(name, None, MountedTool::invoke, input, output)
+    let files = group_files(files, 2)?;
+    ensure!(
+        files.values().all(|(path, _)| path.is_absolute()),
+        "TOOL_PATH must be absolute"
+    );
+    let members = mounted_members(files)?;
+    Group::new(name, members)?.serve(None, MountedTool::invoke, input, output)
 }
 
 type GroupFiles<'a> = std::collections::BTreeMap<String, (&'a Path, Option<String>)>;
 
-fn group_files(mut files: &[OsString]) -> Result<GroupFiles<'_>> {
+fn mounted_members(
+    files: GroupFiles<'_>,
+) -> Result<std::collections::BTreeMap<String, (Listing, MountedTool)>> {
+    let mut members = std::collections::BTreeMap::new();
+    for (key, (path, select)) in files {
+        let (mut listing, tool) = mounted_listing(path)?;
+        listing.select = select;
+        members.insert(key, (listing, tool));
+    }
+    Ok(members)
+}
+
+fn group_files(mut files: &[OsString], minimum: usize) -> Result<GroupFiles<'_>> {
     let mut selections = std::collections::BTreeMap::new();
     while let [flag, member, pointer, rest @ ..] = files
         && flag == "--select"
@@ -267,7 +316,10 @@ fn group_files(mut files: &[OsString]) -> Result<GroupFiles<'_>> {
         );
         files = rest;
     }
-    ensure!((2..=8).contains(&files.len()), "a group needs 2 to 8 tools");
+    ensure!(
+        (minimum..=8).contains(&files.len()),
+        "expected {minimum} to 8 tools"
+    );
     let mut members = std::collections::BTreeMap::new();
     for file in files {
         let path = Path::new(file);
@@ -286,13 +338,15 @@ fn group_files(mut files: &[OsString]) -> Result<GroupFiles<'_>> {
 }
 
 /// Bind the same group to a pinned catalog, without a filesystem mount.
+/// Without a group name each member is listed as its own tool.
 pub async fn shared_group(
+    name: Option<&str>,
     files: &[OsString],
     vfs: &oxmcp_vfs::Vfs,
     view: &oxmcp_vfs::View,
 ) -> Result<Group<u64>> {
     let mut members = std::collections::BTreeMap::new();
-    for (key, (path, select)) in group_files(files)? {
+    for (key, (path, select)) in group_files(files, 2)? {
         let (server, tool) = path
             .to_str()
             .and_then(|s| s.split_once('/'))
@@ -322,5 +376,8 @@ pub async fn shared_group(
         listing.select = select;
         members.insert(key, (listing, ino));
     }
-    Group::new(members)
+    match name {
+        Some(name) => Group::new(name, members),
+        None => Group::routed(members),
+    }
 }

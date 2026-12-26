@@ -22,10 +22,13 @@ oxmcp result-search --session [--] FILE
 Searches one saved text result. It is read-only: it opens FILE for reading, starts no program,
 makes no network request and reads no environment variable.
 
-By default, show one literal line followed by one BM25 passage. Identical single-line
-passages are omitted. If ranking is unavailable, show just the literal result.
---literal or an explicit --limit selects literal lines only. In a session set
-\"bm25\":false for literal lines or omit both bm25 and limit for the combined result.
+By default the search picks its output. If any line contains every TERM, it shows the literal
+lines, as --literal does (up to 20, with the total match count). If no line does, it adds
+the best BM25 passages (up to 3) after the literal summary, when ranking is supported: a UTF-8
+FILE of up to 32 MiB with at least one word. Otherwise only the literal summary is shown.
+A FILE over 32 MiB streams as literal lines only. --literal or an explicit --limit selects
+literal lines only and --bm25 ranked passages only. In a session set \"bm25\":false for
+literal lines or omit both bm25 and limit for this automatic choice.
 
 A line matches when it contains every TERM, in any order and anywhere. Each TERM is a literal
 argument, not a pattern, and is never split on spaces. Search compares lowercase Unicode characters.
@@ -36,7 +39,7 @@ The literal output starts with a summary line, then one LINE:TEXT row per shown 
   lines      lines scanned
   matches    matching lines in the whole file, not only the shown ones
   phrase     matching lines that contain the terms in order
-  shown      literal rows printed (default 1, --literal default 20, largest 1000)
+  shown      literal rows printed (default 20, largest 1000)
   truncated  yes when matches exceeds shown
 TEXT is the line, or a window of about 200 bytes around its first hit with ... at each cut end.
 Control characters are printed as escapes. Use -- before a TERM or FILE that starts with -.
@@ -106,14 +109,15 @@ fn fail(message: &str) -> ExitCode {
 }
 
 enum Mode {
-    Combined,
+    // Literal lines when any line matches, else the ranked passages where they are supported.
+    Auto,
     Literal(usize),
     Ranked(usize),
 }
 
 fn mode(ranked: Option<bool>, limit: Option<usize>) -> Mode {
     match (ranked, limit) {
-        (None, None) => Mode::Combined,
+        (None, None) => Mode::Auto,
         (Some(true), _) => Mode::Ranked(limit.unwrap_or(bm25::DEFAULT_LIMIT)),
         _ => Mode::Literal(limit.unwrap_or(DEFAULT_LIMIT)),
     }
@@ -256,10 +260,9 @@ fn search_file(path: &Path, terms: &[String], mode: Mode) -> Result<String, Stri
     let file = open_regular(path)?;
     let limit = match mode {
         Mode::Literal(limit) => limit,
-        Mode::Combined
-            if file.metadata().map_err(|e| e.to_string())?.len() > MAX_SNAPSHOT_BYTES =>
-        {
-            1
+        // A file too large for a snapshot streams as literal lines, with no ranked fallback.
+        Mode::Auto if file.metadata().map_err(|e| e.to_string())?.len() > MAX_SNAPSHOT_BYTES => {
+            DEFAULT_LIMIT
         }
         _ => return Snapshot::read(file, path)?.answer(terms, mode),
     };
@@ -762,16 +765,13 @@ impl Snapshot {
         match mode {
             Mode::Literal(limit) => Ok(render(&self.search(terms, limit), limit)),
             Mode::Ranked(limit) => bm25::search(&self.text, terms, limit, None),
-            Mode::Combined => {
-                let report = self.search(terms, 1);
-                let mut text = render(&report, 1);
-                // Literal search also accepts binary data and punctuation-only queries.
-                let literal = report
-                    .phrase_hits
-                    .first()
-                    .or(report.other_hits.first())
-                    .map(|hit| (hit.line, hit.text.as_str()));
-                if let Ok(passage) = bm25::search(&self.text, terms, 1, literal)
+            Mode::Auto => {
+                let report = self.search(terms, DEFAULT_LIMIT);
+                let mut text = render(&report, DEFAULT_LIMIT);
+                // Without a literal match, rank passages. Literal search also accepts binary
+                // data and punctuation-only queries, so a ranking error keeps the literal result.
+                if report.matches == 0
+                    && let Ok(passage) = bm25::search(&self.text, terms, bm25::DEFAULT_LIMIT, None)
                     && !passage.is_empty()
                 {
                     text.push('\n');
@@ -1181,8 +1181,8 @@ mod idle_tests {
         let idle = Some(IDLE_INDEX);
         assert_eq!(waits, [idle, idle, None, idle]);
         let answer = concat!(
-            r#"{"ok":true,"result":"lines=3 matches=2 phrase=2 shown=1 truncated=yes"#,
-            r#"\n1:alpha beta\npassages=1 matches=1 shown=1\n1-3:alpha beta gamma beta alpha\n"}"#,
+            r#"{"ok":true,"result":"lines=3 matches=2 phrase=2 shown=2 truncated=no"#,
+            r#"\n1:alpha beta\n3:beta alpha\n"}"#,
             "\n"
         );
         assert_eq!(output, format!("{answer}{answer}"));

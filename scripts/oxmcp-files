@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Set up automatic OxMCP folder reads in one trusted project. Python 3.10+."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+MAX_BYTES = 32768
+PREFIX = "oxmcp-"
+ROUTER = PREFIX + "router"
+# Clients prefix a tool with mcp__KEY__ and cap the whole name at 64 characters.
+MAX_NAMES = 57
+METADATA = r"sha256=(?P<digest>[0-9a-f]{64}) lead=(?P<lead>[012n])"
+TOML_BEGIN = re.compile(rf"^# oxmcp-files:begin v1 {METADATA}$", re.MULTILINE)
+TOML_END = re.compile(r"^# oxmcp-files:end$", re.MULTILINE)
+BEGIN = re.compile(
+    rf"^<!-- oxmcp-files:begin v(?:1 {METADATA}|2) -->(?P<cr>\r?)$",
+    re.MULTILINE,
+)
+END = re.compile(rf"^<!-- oxmcp-files:end(?: v2 {METADATA})? -->\r?$", re.MULTILINE)
+
+
+def _access(path: Path):
+    info = path.lstat()
+    if sys.platform == "darwin":
+        listing = subprocess.check_output(["/bin/ls", "-lden", str(path)])
+        if len(listing.splitlines()) != 1 or b"+" in listing.split()[0]:
+            raise ValueError(f"cannot safely replace {path} with an ACL")
+    elif sys.platform.startswith("linux"):
+        if "system.posix_acl_access" in os.listxattr(path, follow_symlinks=False):
+            raise ValueError(f"cannot safely replace {path} with an ACL")
+    else:
+        raise ValueError("automatic replacement requires macOS or Linux")
+    return info
+
+
+def _read(path: Path) -> str | None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"{path} is not a single-link regular file")
+    _access(path)
+    return path.read_bytes().decode("utf-8")
+
+
+def digest(body: str, lead: str) -> str:
+    # Protect the separator and original file-presence metadata as well as the text.
+    return hashlib.sha256((lead + "\n" + body).encode()).hexdigest()
+
+
+def separator(lead: str, eol: str) -> str:
+    return "" if lead == "n" else eol * int(lead)
+
+
+def _find(path: Path, text: str | None):
+    """Return the managed block's markers and separator metadata, or None."""
+    if text is None:
+        return None
+    begins = list(BEGIN.finditer(text))
+    ends = list(END.finditer(text))
+    if text.count("oxmcp-files:") != len(begins) + len(ends) or len(begins) != len(ends) or len(begins) > 1:
+        raise ValueError(f"{path} has an ambiguous oxmcp-files block")
+    if not begins:
+        return None
+    begin, end = begins[0], ends[0]
+    if end.start() <= begin.end() or bool(begin["digest"]) == bool(end["digest"]):
+        raise ValueError(f"{path} has an ambiguous oxmcp-files block")
+    metadata = begin if begin["digest"] else end
+    lead = metadata["lead"]
+    inner = text[begin.end() + 1 : end.start()].replace("\r\n", "\n")
+    if not inner.endswith("\n") or digest(inner[:-1], lead) != metadata["digest"]:
+        raise ValueError(f"{path} has an edited oxmcp-files block")
+    return begin, end, lead
+
+
+def _check_path(project: Path, target: Path) -> None:
+    current = project
+    for part in target.relative_to(project).parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"{current} is a symlink")
+        if not current.exists():
+            return
+        if not current.is_dir():
+            raise ValueError(f"{current} is not a directory")
+
+
+def plan(project: Path, client: str, body: str | None):
+    if client == "claude":
+        paths = [project / ".claude" / "rules" / "oxmcp.md"]
+        _check_path(project, paths[0])
+    else:
+        paths = [project / "AGENTS.override.md", project / "AGENTS.md"]
+    texts = {path: _read(path) for path in paths}
+    active = paths[0] if (texts[paths[0]] or "").strip() else paths[-1]
+    blocks = {path: _find(path, text) for path, text in texts.items()}
+    owners = [path for path in paths if blocks[path]]
+    if len(owners) > 1:
+        raise ValueError("multiple OxMCP blocks in this project")
+    if client == "claude" and texts[active] is not None and not owners:
+        raise ValueError(f"{active} already exists outside OxMCP")
+    if body is None:
+        if not owners:
+            return active, texts[active], texts[active]
+        path = owners[0]
+        text = texts[path]
+        begin, end, lead = blocks[path]
+        eol = "\r\n" if begin["cr"] else "\n"
+        before = text[: begin.start()]
+        after = text[end.end() + 1 :]
+        joiner = separator(lead, eol)
+        if not after and joiner and before.endswith(joiner):
+            before = before[: -len(joiner)]
+        restored = before + after
+        return path, text, None if not restored and lead == "n" else restored
+
+    if owners and active not in owners:
+        raise ValueError(f"remove the block in {owners[0]} first, {active} takes precedence")
+    text = texts[active] or ""
+    existing = blocks[active]
+    if existing:
+        begin, end, lead = existing
+        eol = "\r\n" if begin["cr"] else "\n"
+        before, after = text[: begin.start()], text[end.end() + 1 :]
+    else:
+        eol = "\r\n" if "\r\n" in text else "\n"
+        if text:
+            lead = "1" if text.endswith("\n") else "2"
+        else:
+            lead = "n" if texts[active] is None else "0"
+        before = text + separator(lead, eol)
+        after = ""
+    metadata = f"sha256={digest(body, lead)} lead={lead}"
+    if client == "codex":
+        opening, closing = "begin v2", f"end v2 {metadata}"
+    else:
+        opening, closing = f"begin v1 {metadata}", "end"
+    block = (
+        f"<!-- oxmcp-files:{opening} -->{eol}"
+        f"{body.replace(chr(10), eol)}{eol}"
+        f"<!-- oxmcp-files:{closing} -->{eol}"
+    )
+    result = before + block + after
+    if client == "codex" and len(result.encode()) > MAX_BYTES:
+        raise ValueError(f"{active} would exceed the Codex project_doc_max_bytes default of {MAX_BYTES}")
+    return active, texts[active], result
+
+
+def _command(root: Path, item: str, flag: str) -> Path:
+    """Validate one SERVER/TOOL as a live read-only mounted command and return its path."""
+    component = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
+    if not re.fullmatch(rf"{component}/{component}", item):
+        raise ValueError(f"expected a named SERVER/TOOL for {flag}")
+    server, tool = item.split("/")
+    path = root / server / "tools" / tool
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"missing mounted command {path}")
+    # Read the generated name header without executing the command at setup.
+    with path.open("rb") as command:
+        command.readline(4096)
+        if (
+            command.readline(32) != b"# NAME\n"
+            or command.readline(1024) != f"#   {tool} [read-only]\n".encode()
+        ):
+            raise ValueError(f"expected a tool marked read-only at {path}")
+    return path
+
+
+def _mount(root: Path) -> None:
+    if (
+        not root.is_absolute()
+        or not re.fullmatch(r"/[A-Za-z0-9_./ -]+", str(root))
+        or ".." in root.parts
+    ):
+        raise ValueError("use a trusted absolute mount path with letters, digits, spaces, dot, dash or underscore")
+    if root.is_symlink() or not root.is_mount() or not os.access(root / "search", os.X_OK) or not (root / "search").is_file():
+        raise ValueError("expected a live OxMCP mount with an executable search command")
+
+
+def instructions(client: str, root: Path, reads: list[str], large: list[str], adaptive: bool) -> str:
+    if large and not adaptive:
+        raise ValueError("--large-read requires --adaptive")
+    if adaptive and not (reads or large):
+        raise ValueError("--adaptive requires at least one --read or --large-read")
+    _mount(root)
+    arguments = "Pass only the requested tool arguments. Include oxmcp_search only if the command declares it."
+    ordinary = dict.fromkeys(reads)
+    big = dict.fromkeys(large)
+    if ordinary.keys() & big.keys():
+        raise ValueError("--read and --large-read must not repeat a tool")
+    lines = []
+    for group, flag, label in ((ordinary, "--read", ""), (big, "--large-read", " [large]")):
+        for item in group:
+            path = _command(root, item, flag)
+            if client == "codex":
+                lines.append(f"- `{item}`{label}")
+            else:
+                lines.append(f'- {item}{label} → `"{path}"`')
+    codex = client == "codex"
+    command = '"MOUNT/SERVER/tools/TOOL"' if codex else "COMMAND"
+    pipeline = f"`{command} --spill=false 'JSON_OBJECT' | FILTER`"
+    subset = "For part of a document or list (a line, excerpt or row)"
+    if big:
+        subset += " or any [large] subset"
+    subset += ", use the mounted command"
+    if adaptive:
+        subset += " even if native MCP is available"
+    subset += f". Only then filter locally in one call {pipeline}. Return only the requested subset."
+    if adaptive:
+        heading = "Adaptive OxMCP reads"
+        routing = "Use equivalent native MCP directly for compact results (including a single field from a small object) and full reads. If unavailable, use the folder."
+    elif ordinary:
+        heading = "Project tool routing"
+        routing = "Use the folder even if native MCP is exposed."
+    else:
+        heading = "OxMCP reads"
+        routing = "Prefer the folder. Use native tools for missing paths and authorized writes."
+
+    suffix = [f"Mount root: `{root}`"] if codex or not lines else []
+    if lines:
+        invocation = "Run folder commands directly without discovery. Quote the JSON argument."
+    else:
+        invocation = (
+            """Run `"MOUNT/SERVER/tools/TOOL" 'JSON_OBJECT'` directly for known tools. """
+            'For unknown tools, use `"MOUNT/search" --tools TERM`, then use the returned path relative to MOUNT '
+            'as printed. Check one match with `--help`. Never list the whole catalog.'
+        )
+    scope = "Listed authorized reads only." if lines else "Authorized reads only."
+    return "\n".join([
+        f"## {heading}\n",
+        f"{scope} {routing}\n{subset} {invocation}",
+        f"{arguments} Respect permissions and denials. Report ambiguity or failure. Never replay uncertain calls.",
+        *lines, *suffix,
+    ])
+
+
+def _key(server: str, tool: str) -> str:
+    return PREFIX + "-".join(part.replace(".", "_") for part in (server, tool))
+
+
+def persistent(root: Path, reads: list[str], oxmcp: str | None, route: bool):
+    """Return the routing text, the oxmcp binary and the (key, tool, command path) bridges."""
+    if sys.platform != "darwin":
+        raise ValueError("--persistent requires macOS")
+    if not reads:
+        raise ValueError("--persistent requires at least one --read")
+    _mount(root)
+    if oxmcp is not None and not os.path.isabs(oxmcp):
+        raise ValueError("--oxmcp requires an absolute path")
+    found = oxmcp or shutil.which("oxmcp")
+    if not found:
+        raise ValueError("--persistent needs --oxmcp PATH or oxmcp on PATH")
+    exe = Path(os.path.realpath(found))
+    if not exe.is_file() or not os.access(exe, os.X_OK) or not str(exe).isascii() or not str(exe).isprintable():
+        raise ValueError(f"{exe} is not a usable oxmcp executable")
+    if route:
+        by_name = {}
+        for item in dict.fromkeys(reads):
+            path = _command(root, item, "--read")
+            if path.name in by_name or len(path.name) + len(ROUTER) > MAX_NAMES:
+                raise ValueError(f"{item} has a duplicate or too long routed name")
+            by_name[path.name] = path
+        if not 2 <= len(by_name) <= 8:
+            raise ValueError("--route needs 2 to 8 distinct read-only tools")
+        return None, exe, [(ROUTER, name, path) for name, path in by_name.items()]
+    bridges = {}
+    for item in dict.fromkeys(reads):
+        path = _command(root, item, "--read")
+        server, tool = item.split("/")
+        key = _key(server, tool)
+        if key in bridges or len(key) + len(tool) > MAX_NAMES:
+            raise ValueError(f"{item} has a duplicate or too long client tool name")
+        bridges[key] = (tool, path, item)
+    lines = [
+        f'- {item} → MCP server `{key}`, tool `{tool}`, folder command `"{path}"`'
+        for key, (tool, path, item) in bridges.items()
+    ]
+    body = (
+        "## Project tool routing\n\n"
+        "For these authorized reads use the registered project MCP tool below. Its server keeps one persistent "
+        "connection to the mounted command. Prefer it over the folder command and over any other native route "
+        "to the same upstream tool. Pass the arguments as one JSON object. "
+        "Include oxmcp_search only if the tool declares it.\n"
+        + "\n".join(lines)
+        + "\nIf the registered tool is not exposed in this session, run the folder command with the JSON object "
+        "as one quoted argument. Keep other routes and permissions unchanged. Respect denials. "
+        "Never replay an uncertain call."
+    )
+    return body, exe, [(key, tool, path) for key, (tool, path, _) in bridges.items()]
+
+
+def _unique(pairs):
+    if len({name for name, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate key in JSON object")
+    return dict(pairs)
+
+
+def _signature(entries: dict, origin: str) -> str:
+    return digest(json.dumps(entries, sort_keys=True), origin)
+
+
+def _plan_json(project: Path, wanted: dict, guide: str):
+    path = project / ".mcp.json"
+    text = _read(path)
+    data = {} if text is None else json.loads(text, object_pairs_hook=_unique)
+    servers = data.get("mcpServers", {}) if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        raise ValueError(f"{path} is not a JSON object with an mcpServers object")
+    # JSON has no comments. Track the exact bridge values in the verified project rule.
+    marker = re.search(r"^<!-- oxmcp-entries ([nes]) ([0-9a-f]{64}) -->\r?$", guide, re.MULTILINE)
+    origin = marker[1] if marker else ("n" if text is None else "s" if "mcpServers" in data else "e")
+    managed = {k: v for k, v in servers.items() if k.startswith(PREFIX)}
+    if (managed and not marker) or (marker and marker[2] != _signature(managed, origin)):
+        raise ValueError(f"{path} has unowned, missing or edited OxMCP entries")
+    if not wanted and not marker:
+        return (path, text, text), ""
+    shown = json.dumps(data, indent=2, ensure_ascii=False)
+    if text is not None and text not in (shown, shown + "\n"):
+        raise ValueError(f"{path} needs two-space JSON formatting for automatic updates")
+    merged = {k: v for k, v in servers.items() if k not in managed}
+    merged.update(wanted)
+    if merged or origin == "s":
+        data["mcpServers"] = merged
+    else:
+        data.pop("mcpServers", None)
+    result = json.dumps(data, indent=2, ensure_ascii=False)
+    result += "\n" if text is None or text.endswith("\n") else ""
+    if not data and origin == "n":
+        result = None
+    suffix = f"\n<!-- oxmcp-entries {origin} {_signature(wanted, origin)} -->" if wanted else ""
+    return (path, text, result), suffix
+
+
+def _plan_toml(project: Path, wanted: dict):
+    try:
+        import tomllib
+    except ImportError:
+        raise ValueError("Codex persistent setup needs Python 3.11 or newer") from None
+    path = project / ".codex" / "config.toml"
+    _check_path(project, path)
+    text = _read(path)
+    if text and "\r" in text:
+        raise ValueError(f"{path} uses CRLF line endings, edit it by hand")
+    source = text or ""
+    begins = list(TOML_BEGIN.finditer(source))
+    ends = list(TOML_END.finditer(source))
+    if source.count("oxmcp-files:") != len(begins) + len(ends) or len(begins) != len(ends) or len(begins) > 1:
+        raise ValueError(f"{path} has an ambiguous oxmcp-files block")
+    if begins:
+        begin, end = begins[0], ends[0]
+        inner = source[begin.end() + 1 : end.start()]
+        if end.start() <= begin.end() or not inner.endswith("\n") or digest(inner[:-1], begin["lead"]) != begin["digest"]:
+            raise ValueError(f"{path} has an edited oxmcp-files block")
+        before, after, lead = source[: begin.start()], source[end.end() + 1 :], begin["lead"]
+        joiner = separator(lead, "\n")
+        base = before[: -len(joiner)] if not after and joiner and before.endswith(joiner) else before
+        base += after
+    else:
+        before, after, lead, base = source, "", None, source
+    original = tomllib.loads(base)
+    mcp = original.get("mcp_servers", {})
+    if not isinstance(mcp, dict) or any(key.startswith(PREFIX) for key in mcp):
+        raise ValueError(f"{path} has oxmcp- entries outside the managed block")
+    if begins:
+        # A trailing bare key still belongs to the final managed table in TOML.
+        entries = tomllib.loads(inner)["mcp_servers"]
+        if tomllib.loads(source) != {**original, "mcp_servers": {**mcp, **entries}}:
+            raise ValueError(f"{path} has settings attached to a managed entry")
+    if not wanted:
+        return path, text, (None if not base and lead == "n" else base) if begins else text
+    if not begins:
+        if source:
+            lead = "1" if source.endswith("\n") else "2"
+        else:
+            lead = "n" if text is None else "0"
+        before += separator(lead, "\n")
+    body = "\n\n".join(
+        f"[mcp_servers.{key}]\ncommand = {json.dumps(value['command'])}\nargs = {json.dumps(value['args'])}"
+        for key, value in wanted.items()
+    )
+    result = (
+        f"{before}# oxmcp-files:begin v1 sha256={digest(body, lead)} lead={lead}\n"
+        f"{body}\n# oxmcp-files:end\n{after}"
+    )
+    if tomllib.loads(result).get("mcp_servers", {}) != {**mcp, **wanted}:
+        raise ValueError(f"{path} cannot take the managed entries")
+    return path, text, result
+
+
+def apply_change(path: Path, old: str | None, new: str | None) -> None:
+    if new is None:
+        if _read(path) != old:
+            raise ValueError("instructions changed during removal")
+        path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        tmp = Path(staged.name)
+        try:
+            target = _access(tmp)
+            staged.write(new.encode())
+            staged.flush()
+            if old is None:
+                os.link(tmp, path)
+            else:
+                if _read(path) != old:
+                    raise ValueError("instructions changed during setup")
+                source = _access(path)
+                if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
+                    raise ValueError(f"replacement would change the owner or group of {path}")
+                tmp.chmod(stat.S_IMODE(source.st_mode))
+                tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("client", choices=["claude", "codex"])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--mount", type=Path, help="absolute path to a trusted OxMCP mount")
+    mode.add_argument("--remove", action="store_true", help="remove the managed instructions")
+    parser.add_argument("--read", action="append", default=[], metavar="SERVER/TOOL",
+                        help="pin this read to the folder, or prefer native MCP with --adaptive (repeatable)")
+    parser.add_argument("--adaptive", action="store_true",
+                        help="filter document and list subsets locally, otherwise prefer native MCP")
+    parser.add_argument("--large-read", action="append", default=[], metavar="SERVER/TOOL",
+                        help="with --adaptive, a read whose output is filtered locally via the folder, repeatable")
+    parser.add_argument("--persistent", action="store_true",
+                        help="also register each --read as a project MCP tool served by oxmcp serve "
+                        "(.mcp.json for claude, .codex/config.toml for codex). With --remove, also removes those entries")
+    parser.add_argument("--route", action="store_true",
+                        help="with --persistent, serve 2 to 8 named reads through one Rust process")
+    parser.add_argument("--oxmcp", metavar="PATH",
+                        help="absolute path to the oxmcp binary for --persistent, default: oxmcp on PATH")
+    parser.add_argument("--apply", action="store_true", help="write changes in this project")
+    args = parser.parse_args()
+    try:
+        project = Path.cwd()
+        if project in (Path.home(), Path("/")):
+            raise ValueError("run in a project directory")
+        if args.route and not args.persistent:
+            raise ValueError("--route requires --persistent")
+        if args.remove and args.read:
+            raise ValueError("--read requires --mount")
+        if args.remove and (args.adaptive or args.large_read):
+            raise ValueError("--adaptive and --large-read require --mount")
+        if args.persistent and (args.adaptive or args.large_read):
+            raise ValueError("--persistent does not support --adaptive or --large-read")
+        if args.oxmcp and not (args.persistent and args.mount):
+            raise ValueError("--oxmcp requires --mount and --persistent")
+        exe, bridges = None, []
+        if args.remove:
+            body = None
+        elif args.persistent:
+            body, exe, bridges = persistent(args.mount, args.read, args.oxmcp, args.route)
+        else:
+            body = instructions(args.client, args.mount, args.read, args.large_read, args.adaptive)
+        guide = plan(project, args.client, body)
+        previous = guide[1] or ""
+        if not args.persistent and "<!-- oxmcp-entries " in previous:
+            raise ValueError("remove the persistent setup with --persistent --remove first")
+        changes = []
+        if args.persistent:
+            if args.route and bridges:
+                wanted = {ROUTER: {"command": str(exe), "args": ["serve", "--route", *[str(path) for _, _, path in bridges]]}}
+            else:
+                wanted = {key: {"command": str(exe), "args": ["serve", "--route", str(path)]} for key, _, path in bridges}
+            summary = "\n".join(f"{key}: {exe} {' '.join(entry['args'])}" for key, entry in wanted.items())
+            if args.client == "claude":
+                config, suffix = _plan_json(project, wanted, previous)
+                if suffix:
+                    guide = plan(project, args.client, (body or "") + suffix)
+            else:
+                config = _plan_toml(project, wanted)
+            changes.append((config, summary or "Remove the OxMCP persistent entries"))
+        changes.append((guide, body or "Remove the OxMCP block"))
+        applied = []
+        try:
+            for (path, old, new), shown in changes:
+                if old == new:
+                    print(f"Unchanged {path}")
+                elif args.apply:
+                    apply_change(path, old, new)
+                    applied.append((path, new, old))
+                    print(f"Updated {path}")
+                else:
+                    print(f"Preview for {path}")
+                    print(shown)
+        except (OSError, ValueError):
+            for rollback in reversed(applied):
+                apply_change(*rollback)
+            raise
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

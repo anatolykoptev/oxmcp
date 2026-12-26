@@ -740,6 +740,22 @@ mod tests {
                 break;
             }
         }
+        // Each fixture socket serves one request. Consume the body before closing
+        // and prevent the client from pooling a socket we are about to drop.
+        if let Some(length) = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(name, value)| {
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+        {
+            let mut body = vec![0; length];
+            tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
+                .await
+                .unwrap();
+        }
+        let response = response.replacen("\r\n", "\r\nConnection: close\r\n", 1);
         socket.write_all(response.as_bytes()).await.unwrap();
         headers
     }
@@ -847,10 +863,7 @@ mod tests {
         // again instead of racing a reset on a pooled socket.
         tokio::join!(
             async { client.send(client.client.get(&url), None).await.unwrap() },
-            serve_response(
-                &listener,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-            ),
+            serve_response(&listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
         );
         assert!(!refused.load(Ordering::Relaxed));
 
