@@ -133,9 +133,21 @@ struct DiscoverySlots {
 
 impl DiscoverySlots {
     fn new(progressive: bool) -> Self {
-        let reserved = usize::from(progressive);
+        let background = if progressive {
+            // Keep two slots even on small hosts so a slow discovery cannot block all
+            // background progress. One more slot is reserved for explicit demand.
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or_else(|error| {
+                    report(format_args!("determining discovery parallelism: {error}"));
+                    2
+                })
+                .clamp(2, RELEASING_DISCOVERIES - 1)
+        } else {
+            RELEASING_DISCOVERIES
+        };
         Self {
-            background: Arc::new(Semaphore::new(RELEASING_DISCOVERIES - reserved)),
+            background: Arc::new(Semaphore::new(background)),
             requested: progressive.then(|| Arc::new(Semaphore::new(1))),
         }
     }
@@ -2365,10 +2377,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_explicit_lookup_can_pass_a_full_background_queue() {
         let slots = DiscoverySlots::new(true);
+        let limit = slots.background.available_permits();
+        assert!((2..RELEASING_DISCOVERIES).contains(&limit));
         let background = slots
             .background
             .clone()
-            .acquire_many_owned((RELEASING_DISCOVERIES - 1) as u32)
+            .acquire_many_owned(limit as u32)
             .await
             .unwrap();
         let demand = Access::default();
