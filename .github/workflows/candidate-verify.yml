@@ -43,7 +43,7 @@ jobs:
           sysctl hw.memsize machdep.cpu.brand_string
           git rev-parse HEAD
           mkdir /tmp/previous "$RUNNER_TEMP/previous"
-          git archive bff89d71ce140af589203193c0400b7ff94b21bd | tar -x -C "$RUNNER_TEMP/previous"
+          git archive 56f96dcf9bd4059b16444e97fa194fe0501fdb5d | tar -x -C "$RUNNER_TEMP/previous"
           (
             cd "$RUNNER_TEMP/previous"
             cargo build --release --locked -p oxmcp -p oxmcp-tool
@@ -81,6 +81,11 @@ jobs:
           fixture=root/"eligible.cjs"
           fixture.write_text(r"""
           const name=process.argv[2]
+          const events=process.argv[5]
+          function note(event){
+            if(events)require("fs").appendFileSync(events,event+" "+process.pid+"\n")
+          }
+          note("start")
           const input=require("readline").createInterface({input:process.stdin})
           input.on("line",line=>{
             const {id,method,params}=JSON.parse(line)
@@ -89,6 +94,7 @@ jobs:
             if(method==="initialize") result={protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name,version:"1"}}
             else if(method==="tools/list") result={tools:[{name:"lookup",description:"Echo input",inputSchema:{type:"object",properties:{foo:{type:"integer"}}},annotations:{readOnlyHint:true}}]}
             else if(method==="tools/call" && params.name==="lookup"){
+              if(params.arguments.foo===42)note("call")
               const data={...params.arguments,fixture:name+":lookup"}
               result={content:[{type:"text",text:JSON.stringify(data)}],structuredContent:data}
             } else {
@@ -201,10 +207,12 @@ jobs:
               args+=[mount]
               marker=home/"listed"
               stamp=home/"first-list"
+              events=home/"pids"
+              target=names[[0,len(names)//2,-1,0][n%4]] if delayed else names[0]
               for name in names:
                   args+=["--server",name,"stdio://","--read-only-tools","--command",*command(name)]
                   if delayed and name==names[1]:args.append(marker)
-                  if delayed and name==names[0]:args+=["",stamp]
+                  if delayed and name==target:args+=["",stamp,events]
               wall=time.time_ns()/1e6
               t=clock()
               daemon=sp.Popen(args,stderr=sp.PIPE,text=True)
@@ -224,7 +232,7 @@ jobs:
                       print(line[:160])
                   else:raise RuntimeError("mount failed")
                   mount_ms=ms(t)
-                  tool=mount/names[0]/"tools/lookup"
+                  tool=mount/target/"tools/lookup"
                   if delayed:
                       def wait_for(path):
                           until=clock()+30
@@ -238,13 +246,13 @@ jobs:
                       value=exchange(pipe,dict(foo=42))
                       elapsed=ms(t)
                       before=not marker.exists()
-                      assert value["ok"] and value["result"]==expected(42),value
+                      assert value["ok"] and value["result"]==dict(foo=42,fixture=target+":lookup"),value
                       repeats=[]
                       for j in range(10):
                           start=clock()
                           v=exchange(pipe,dict(foo=j))
                           repeats.append(ms(start))
-                          assert v["ok"] and v["result"]==expected(j)
+                          assert v["ok"] and v["result"]==dict(foo=j,fixture=target+":lookup")
                       stop(pipe)
                       pipe=None
                       wait_for(mount/"search")
@@ -252,7 +260,16 @@ jobs:
                       assert all((mount/n/"tools/lookup").is_file() for n in names)
                       full=ms(t)
                       listed=round(float(stamp.read_text())-wall,3)
-                      print("EARLY",json.dumps(dict(size=len(names),kind=kind,mount=mount_ms,listed=listed,missed=missed,visible=visible,lag=round(visible-listed,3),call=round(elapsed-visible,3),answer=elapsed,before=before,repeat=st.median(repeats),full=full,peak=max([m[1] for m in samples]+[memory()[1]]))))
+                      peak=max([m[1] for m in samples]+[memory()[1]])
+                      stop_polling.set()
+                      observer.join()
+                      time.sleep(.25)
+                      settled=memory()
+                      process_events=[line.split() for line in events.read_text().splitlines()]
+                      starts=[pid for action,pid in process_events if action=="start"]
+                      calls=[pid for action,pid in process_events if action=="call"]
+                      assert len(calls)==1 and starts and calls[0] in starts
+                      print("EARLY",json.dumps(dict(size=len(names),kind=kind,target=target,starts=len(starts),reuse=calls[0]==starts[0],settled=settled[1],workers=settled[0]-1,mount=mount_ms,listed=listed,missed=missed,visible=visible,lag=round(visible-listed,3),call=round(elapsed-visible,3),answer=elapsed,before=before,repeat=st.median(repeats),full=full,peak=peak)))
                       if len(names)==10 and n==0:
                           info=sp.check_output(["nfsstat","-m",mount],text=True)
                           print("OPTIONS",kind,[line.strip() for line in info.splitlines() if "negnamecache" in line or "acdirmin" in line])
@@ -291,7 +308,7 @@ jobs:
                       home.mkdir()
                       mounted(names,home,kind)
                       mounted(names,home,"warm" if kind=="cold" else "cached",check=False)
-              for n in range(6):
+              for n in range(12):
                   for kind in (["previous","candidate"] if n%2==0 else ["candidate","previous"]):
                       home=root/f"run{count}_{n}_{kind}"
                       home.mkdir()
