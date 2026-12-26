@@ -15,6 +15,7 @@ import tempfile
 
 MAX_BYTES = 32768
 PREFIX = "oxmcp-"
+ROUTER = PREFIX + "router"
 # Clients prefix a tool with mcp__KEY__ and cap the whole name at 64 characters.
 MAX_NAMES = 57
 METADATA = r"sha256=(?P<digest>[0-9a-f]{64}) lead=(?P<lead>[012n])"
@@ -236,7 +237,7 @@ def _value(exe: Path | str, tool: str, path: Path | str) -> dict:
     return {"command": str(exe), "args": ["serve", tool, str(path)]}
 
 
-def persistent(root: Path, reads: list[str], oxmcp: str | None):
+def persistent(root: Path, reads: list[str], oxmcp: str | None, route: bool):
     """Return the routing text, the oxmcp binary and the (key, tool, command path) bridges."""
     if not reads:
         raise ValueError("--persistent requires at least one --read")
@@ -249,6 +250,16 @@ def persistent(root: Path, reads: list[str], oxmcp: str | None):
     exe = Path(os.path.realpath(found))
     if not exe.is_file() or not os.access(exe, os.X_OK) or not str(exe).isascii() or not str(exe).isprintable():
         raise ValueError(f"{exe} is not a usable oxmcp executable")
+    if route:
+        by_name = {}
+        for item in dict.fromkeys(reads):
+            path = _command(root, item, "--read")
+            if path.name in by_name or len(path.name) + len(ROUTER) > MAX_NAMES:
+                raise ValueError(f"{item} has a duplicate or too long routed name")
+            by_name[path.name] = path
+        if not 2 <= len(by_name) <= 8:
+            raise ValueError("--route needs 2 to 8 distinct read-only tools")
+        return None, exe, [(ROUTER, name, path) for name, path in by_name.items()]
     bridges = {}
     for item in dict.fromkeys(reads):
         path = _command(root, item, "--read")
@@ -411,6 +422,8 @@ def main() -> None:
     parser.add_argument("--persistent", action="store_true",
                         help="also register each --read as a project MCP tool served by oxmcp serve "
                         "(.mcp.json for claude, .codex/config.toml for codex). With --remove, also removes those entries")
+    parser.add_argument("--route", action="store_true",
+                        help="with --persistent, serve 2 to 8 named reads through one Rust process")
     parser.add_argument("--oxmcp", metavar="PATH",
                         help="absolute path to the oxmcp binary for --persistent, default: oxmcp on PATH")
     parser.add_argument("--apply", action="store_true", help="write changes in this project")
@@ -419,6 +432,8 @@ def main() -> None:
         project = Path.cwd()
         if project in (Path.home(), Path("/")):
             raise ValueError("run in a project directory")
+        if args.route and not args.persistent:
+            raise ValueError("--route requires --persistent")
         if args.remove and args.read:
             raise ValueError("--read requires --mount")
         if args.remove and (args.adaptive or args.large_read):
@@ -431,7 +446,7 @@ def main() -> None:
         if args.remove:
             body = None
         elif args.persistent:
-            body, exe, bridges = persistent(args.mount, args.read, args.oxmcp)
+            body, exe, bridges = persistent(args.mount, args.read, args.oxmcp, args.route)
         else:
             body = instructions(args.client, args.mount, args.read, args.large_read, args.adaptive)
         guide = plan(project, args.client, body)
@@ -440,12 +455,15 @@ def main() -> None:
             raise ValueError("remove the persistent setup with --persistent --remove first")
         changes = []
         if args.persistent:
-            wanted = {key: _value(exe, tool, path) for key, tool, path in bridges}
-            summary = "\n".join(f"{key}: {exe} serve {tool} {path}" for key, tool, path in bridges)
+            if args.route and bridges:
+                wanted = {ROUTER: {"command": str(exe), "args": ["serve", "--route", *[str(path) for _, _, path in bridges]]}}
+            else:
+                wanted = {key: _value(exe, tool, path) for key, tool, path in bridges}
+            summary = "\n".join(f"{key}: {exe} {' '.join(entry['args'])}" for key, entry in wanted.items())
             if args.client == "claude":
                 config, suffix = _plan_json(project, wanted, previous)
                 if suffix:
-                    guide = plan(project, args.client, body + suffix)
+                    guide = plan(project, args.client, (body or "") + suffix)
             else:
                 config = _plan_toml(project, wanted)
             changes.append((config, summary or "Remove the OxMCP persistent entries"))

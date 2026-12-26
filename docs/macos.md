@@ -312,6 +312,20 @@ within a client session. Choose a small set of frequently used reads.
 To undo the registration run `scripts/oxmcp-files claude --persistent --remove --apply`
 or the same command with `codex`.
 
+#### Route individual reads through one Rust process
+
+Use this option on macOS for two to eight trusted, read-only tools with distinct filenames and object schemas. It replaces the managed persistent entries in this project. Keep unrelated native registrations separate and review client permissions for the new server name `oxmcp-router`. A client with duplicate registrations can still choose the other provider.
+
+```sh
+scripts/oxmcp-files codex --mount /absolute/mount --persistent --route --read docs/lookup --read build/status
+```
+
+Use `claude` for Claude Code. Preview the command first, then add `--apply` and restart the trusted client session. The equivalent direct command is `oxmcp serve --route /absolute/mount/docs/tools/lookup /absolute/mount/build/tools/status`. To undo managed setup, use `--persistent --remove --apply` for the same client.
+
+The client sees individual tools. The Rust bridge pins every mounted path at startup and dispatches each request by exact tool name. A missing or invalid member prevents startup. Calls run serially, so a slow call can delay the next one. Mount authorization still applies to every call. No fallback or replay occurs. Codex needs no project routing instructions. Claude keeps a managed ownership marker.
+
+The bridge uses the same local result handling as a single served tool. Small results stay inline. Large results can be saved with a preview or matching passages. A preview may omit the requested text. Use the saved result for exact details. The bridge cannot infer which field the user wanted from a tool name alone.
+
 #### Group independent reads
 
 For a recurring task that needs several independent reads, configure a separate tool with a fixed set of absolute paths. Use tools from trusted mounts created with `--read-only-tools`.

@@ -311,6 +311,26 @@ fn check_persistent_setup(
     stdout(&call(&apply)?)?;
     assert_eq!(fs::read_to_string(&config)?, installed);
 
+    let route = [&both[..], &["--route"][..]].concat();
+    stdout(&call(&route)?)?;
+    let routed = fs::read_to_string(&config)?;
+    assert!(routed.contains("oxmcp-router"));
+    assert!(routed.contains("--route"));
+    assert!(!routed.contains(key));
+    if client == "codex" {
+        assert_eq!(state(file)?, initial);
+    }
+    assert!(
+        !call(&[&apply[..], &["--route"][..]].concat())?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&config)?, routed);
+    stdout(&call(&route)?)?;
+    assert_eq!(fs::read_to_string(&config)?, routed);
+    stdout(&call(&apply)?)?;
+    assert_eq!(fs::read_to_string(&config)?, installed);
+
     let guide = state(file)?;
     for extra in [
         vec![
