@@ -409,6 +409,7 @@ def apply_change(path: Path, old: str | None, new: str | None) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
         tmp = Path(staged.name)
         try:
+            target = _access(tmp)
             staged.write(new.encode())
             staged.flush()
             if old is None:
@@ -417,7 +418,6 @@ def apply_change(path: Path, old: str | None, new: str | None) -> None:
                 if _read(path) != old:
                     raise ValueError("instructions changed during setup")
                 source = _access(path)
-                target = _access(tmp)
                 if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
                     raise ValueError(f"replacement would change the owner or group of {path}")
                 tmp.chmod(stat.S_IMODE(source.st_mode))

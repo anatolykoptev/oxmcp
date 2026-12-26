@@ -249,6 +249,12 @@ def dispatch(method, params):
                 for name in names
             ],
         }
+        if "--route-options" in sys.argv and params.get("cursor"):
+            for i in range(9):
+                result["tools"].append({
+                    "name": f"read{i}", "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": True},
+                })
         if "--session-options" in sys.argv and params.get("cursor"):
             for name, fields in (
                 ("explicit_session", {"properties": {"session": {"type": "boolean"}}}),

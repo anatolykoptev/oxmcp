@@ -60,6 +60,28 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
     let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/oxmcp-files");
     let project = dir.join("project");
     fs::create_dir(&project)?;
+    let mut preview = Command::new(&setup);
+    preview
+        .current_dir(&project)
+        .args(["codex", "--mount"])
+        .arg(root)
+        .args(["--persistent", "--route", "--oxmcp"])
+        .arg(ADAPTER);
+    let mut bridge = Command::new(ADAPTER);
+    bridge.args(["serve", "--route"]);
+    for i in 0..9 {
+        preview.arg("--read").arg(format!("docs.v2/read{i}"));
+        bridge.arg(root.join(format!("docs.v2/tools/read{i}")));
+        if i == 7 {
+            stdout(&run_command(&mut preview)?)?;
+            stdout(&run_command(&mut bridge)?)?;
+        }
+    }
+    for command in [&mut preview, &mut bridge] {
+        let too_many = run_command(command)?;
+        assert!(!too_many.status.success());
+        assert!(String::from_utf8_lossy(&too_many.stderr).contains("to 8"));
+    }
     let guide = project.join("AGENTS.md");
     let original = b"# Existing\r\nKeep this.";
     fs::write(&guide, original)?;
@@ -453,6 +475,20 @@ fn check_persistent_setup(
     assert_eq!(fs::read_to_string(&config)?, seed);
 
     fs::remove_file(&config)?;
+    let parent = config.parent().context("configuration directory")?;
+    stdout(&run_command(
+        Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(parent),
+    )?)?;
+    let inherited = call(&apply)?;
+    assert!(!inherited.status.success());
+    assert!(String::from_utf8_lossy(&inherited.stderr).contains("ACL"));
+    assert!(!config.try_exists()?);
+    assert_eq!(state(file)?, initial);
+    stdout(&run_command(
+        Command::new("/bin/chmod").arg("-N").arg(parent),
+    )?)?;
     stdout(&call(&apply)?)?;
     assert!(config.try_exists()?);
     stdout(&run(&["--remove", "--persistent", "--apply"])?)?;
@@ -581,6 +617,9 @@ impl RunningMount {
                 .arg(&fixture)
                 .args(["--wide-directory", "--session-options", "--exit-marker"])
                 .arg(&exit_marker);
+            if work.ends_with("clients") {
+                command.arg("--route-options");
+            }
         }
         let child = command
             .stdin(Stdio::null())
