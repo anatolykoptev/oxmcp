@@ -301,12 +301,13 @@ fn render(
 // Each member uses the same validation and result rendering as a single mounted tool.
 #[derive(Clone)]
 pub struct Group<T> {
-    listing: Arc<Listing>,
+    tools: Arc<Value>,
+    routed: bool,
     members: BTreeMap<String, (Arc<Listing>, T)>,
 }
 
 impl<T: Send> Group<T> {
-    pub(crate) fn new(members: BTreeMap<String, (Listing, T)>) -> Result<Self> {
+    pub(crate) fn new(name: &str, members: BTreeMap<String, (Listing, T)>) -> Result<Self> {
         let mut properties = Map::new();
         let mut search = false;
         for (key, (listing, _)) in &members {
@@ -336,26 +337,62 @@ impl<T: Send> Group<T> {
                 "additionalProperties": false,
             })),
         };
-        Ok(Self {
-            listing: Arc::new(listing),
+        Ok(Self::with_tools(tool_list(name, &listing), false, members))
+    }
+
+    // List each member as its own tool instead of combining them.
+    pub(crate) fn routed(members: BTreeMap<String, (Listing, T)>) -> Result<Self> {
+        let mut tools = Vec::with_capacity(members.len());
+        for (key, (listing, _)) in &members {
+            anyhow::ensure!(listing.read_only, "{key} is not declared read-only");
+            anyhow::ensure!(
+                listing
+                    .input_schema
+                    .as_ref()
+                    .is_some_and(|schema| schema["type"] == "object"),
+                "{key} needs an object schema"
+            );
+            tools.push(tool_entry(key, listing));
+        }
+        Ok(Self::with_tools(json!({"tools": tools}), true, members))
+    }
+
+    fn with_tools(tools: Value, routed: bool, members: BTreeMap<String, (Listing, T)>) -> Self {
+        Self {
+            tools: Arc::new(tools),
+            routed,
             members: members
                 .into_iter()
                 .map(|(key, (listing, tool))| (key, (Arc::new(listing), tool)))
                 .collect(),
-        })
+        }
+    }
+
+    /// The names of the member tools.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.members.keys().map(String::as_str)
     }
 
     /// Serve one independent MCP session, sharing only immutable tool descriptions.
     pub fn serve(
         &mut self,
-        name: &str,
         budget: Option<&crate::ByteBudget>,
         invoke: impl Fn(&mut T, &[u8]) -> Result<(Vec<u8>, i32)> + Sync,
         input: impl BufRead,
         output: impl Write,
     ) -> Result<()> {
+        if self.routed {
+            return route(
+                &self.tools,
+                &mut self.members,
+                budget,
+                invoke,
+                input,
+                output,
+            );
+        }
         serve_requests(
-            &tool_list(name, &self.listing),
+            &self.tools,
             budget,
             |_, args| {
                 let (result, members) = match group_call(&mut self.members, &invoke, args) {
@@ -526,35 +563,25 @@ where
     )
 }
 
-/// Serve several read-only tools as separate MCP tools; a call reaches only the member it names.
-pub(crate) fn route<T>(
-    mut members: BTreeMap<String, (Listing, T)>,
-    mut invoke: impl FnMut(&mut T, &[u8]) -> Result<(Vec<u8>, i32)>,
+// A call reaches only the member it names, once.
+fn route<T>(
+    tools: &Value,
+    members: &mut BTreeMap<String, (Arc<Listing>, T)>,
+    budget: Option<&crate::ByteBudget>,
+    invoke: impl Fn(&mut T, &[u8]) -> Result<(Vec<u8>, i32)>,
     input: impl BufRead,
     output: impl Write,
 ) -> Result<()> {
-    let mut tools = Vec::with_capacity(members.len());
-    for (key, (listing, _)) in &members {
-        anyhow::ensure!(listing.read_only, "{key} is not declared read-only");
-        anyhow::ensure!(listing.select.is_none(), "{key} selects a field");
-        anyhow::ensure!(
-            listing
-                .input_schema
-                .as_ref()
-                .is_some_and(|schema| schema["type"] == "object"),
-            "{key} needs an object schema"
-        );
-        tools.push(tool_entry(key, listing));
-    }
     serve_requests(
-        &json!({"tools": tools}),
-        None,
+        tools,
+        budget,
         |name, arguments| {
             let (listing, tool) = members
                 .get_mut(name)
                 .expect("tool_call passes only listed names");
             let (request, query) = prepare(listing, arguments)?;
-            Ok(render(invoke(tool, &request), query, None))
+            let result = invoke(tool, &request);
+            Ok(render(result, query, listing.select.as_deref()))
         },
         input,
         output,
@@ -668,7 +695,7 @@ mod tests {
             }
             Ok((br#""first""#.to_vec(), crate::RUN_TEXT))
         };
-        assert!(Group::new(members(false)).is_err());
+        assert!(Group::new("lookup", members(false)).is_err());
         let dense = json!({"left":{"value":1, "ids":vec![1;4096]}});
         let input = call_request(r#"{"left":{"value":1},"right":{}}"#)
             + &call_request(r#"{"unknown":{}}"#)
@@ -676,10 +703,9 @@ mod tests {
             + &call_request(r#"{"left":{"value":1,"oxmcp_search":"first"},"right":{"value":2}}"#);
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let mut output = Vec::new();
-        Group::new(members(true))
+        Group::new("lookup", members(true))
             .unwrap()
             .serve(
-                "lookup",
                 Some(&crate::ByteBudget::with_byte_limit(64 * 1024)),
                 |id, bytes| {
                     calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -727,10 +753,9 @@ mod tests {
         let caller = std::thread::current().id();
         let unselected = format!(r#"{{"data":"{}"}}"#, "x".repeat(SPILL_BYTES));
         let mut output = Vec::new();
-        Group::new(members)
+        Group::new("lookup", members)
             .unwrap()
             .serve(
-                "lookup",
                 None,
                 |name, bytes| {
                     assert_eq!(bytes, b"{}");
@@ -813,23 +838,27 @@ mod tests {
                 "alpha",
                 r#"{"query":"coral lighthouse","oxmcp_search":"coral lighthouse"}"#,
             );
-        let mut calls = Vec::new();
+        let calls = std::sync::Mutex::new(Vec::new());
         let mut output = Vec::new();
-        route(
-            members(),
-            |tool, bytes| {
-                calls.push((*tool, serde_json::from_slice::<Value>(bytes)?));
-                Ok(match *tool {
-                    "beta" => (serde_json::to_vec("short")?, crate::RUN_TEXT),
-                    _ => (serde_json::to_vec(&large)?, crate::RUN_TEXT),
-                })
-            },
-            Cursor::new(input),
-            &mut output,
-        )
-        .unwrap();
+        let mut group = Group::routed(members()).unwrap();
+        assert!(group.names().eq(["alpha", "beta"]));
+        group
+            .serve(
+                None,
+                |tool, bytes| {
+                    let arguments = serde_json::from_slice::<Value>(bytes)?;
+                    calls.lock().unwrap().push((*tool, arguments));
+                    Ok(match *tool {
+                        "beta" => (serde_json::to_vec("short")?, crate::RUN_TEXT),
+                        _ => (serde_json::to_vec(&large)?, crate::RUN_TEXT),
+                    })
+                },
+                Cursor::new(input),
+                &mut output,
+            )
+            .unwrap();
         assert_eq!(
-            calls,
+            calls.into_inner().unwrap(),
             [
                 ("beta", json!({"url":"u"})),
                 ("alpha", json!({"query":"coral lighthouse"})),
@@ -871,10 +900,6 @@ mod tests {
                 ..listing("url")
             },
             Listing {
-                select: Some("/a".into()),
-                ..listing("url")
-            },
-            Listing {
                 input_schema: None,
                 ..listing("url")
             },
@@ -886,14 +911,72 @@ mod tests {
         for bad in rejected {
             let mut members = members();
             members.insert("beta".into(), (bad, "beta"));
-            route(
-                members,
-                |_, _| panic!("the tool must not run"),
-                Cursor::new(call(1, "beta", "{}")),
-                Vec::new(),
-            )
-            .unwrap_err();
+            assert!(Group::routed(members).is_err());
         }
+    }
+
+    #[test]
+    fn a_route_selects_a_field_and_checks_the_shared_budget_before_calling() {
+        let listing = |select: Option<&str>| Listing {
+            read_only: true,
+            input_schema: Some(json!({"type":"object","properties":{}})),
+            select: select.map(str::to_owned),
+            ..Listing::default()
+        };
+        let members = BTreeMap::from([
+            ("broken".to_string(), (listing(None), "broken")),
+            ("state".to_string(), (listing(Some("/a~1b/0")), "state")),
+        ]);
+        let request = |name: &str, args: &str| call_request(args).replace("lookup", name);
+        let dense = json!({"ids":vec![1;4096]}).to_string();
+        let input = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+            + &request("state", &dense)
+            + &request("state", r#"{"oxmcp_search":"first"}"#)
+            + &request("state", "{}")
+            + &request("broken", "{}");
+        let calls = std::sync::Mutex::new(Vec::new());
+        let mut output = Vec::new();
+        Group::routed(members)
+            .unwrap()
+            .serve(
+                Some(&crate::ByteBudget::with_byte_limit(64 * 1024)),
+                |tool, bytes| {
+                    assert_eq!(bytes, b"{}");
+                    calls.lock().unwrap().push(*tool);
+                    anyhow::ensure!(*tool == "state", "not ready");
+                    let value = json!({"a/b":[false],"rest":"x".repeat(SPILL_BYTES)});
+                    Ok((serde_json::to_vec(&value)?, RUN_SUCCEEDED))
+                },
+                Cursor::new(input),
+                &mut output,
+            )
+            .unwrap();
+        assert_eq!(calls.into_inner().unwrap(), ["state", "broken"]);
+        let replies = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let state = &replies[0]["result"]["tools"][1];
+        assert_eq!(
+            state["description"],
+            "Returns only /a~1b/0. Call the mounted MCP tool state."
+        );
+        assert_eq!(
+            state["inputSchema"],
+            json!({"type":"object","properties":{}})
+        );
+        assert_eq!(
+            replies[1]["error"]["message"],
+            "request exceeds the shared memory budget"
+        );
+        assert_eq!(
+            replies[2]["error"]["message"],
+            "search unavailable for a selected field"
+        );
+        assert_eq!(replies[3]["result"]["content"][0]["text"], "false");
+        assert_eq!(replies[3]["result"]["isError"], false);
+        assert_eq!(replies[4]["result"]["content"][0]["text"], "not ready");
+        assert_eq!(replies[4]["result"]["isError"], true);
     }
 
     #[test]

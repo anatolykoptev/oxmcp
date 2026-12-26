@@ -252,7 +252,7 @@ pub fn serve_route_cli(
     for (key, (path, _)) in group_files(files)? {
         members.insert(key, mounted_listing(path)?);
     }
-    crate::mcp::route(members, MountedTool::invoke, input, output)
+    Group::routed(members)?.serve(None, MountedTool::invoke, input, output)
 }
 
 /// Expose a fixed set of independent read-only tools through one named MCP call.
@@ -269,7 +269,7 @@ pub fn serve_group_cli(
         listing.select = select;
         members.insert(key, (listing, tool));
     }
-    Group::new(members)?.serve(name, None, MountedTool::invoke, input, output)
+    Group::new(name, members)?.serve(None, MountedTool::invoke, input, output)
 }
 
 type GroupFiles<'a> = std::collections::BTreeMap<String, (&'a Path, Option<String>)>;
@@ -314,7 +314,9 @@ fn group_files(mut files: &[OsString]) -> Result<GroupFiles<'_>> {
 }
 
 /// Bind the same group to a pinned catalog, without a filesystem mount.
+/// Without a group name each member is listed as its own tool.
 pub async fn shared_group(
+    name: Option<&str>,
     files: &[OsString],
     vfs: &oxmcp_vfs::Vfs,
     view: &oxmcp_vfs::View,
@@ -350,5 +352,8 @@ pub async fn shared_group(
         listing.select = select;
         members.insert(key, (listing, ino));
     }
-    Group::new(members)
+    match name {
+        Some(name) => Group::new(name, members),
+        None => Group::routed(members),
+    }
 }
