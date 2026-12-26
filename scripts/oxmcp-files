@@ -193,16 +193,16 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
     codex = client == "codex"
     command = '"MOUNT/SERVER/tools/TOOL"' if codex else "COMMAND"
     pipeline = f"`{command} --spill=false 'JSON_OBJECT' | FILTER`"
-    subset = "For part of a document or list (a line, excerpt, row or item)"
+    subset = "For part of a document or list (a line, excerpt or row)"
     if big:
         subset += " or any [large] subset"
     subset += ", use the mounted command"
     if adaptive:
         subset += " even if native MCP is available"
-    subset += f". Pipe to a local filter such as jq in one shell call {pipeline}. Return only the requested subset."
+    subset += f". Only then filter locally in one call {pipeline}. Return only the requested subset."
     if adaptive:
         heading = "Adaptive OxMCP reads"
-        routing = "For other reads prefer equivalent native MCP if exposed, else the folder."
+        routing = "Use equivalent native MCP directly for compact results (including a single field from a small object) and full reads. If unavailable, use the folder."
     elif ordinary:
         heading = "Project tool routing"
         routing = "Use the folder even if native MCP is exposed."
@@ -222,7 +222,7 @@ def instructions(client: str, root: Path, reads: list[str], large: list[str], ad
     scope = "Listed authorized reads only." if lines else "Authorized reads only."
     return "\n".join([
         f"## {heading}\n",
-        f"{scope} {subset} {routing} {invocation}",
+        f"{scope} {routing}\n{subset} {invocation}",
         f"{arguments} Respect permissions and denials. Never replay uncertain calls.",
         *lines, *suffix,
     ])

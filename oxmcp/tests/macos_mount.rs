@@ -184,6 +184,8 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         stdout(&adaptive(&["--adaptive", "--read", "docs.v2/lookup"])?)?;
         let ordinary_only = fs::read_to_string(&file)?;
         assert!(ordinary_only.contains(&lookup) && !ordinary_only.contains("[large]"));
+        assert!(ordinary_only.contains("native MCP directly for compact results"));
+        assert!(!installed.contains("native MCP directly for compact results"));
         assert!(ordinary_only.contains("use the mounted command even if native MCP is available"));
         for guide in [&installed, &ordinary_only] {
             assert!(guide.contains("part of a document or list"));
