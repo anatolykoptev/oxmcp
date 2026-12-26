@@ -178,7 +178,7 @@ jobs:
                   hits=run(mount/"search","--tools","Reflect").splitlines()
                   assert len(hits)==1,hits
                   relative=hits[0].split("\t")[0]
-                  assert relative=="s000/tools/echo",relative
+                  assert relative in ("tools/echo","s000/tools/echo"),relative
                   command=mount/relative
                   assert "foo" in run(command,"--help")
                   assert json.loads(run(command,'{"foo":13}'))==dict(foo=13,fixture="s000:echo")
@@ -373,6 +373,9 @@ jobs:
                   owner.wait(timeout=15)
               assert not socket.exists()
           shared_routes()
+          home=root/"client"
+          home.mkdir()
+          mounted(["s000"],home,"cold",check=True)
           for count in [10,50,100]:
               names=[f"s{i:03}" for i in range(count)]
               for n in range(3):
@@ -386,7 +389,4 @@ jobs:
                       home=root/f"run{count}_{n}_{kind}"
                       home.mkdir()
                       mounted(names,home,kind)
-          home=root/"client"
-          home.mkdir()
-          mounted(["s000"],home,"cold",check=True)
           PY

@@ -107,6 +107,7 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         }
         assert!(installed.contains(r#"`"MOUNT/SERVER/tools/TOOL" 'JSON_OBJECT'`"#));
         assert!(installed.contains(r#"`"MOUNT/search" --tools TERM`"#));
+        assert!(installed.contains("returned path relative to MOUNT"));
         assert!(installed.contains("--help"));
         assert!(installed.contains(&format!("Mount root: `{path}`")));
         assert_eq!(installed.matches(path).count(), 1);
