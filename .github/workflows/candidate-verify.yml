@@ -334,6 +334,39 @@ jobs:
                   if pipe:stop(pipe)
                   daemon.terminate()
                   daemon.wait(timeout=30)
+          def shared_routes():
+              socket=root/"reads.sock"
+              log=root/"shared-events"
+              binary="/tmp/candidate/oxmcp"
+              owner=sp.Popen([binary,"shared","--route","--select","lookup","/foo",
+                              "s000/lookup","s000/echo","--",socket,"--server","s000",
+                              "stdio://","--read-only-tools","--command",*command("s000"),
+                              "route-fixture","",log],stderr=sp.PIPE,text=True)
+              try:
+                  deadline=clock()+30
+                  while not socket.is_socket():
+                      assert owner.poll() is None,owner.stderr.read()
+                      assert clock()<deadline
+                      time.sleep(0.02)
+                  for j in [42,17]:
+                      p=launch([binary,"connect",socket])
+                      try:
+                          rpc(p,"initialize",protocolVersion="2025-11-25",capabilities={},clientInfo=dict(name="probe",version="1"))
+                          assert {t["name"] for t in rpc(p,"tools/list")["tools"]}=={"lookup","echo"}
+                          selected=rpc(p,"tools/call",name="lookup",arguments=dict(foo=j))
+                          assert selected["structuredContent"]=={"value":j} and json.loads(selected["content"][0]["text"])==j,selected
+                          plain=rpc(p,"tools/call",name="echo",arguments=dict(foo=j))
+                          assert "structuredContent" not in plain and json.loads(plain["content"][0]["text"])==dict(foo=j,fixture="s000:echo")
+                          assert "error" in exchange(p,dict(jsonrpc="2.0",id=4,method="tools/call",params=dict(name="missing",arguments={})))
+                      finally:stop(p)
+                  events=log.read_text().splitlines()
+                  assert sum(x.startswith("start ") for x in events)==1 and len({x.split()[1] for x in events})==1,events
+                  print("Shared routes and typed values ok",events)
+              finally:
+                  owner.terminate()
+                  owner.wait(timeout=15)
+              assert not socket.exists()
+          shared_routes()
           for count in [10,50,100]:
               names=[f"s{i:03}" for i in range(count)]
               for n in range(3):
