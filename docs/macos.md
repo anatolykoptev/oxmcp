@@ -318,7 +318,10 @@ Append `--apply` to write the project instructions and the client entry in
 resolves `oxmcp` on PATH or accepts an absolute executable via `--oxmcp`.
 Review local paths before sharing project files. Keep the mount running,
 reopen the project and follow the client's normal trust and approval prompts.
-Each registered read uses its own `oxmcp serve` process for repeated calls
+Use a mount with `--read-only-tools`. The bridge rechecks the mounted metadata
+when it opens the command. Automatic setup refuses files with extended access
+control lists or a change of owner or group.
+Each registered read uses its own `oxmcp serve --route` process for repeated calls
 within a client session. Choose a small set of frequently used reads.
 To undo the registration run `scripts/oxmcp-files claude --persistent --remove --apply`
 or the same command with `codex`.

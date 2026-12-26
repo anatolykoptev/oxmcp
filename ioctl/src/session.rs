@@ -20,7 +20,7 @@ where
     serde_json::from_slice::<Map<String, Value>>(request).context("expected a JSON object")?;
     let (bytes, status) = call(request)?;
     let (out, saved) = render_with_spill(&bytes, status, search, spill)?;
-    let json = status != RUN_TEXT && serde_json::from_slice::<Value>(&out).is_ok();
+    let json = status != RUN_TEXT && serde_json::from_slice::<serde::de::IgnoredAny>(&out).is_ok();
     Ok((out, json, saved))
 }
 

@@ -1049,6 +1049,7 @@ dependencies = [
  "libc",
  "nix 0.29.0",
  "oxmcp-vfs",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

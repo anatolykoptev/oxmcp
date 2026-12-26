@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 
 MAX_BYTES = 32768
@@ -28,6 +30,20 @@ BEGIN = re.compile(
 END = re.compile(rf"^<!-- oxmcp-files:end(?: v2 {METADATA})? -->\r?$", re.MULTILINE)
 
 
+def _access(path: Path):
+    info = path.lstat()
+    if sys.platform == "darwin":
+        listing = subprocess.check_output(["/bin/ls", "-lden", str(path)])
+        if len(listing.splitlines()) != 1 or b"+" in listing.split()[0]:
+            raise ValueError(f"cannot safely replace {path} with an ACL")
+    elif sys.platform.startswith("linux"):
+        if "system.posix_acl_access" in os.listxattr(path, follow_symlinks=False):
+            raise ValueError(f"cannot safely replace {path} with an ACL")
+    else:
+        raise ValueError("automatic replacement requires macOS or Linux")
+    return info
+
+
 def _read(path: Path) -> str | None:
     try:
         info = os.lstat(path)
@@ -35,6 +51,7 @@ def _read(path: Path) -> str | None:
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"{path} is not a single-link regular file")
+    _access(path)
     return path.read_bytes().decode("utf-8")
 
 
@@ -233,12 +250,10 @@ def _key(server: str, tool: str) -> str:
     return PREFIX + "-".join(part.replace(".", "_") for part in (server, tool))
 
 
-def _value(exe: Path | str, tool: str, path: Path | str) -> dict:
-    return {"command": str(exe), "args": ["serve", tool, str(path)]}
-
-
 def persistent(root: Path, reads: list[str], oxmcp: str | None, route: bool):
     """Return the routing text, the oxmcp binary and the (key, tool, command path) bridges."""
+    if sys.platform != "darwin":
+        raise ValueError("--persistent requires macOS")
     if not reads:
         raise ValueError("--persistent requires at least one --read")
     _mount(root)
@@ -401,7 +416,11 @@ def apply_change(path: Path, old: str | None, new: str | None) -> None:
             else:
                 if _read(path) != old:
                     raise ValueError("instructions changed during setup")
-                tmp.chmod(stat.S_IMODE(path.stat().st_mode))
+                source = _access(path)
+                target = _access(tmp)
+                if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
+                    raise ValueError(f"replacement would change the owner or group of {path}")
+                tmp.chmod(stat.S_IMODE(source.st_mode))
                 tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -458,7 +477,7 @@ def main() -> None:
             if args.route and bridges:
                 wanted = {ROUTER: {"command": str(exe), "args": ["serve", "--route", *[str(path) for _, _, path in bridges]]}}
             else:
-                wanted = {key: _value(exe, tool, path) for key, tool, path in bridges}
+                wanted = {key: {"command": str(exe), "args": ["serve", "--route", str(path)]} for key, _, path in bridges}
             summary = "\n".join(f"{key}: {exe} {' '.join(entry['args'])}" for key, entry in wanted.items())
             if args.client == "claude":
                 config, suffix = _plan_json(project, wanted, previous)

@@ -283,6 +283,18 @@ fn check_persistent_setup(
     let key = "oxmcp-docs_v2-lookup";
     fs::create_dir_all(config.parent().context("config directory")?)?;
     fs::write(&config, seed)?;
+    stdout(&run_command(
+        Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&config),
+    )?)?;
+    let refused = call(&apply)?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("ACL"));
+    assert_eq!(fs::read_to_string(&config)?, seed);
+    stdout(&run_command(
+        Command::new("/bin/chmod").arg("-N").arg(&config),
+    )?)?;
 
     stdout(&call(&lookup)?)?;
     assert_eq!(fs::read_to_string(&config)?, seed);
@@ -296,12 +308,12 @@ fn check_persistent_setup(
         assert_eq!(parsed["mcpServers"]["other"], json!({"command": "echo"}));
         assert_eq!(
             parsed["mcpServers"][key],
-            json!({"command": exe, "args": ["serve", "lookup", tool_path]})
+            json!({"command": exe, "args": ["serve", "--route", tool_path]})
         );
     } else {
         assert!(installed.starts_with(seed));
         assert!(installed.contains(&format!(
-            "[mcp_servers.{key}]\ncommand = {}\nargs = [\"serve\", \"lookup\", \"{tool_path}\"]\n",
+            "[mcp_servers.{key}]\ncommand = {}\nargs = [\"serve\", \"--route\", \"{tool_path}\"]\n",
             Value::from(exe)
         )));
     }
@@ -557,6 +569,7 @@ impl RunningMount {
                     "--server".as_ref(),
                     "docs.v2".as_ref(),
                     "stdio://".as_ref(),
+                    "--read-only-tools".as_ref(),
                     "--command".as_ref(),
                 ]
             } else {
@@ -1073,6 +1086,15 @@ END"#,
                 assert_eq!(
                     stdout(&mount.run("search", &["--tools", "do_stuff"])?)?,
                     "tools/do_stuff\tReturn the arguments\n"
+                );
+                let refused = run_command(
+                    Command::new(ADAPTER)
+                        .args(["serve", "--route"])
+                        .arg(mount.root.join("tools/lookup")),
+                )?;
+                assert!(!refused.status.success());
+                assert!(
+                    String::from_utf8_lossy(&refused.stderr).contains("not declared read-only")
                 );
                 let failed = mount.run("tools/fail", &["{}"])?;
                 assert_eq!(failed.status.code(), Some(1));

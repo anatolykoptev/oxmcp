@@ -261,7 +261,7 @@ pub fn serve_route_cli(
         files.iter().all(|file| Path::new(file).is_absolute()),
         "TOOL_PATH must be absolute"
     );
-    let members = mounted_members(group_files(files)?)?;
+    let members = mounted_members(group_files(files, 1)?)?;
     Group::routed(members)?.serve(None, MountedTool::invoke, input, output)
 }
 
@@ -272,7 +272,7 @@ pub fn serve_group_cli(
     input: impl io::BufRead,
     output: impl io::Write,
 ) -> Result<()> {
-    let files = group_files(files)?;
+    let files = group_files(files, 2)?;
     ensure!(
         files.values().all(|(path, _)| path.is_absolute()),
         "TOOL_PATH must be absolute"
@@ -295,7 +295,7 @@ fn mounted_members(
     Ok(members)
 }
 
-fn group_files(mut files: &[OsString]) -> Result<GroupFiles<'_>> {
+fn group_files(mut files: &[OsString], minimum: usize) -> Result<GroupFiles<'_>> {
     let mut selections = std::collections::BTreeMap::new();
     while let [flag, member, pointer, rest @ ..] = files
         && flag == "--select"
@@ -316,7 +316,10 @@ fn group_files(mut files: &[OsString]) -> Result<GroupFiles<'_>> {
         );
         files = rest;
     }
-    ensure!((2..=8).contains(&files.len()), "a group needs 2 to 8 tools");
+    ensure!(
+        (minimum..=8).contains(&files.len()),
+        "expected {minimum} to 8 tools"
+    );
     let mut members = std::collections::BTreeMap::new();
     for file in files {
         let path = Path::new(file);
@@ -343,7 +346,7 @@ pub async fn shared_group(
     view: &oxmcp_vfs::View,
 ) -> Result<Group<u64>> {
     let mut members = std::collections::BTreeMap::new();
-    for (key, (path, select)) in group_files(files)? {
+    for (key, (path, select)) in group_files(files, 2)? {
         let (server, tool) = path
             .to_str()
             .and_then(|s| s.split_once('/'))
