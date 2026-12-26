@@ -544,6 +544,13 @@ impl Drop for Mountpoint {
     }
 }
 
+// A progressive mount fills its catalog while the mount is up, so a lookup that missed
+// before a server finished must not be remembered as absent.
+fn mount_options(path: &str, progressive: bool) -> String {
+    let negative = if progressive { ",nonegnamecache" } else { "" };
+    format!("{MOUNT_OPTIONS}{negative},port={path},mountport={path}")
+}
+
 pub struct MountSource {
     name: String,
     options: String,
@@ -551,11 +558,11 @@ pub struct MountSource {
 }
 
 impl MountSource {
-    pub fn new(path: &Path) -> Result<Self> {
+    pub fn new(path: &Path, progressive: bool) -> Result<Self> {
         let path = path.to_str().expect("checked Unix socket path");
         Ok(Self {
             name: format!("<{path}>:/"),
-            options: format!("{MOUNT_OPTIONS},port={path},mountport={path}"),
+            options: mount_options(path, progressive),
             funmount: descriptor_unmount()
                 .context("oxmcp requires macOS 26 or later (funmount is unavailable)")?,
         })
@@ -733,5 +740,19 @@ mod tests {
         let unsafe_path = base.join("invalid,name");
         fs::create_dir(&unsafe_path).unwrap();
         assert!(RuntimeDir::create_in(&unsafe_path).is_err());
+    }
+
+    #[test]
+    fn only_a_progressive_mount_disables_negative_name_caching() {
+        let normal = mount_options("/tmp/s", false);
+        assert_eq!(
+            normal,
+            format!("{MOUNT_OPTIONS},port=/tmp/s,mountport=/tmp/s")
+        );
+        assert_eq!(
+            mount_options("/tmp/s", true),
+            format!("{MOUNT_OPTIONS},nonegnamecache,port=/tmp/s,mountport=/tmp/s")
+        );
+        assert!(normal.contains("actimeo=1,"));
     }
 }

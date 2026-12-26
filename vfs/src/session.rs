@@ -411,6 +411,11 @@ impl Server {
         self.request_timeout.unwrap_or(default)
     }
 
+    /// Whether the parsed mount asked for `--progressive-start`.
+    pub fn any_progressive_start(servers: &[Self]) -> bool {
+        servers.iter().any(|server| server.progressive_start)
+    }
+
     /// An independent owner cannot borrow a client's credentials or tool policy.
     #[cfg(target_os = "macos")]
     pub fn validate_owner(&self) -> Result<()> {
@@ -2041,7 +2046,7 @@ pub(crate) async fn start_servers(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
-    let progressive = servers.iter().any(|server| server.progressive_start);
+    let progressive = Server::any_progressive_start(&servers);
     ensure!(
         !progressive || (early && servers.len() > 1),
         "{PROGRESSIVE_FLAG} requires macOS startup with recovery"
@@ -2849,6 +2854,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(Path::new("/tmp/oxmcp-cache")); 2]
         );
+        assert!(!Server::any_progressive_start(&servers));
+        let progressive = ["--progressive-start"]
+            .into_iter()
+            .chain(named)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let (_, servers, _, _) = parse_mount(&progressive).unwrap();
+        assert!(Server::any_progressive_start(&servers));
         let single = [
             "--cache-dir",
             "/tmp/oxmcp-cache",

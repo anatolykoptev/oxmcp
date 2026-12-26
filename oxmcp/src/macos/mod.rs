@@ -184,7 +184,10 @@ async fn mount(args: &[OsString], background: bool) -> Result<()> {
         .bind_control()
         .context("binding the control socket")?;
     let nfs = runtime_dir.bind_nfs().context("binding the NFS socket")?;
-    let source = MountSource::new(&runtime_dir.nfs_path())?;
+    let source = MountSource::new(
+        &runtime_dir.nfs_path(),
+        oxmcp_vfs::Server::any_progressive_start(&servers),
+    )?;
     let native = helper_supports_script(&helper);
     let options = mount_options(helper, request_timeout);
     let limits = OpenLimits {
