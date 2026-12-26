@@ -57,16 +57,6 @@ jobs:
           cat SHA256SUMS
       - name: Check existing macOS tests on NFS
         run: make preflight
-      - name: Stage verified macOS binaries for local client measurements
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: macos-client-benchmark-${{ github.run_attempt }}
-          path: |
-            /tmp/candidate/oxmcp
-            /tmp/candidate/oxmcp-tool
-            /tmp/candidate/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 1
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24.16.0'
