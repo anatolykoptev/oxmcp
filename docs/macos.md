@@ -108,6 +108,16 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"r
   | target/release/oxmcp connect "$socket"
 ```
 
+To keep the same upstream sessions and expose each read as a separate MCP tool, replace the group name with `--route`. Start the service once and point each trusted client at the same socket using `oxmcp connect`. Each client gets its own MCP session. Disconnecting a client leaves the service running.
+
+```bash
+target/release/oxmcp shared --route --select lookup /foo fixture/lookup fixture/fail -- \
+  "$socket" --server fixture stdio:// --read-only-tools \
+  --command python3 tests/mcp_server.py --tools-only
+```
+
+Use an unused socket for this command. Calling `lookup` with `{"foo":7}` returns the selected number in the text block and `{"value":7}` in `structuredContent`. An inline selection preserves objects, arrays, strings, numbers, booleans and JSON null. An error or a file notice has no structured copy. Selections apply to all clients on the socket. Omit the selection for tools that need to return different fields across calls. A client that generates a final answer still controls its own output format.
+
 For both shared groups and mounted tools filtered with `--read-only-tools`, OxMCP checks the advertised definitions on each new backend connection. If an HTTP session expires, a pending request can fail. The next call opens a new session and checks the definitions before dispatch. Changed tools require refreshing the mount or group catalog. Restart existing mounts with the updated binary to get this behavior.
 
 The group accepts 2 to 8 distinct tool names in `SERVER/TOOL` form. Each member must advertise the read-only hint and a self-contained object schema. The hint is a declaration by the upstream server. Only include trusted, stateless tools. Use separate processes for different accounts, policies, workspaces with private state or mutually untrusted clients. Any process with your user ID and access to the socket can call the entire group. Each invocation goes through the configured tool policy. The service shares upstream session state, including credentials, across all attached clients. It does not cache tool answers.
