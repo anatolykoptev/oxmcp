@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 558af6245cc2549b735a35637b6d35a284a0ee3e
+          ref: 351fd83c37cae4ab16fd6a73b82be9984a73750f
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -28,4 +28,4 @@ jobs:
           go install github.com/anatolykoptev/oxred@v0.2.14
           sudo apt-get update
           sudo apt-get install -y fuse3 pkg-config libssl-dev
-          oxred --repo "$PWD" --base 38f20138ba0d1984b13a4ce971db35d8a373117b --head 558af6245cc2549b735a35637b6d35a284a0ee3e --json "$RUNNER_TEMP/check.json"
+          oxred --repo "$PWD" --base 558af6245cc2549b735a35637b6d35a284a0ee3e --head 351fd83c37cae4ab16fd6a73b82be9984a73750f --json "$RUNNER_TEMP/check.json"
