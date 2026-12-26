@@ -152,6 +152,25 @@ impl DiscoverySlots {
         }
     }
 
+    // Taken for the first discoveries in server order, before their tasks run, so that task
+    // polling order does not decide which servers start first. It is one of the background
+    // slots, not an extra one, and no process starts before `hold` returns.
+    fn reserve(&self) -> Option<OwnedSemaphorePermit> {
+        self.requested.as_ref()?;
+        // No slot left: the server queues for one like any later discovery.
+        self.background.clone().try_acquire_owned().ok()
+    }
+
+    // A reserved slot waits out the handoff budget like a queued discovery, and is used at
+    // once when the server's tools are requested.
+    async fn hold(permit: OwnedSemaphorePermit, access: &Access) -> (OwnedSemaphorePermit, bool) {
+        tokio::select! {
+            biased;
+            () = access.tools.notified() => (permit, true),
+            () = tokio::time::sleep(HANDOFF_BUDGET) => (permit, false),
+        }
+    }
+
     async fn acquire(&self, demand: Option<&Access>) -> (OwnedSemaphorePermit, bool) {
         let background = self.background.clone().acquire_owned();
         if let (Some(access), Some(priority)) = (demand, &self.requested) {
@@ -1007,12 +1026,20 @@ impl Connector {
     async fn discovery_slot(
         &self,
         demand: Option<&Access>,
+        reserved: Option<OwnedSemaphorePermit>,
     ) -> (Option<OwnedSemaphorePermit>, bool) {
         let Some(slots) = &self.server.discovery_slots else {
             return (None, false);
         };
-        let (permit, requested) = slots.acquire(demand).await;
+        let (permit, requested) = match (reserved, demand) {
+            (Some(permit), Some(access)) => DiscoverySlots::hold(permit, access).await,
+            _ => slots.acquire(demand).await,
+        };
         (Some(permit), requested)
+    }
+
+    fn reserve_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.server.discovery_slots.as_ref()?.reserve()
     }
 
     fn auth<'a>(&self, token: Option<&'a str>) -> Option<credential::Auth<'a>> {
@@ -1692,7 +1719,7 @@ async fn discover_server(
         paths,
         template,
     } = cold;
-    let _slot = connector.discovery_slot(None).await;
+    let _slot = connector.discovery_slot(None, None).await;
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = connector.server.name.clone();
@@ -1853,13 +1880,14 @@ async fn rediscover(
     vfs: &Weak<Vfs>,
     tools: &ToolForm,
     cancelled: &mut watch::Receiver<()>,
+    reserved: Option<OwnedSemaphorePermit>,
 ) -> Attempt {
     let first = retry.first.swap(false, Ordering::Relaxed);
     let connector = &retry.connector;
     let (_slot, requested) = tokio::select! {
         biased;
         _ = cancelled.changed() => return Attempt::Cancelled,
-        acquired = connector.discovery_slot(first.then_some(&retry.access)) => acquired,
+        acquired = connector.discovery_slot(first.then_some(&retry.access), reserved) => acquired,
     };
     let label = connector.label();
     let paths = retry.paths.for_replay();
@@ -2038,6 +2066,7 @@ impl Sessions {
             let retry = Arc::new(retry);
             let access = Arc::clone(&retry.access);
             let first = retry.is_first();
+            let mut reserved = first.then(|| retry.connector.reserve_slot()).flatten();
             let attempt = {
                 let cancelled = cancelled.clone();
                 move || -> BoxFuture<'static, Attempt> {
@@ -2045,8 +2074,9 @@ impl Sessions {
                     let vfs = vfs.clone();
                     let tools = tools.clone();
                     let mut cancelled = cancelled.clone();
+                    let reserved = reserved.take();
                     Box::pin(async move {
-                        rediscover(&retry, server, &vfs, &tools, &mut cancelled).await
+                        rediscover(&retry, server, &vfs, &tools, &mut cancelled, reserved).await
                     })
                 }
             };
@@ -2398,6 +2428,44 @@ mod tests {
         let (_, requested) = slots.acquire(Some(&Access::default())).await;
         assert!(!requested);
         assert_eq!(start.elapsed(), HANDOFF_BUDGET);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_cohort_holds_the_background_slots_in_server_order() {
+        let slots = DiscoverySlots::new(true);
+        let limit = slots.background.available_permits();
+        let mut reserved: Vec<_> = (0..limit).map(|_| slots.reserve()).collect();
+        assert!(reserved.iter().all(Option::is_some));
+        assert!(slots.reserve().is_none());
+        assert_eq!(slots.background.available_permits(), 0);
+
+        // A later server queues for a background slot until a reserved one finishes.
+        let later = Access::default();
+        assert!(
+            tokio::time::timeout(HANDOFF_BUDGET * 4, slots.acquire(Some(&later)))
+                .await
+                .is_err()
+        );
+
+        // A reserved server with no explicit lookup waits out the budget, then runs on its slot.
+        let start = tokio::time::Instant::now();
+        let (permit, requested) =
+            DiscoverySlots::hold(reserved.remove(0).unwrap(), &Access::default()).await;
+        assert!(!requested);
+        assert_eq!(start.elapsed(), HANDOFF_BUDGET);
+
+        // An explicit lookup starts it at once, on the same slot and not the priority one.
+        let demand = Access::default();
+        demand.request_tools();
+        let start = tokio::time::Instant::now();
+        let (urgent, requested) = DiscoverySlots::hold(reserved.remove(0).unwrap(), &demand).await;
+        assert!(requested);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(slots.requested.as_ref().unwrap().available_permits(), 1);
+        assert_eq!(slots.background.available_permits(), 0);
+
+        drop((permit, urgent));
+        assert_eq!(slots.background.available_permits(), 2);
     }
 
     #[cfg(target_os = "macos")]
