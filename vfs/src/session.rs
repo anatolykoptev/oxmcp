@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures::future::BoxFuture;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::catalog_cache;
@@ -120,6 +120,45 @@ pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
     (url.scheme() == "http" && !loopback).then_some(BearerRefusal::PlainHttp)
 }
 
+// The first path lookup and the helper opening it are separate NFS requests.
+// Give each a bounded head start over speculative work. No lookup waits on discovery.
+const FIRST_LOOKUP: Duration = Duration::from_millis(150);
+const FIRST_OPEN: Duration = Duration::from_millis(100);
+
+struct DiscoverySlots {
+    background: Arc<Semaphore>,
+    requested: Option<Arc<Semaphore>>,
+}
+
+impl DiscoverySlots {
+    fn new(progressive: bool) -> Self {
+        let reserved = usize::from(progressive);
+        Self {
+            background: Arc::new(Semaphore::new(RELEASING_DISCOVERIES - reserved)),
+            requested: progressive.then(|| Arc::new(Semaphore::new(1))),
+        }
+    }
+
+    async fn acquire(&self, demand: Option<&Access>) -> (OwnedSemaphorePermit, bool) {
+        let background = self.background.clone().acquire_owned();
+        if let (Some(access), Some(priority)) = (demand, &self.requested) {
+            tokio::select! {
+                biased;
+                permit = async {
+                    access.tools.notified().await;
+                    priority.clone().acquire_owned().await
+                } => (permit.expect("the priority slot stays open"), true),
+                permit = async {
+                    tokio::time::sleep(FIRST_LOOKUP).await;
+                    background.await
+                } => (permit.expect("discovery slots stay open"), false),
+            }
+        } else {
+            (background.await.expect("discovery slots stay open"), false)
+        }
+    }
+}
+
 pub struct Server {
     name: Option<String>,
     uri: String,
@@ -132,7 +171,7 @@ pub struct Server {
     progressive_start: bool,
     release_after_discovery: bool,
     // Shared by the servers a mount releases after discovery: caps how many discover at once.
-    discovery_slots: Option<Arc<tokio::sync::Semaphore>>,
+    discovery_slots: Option<Arc<DiscoverySlots>>,
     token_command: Option<PathBuf>,
     #[cfg(unix)]
     token_file: Option<crate::token::TokenFile>,
@@ -952,14 +991,15 @@ impl Connector {
     // Held for the whole of a discovery that ends in releasing the server. A cancelled mount
     // drains the queue fast: a discovery that starts after the cancel stops before it spawns a
     // process.
-    async fn discovery_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let slots = self.server.discovery_slots.clone()?;
-        Some(
-            slots
-                .acquire_owned()
-                .await
-                .expect("the semaphore is never closed"),
-        )
+    async fn discovery_slot(
+        &self,
+        demand: Option<&Access>,
+    ) -> (Option<OwnedSemaphorePermit>, bool) {
+        let Some(slots) = &self.server.discovery_slots else {
+            return (None, false);
+        };
+        let (permit, requested) = slots.acquire(demand).await;
+        (Some(permit), requested)
     }
 
     fn auth<'a>(&self, token: Option<&'a str>) -> Option<credential::Auth<'a>> {
@@ -1639,7 +1679,7 @@ async fn discover_server(
         paths,
         template,
     } = cold;
-    let _slot = connector.discovery_slot().await;
+    let _slot = connector.discovery_slot(None).await;
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = connector.server.name.clone();
@@ -1803,7 +1843,11 @@ async fn rediscover(
 ) -> Attempt {
     let first = retry.first.swap(false, Ordering::Relaxed);
     let connector = &retry.connector;
-    let _slot = connector.discovery_slot().await;
+    let (_slot, requested) = tokio::select! {
+        biased;
+        _ = cancelled.changed() => return Attempt::Cancelled,
+        acquired = connector.discovery_slot(first.then_some(&retry.access)) => acquired,
+    };
     let label = connector.label();
     let paths = retry.paths.for_replay();
     let charges = paths.bytes.clone();
@@ -1850,7 +1894,15 @@ async fn rediscover(
                         .await
                     {
                         Ok(()) if connector.server.releases_after_discovery() => {
-                            vfs.supervisors[server].release_unused(&live).await;
+                            let supervisor = &vfs.supervisors[server];
+                            if requested {
+                                tokio::select! {
+                                    _ = cancelled.changed() => return Attempt::Cancelled,
+                                    _ = supervisor.wait_for_claim(&live) => {}
+                                    _ = tokio::time::sleep(FIRST_OPEN) => {}
+                                }
+                            }
+                            supervisor.release_unused(&live).await;
                         }
                         Ok(()) => {}
                         Err(error) => report(format_args!(
@@ -2062,7 +2114,7 @@ pub(crate) async fn start_servers(
     let slots = servers
         .iter()
         .any(Server::releases_after_discovery)
-        .then(|| Arc::new(tokio::sync::Semaphore::new(RELEASING_DISCOVERIES)));
+        .then(|| Arc::new(DiscoverySlots::new(progressive)));
     for server in &mut servers {
         server.discovery_slots = slots.clone().filter(|_| server.releases_after_discovery());
     }
@@ -2308,6 +2360,27 @@ fn rfc3339(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_lookup_can_pass_a_full_background_queue() {
+        let slots = DiscoverySlots::new(true);
+        let background = slots
+            .background
+            .clone()
+            .acquire_many_owned((RELEASING_DISCOVERIES - 1) as u32)
+            .await
+            .unwrap();
+        let demand = Access::default();
+        demand.request_tools();
+        let (permit, requested) = tokio::time::timeout(FIRST_LOOKUP, slots.acquire(Some(&demand)))
+            .await
+            .unwrap();
+        assert!(requested);
+        assert_eq!(slots.requested.as_ref().unwrap().available_permits(), 0);
+        drop((permit, background));
+        let (_, requested) = slots.acquire(Some(&Access::default())).await;
+        assert!(!requested);
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]

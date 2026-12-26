@@ -464,6 +464,26 @@ impl<L: Link> Supervisor<L> {
         idle.decided.notified().await;
     }
 
+    // Observe the same lease generation as release_unused. A lease that finished
+    // before the subscription counts too.
+    pub(crate) async fn wait_for_claim(&self, discovered: &Arc<L>) {
+        let mut leases = {
+            let state = self.state.lock().unwrap();
+            if !state
+                .link
+                .as_ref()
+                .is_some_and(|link| Arc::ptr_eq(link, discovered))
+            {
+                return;
+            }
+            state.generation.leases.subscribe()
+        };
+        // A retired or dropped generation has no link left to hand off.
+        let _ = leases
+            .wait_for(|a| a.held != 0 || a.released != 0 || a.retired)
+            .await;
+    }
+
     /// Stop the discovery link only if no caller has claimed it during publication.
     pub(crate) async fn release_unused(&self, discovered: &Arc<L>) {
         let step = {

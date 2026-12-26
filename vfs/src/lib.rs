@@ -690,6 +690,19 @@ impl Vfs {
         }
     }
 
+    /// A lookup of `tools` that found nothing in the directory `ino` asks that server's retry
+    /// for its catalog. Any other directory is ignored.
+    #[cfg(target_os = "macos")]
+    pub fn request_tools(&self, ino: u64) {
+        for (root, access) in self.roots.iter().zip(&self.accesses) {
+            if *root == ino
+                && let Some(access) = access
+            {
+                access.request_tools();
+            }
+        }
+    }
+
     /// Leases the server's link within its request timeout and returns what is left of that
     /// timeout for the request. A waiter that runs out of time drops its lease future; the
     /// start it waited on goes on for the other callers.

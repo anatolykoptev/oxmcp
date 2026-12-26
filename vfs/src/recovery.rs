@@ -28,12 +28,18 @@ pub(crate) enum Attempt {
 pub(crate) struct Access {
     touched: AtomicBool,
     wake: Notify,
+    pub(crate) tools: Notify,
 }
 
 impl Access {
     #[cfg(test)]
     pub(crate) fn touched(&self) -> bool {
         self.touched.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn request_tools(&self) {
+        self.tools.notify_one();
     }
 
     pub(crate) fn touch(&self) {
