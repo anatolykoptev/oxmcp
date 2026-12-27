@@ -8,7 +8,7 @@
   </a>
 </p>
 
-<h1 align="center">MCP servers as a folder</h1>
+<h1 align="center">MCP tools in a folder</h1>
 
 <p align="center">
   Give Claude Code, Codex or your shell a folder of tools.<br>
@@ -25,11 +25,11 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/oxmcp-docs-route.png" width="49%" alt="A search for the payment guide starts Docs. GitHub and the database stay idle.">
-  <img src="docs/images/oxmcp-discovery.png" width="49%" alt="Tool discovery with 300 tools took 32,502 tokens for all definitions or 1,043 for a search and one help page.">
+  <img src="docs/images/oxmcp-docs-route.png" width="350" alt="A search for the payment guide starts Docs. GitHub and the database stay idle.">
+  <img src="docs/images/oxmcp-discovery.png" width="350" alt="Tool discovery with 300 tools took 32,502 tokens for all definitions or 1,043 for a search and one help page.">
 </p>
 
-Imagine asking your coding assistant for a payment guide. It needs the docs server. Your database and GitHub tools can stay asleep. OxMCP remembers the catalog, so the assistant can browse every folder and start just the server it calls.
+Ask for a payment guide and only the docs server needs to start. With a saved catalog, your assistant can browse every folder while the other servers stay idle. In our [300-tool test](#benchmarks), finding one tool took **97% fewer tokens** than loading all the definitions.
 
 **[OxMCP v0.5.0](https://github.com/anatolykoptev/oxmcp/releases/tag/v0.5.0)** adds `--progressive-start` on macOS. Use a tool as soon as it’s ready while the rest of the catalog loads. You can also [keep a connection open for repeated calls](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#repeated-calls-to-one-tool).
 
@@ -75,7 +75,7 @@ We gave a macOS client **100 simulated local servers with 300 tools** and asked 
 | Time to the first valid result | 4.06 s | **221 ms** |
 | Active process memory | 2,697 MiB | **51 MiB** |
 
-Finding the tool took **97% fewer tokens**. We compared the full list of tool definitions with a search and one help page. Total conversation tokens depend on the client and the task.
+For discovery, we compared the full list of tool definitions with a search and one help page. Total conversation tokens depend on the client and the task.
 
 <details>
 <summary>How we measured startup and memory</summary>
@@ -105,7 +105,7 @@ Memory is the sum of resident sizes for the tool processes after the calls, incl
 
 The first mount records the catalog. On a later mount, you can browse the saved names before the server starts. For a regular cached mount, the first call can finish before OxMCP checks the catalog in the background.
 
-Check `cat ~/mcp/status` for changes at the server level. If it says `catalog changed: remount to apply`, remount to pick up the new definitions. A directory listing shows the saved tool names. For tools that can change data, [restrict which calls are allowed](#security-model). See [how the catalog refresh works](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers) and [when read-only mounts check tool definitions](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#share-a-read-only-group-across-local-mcp-clients).
+Run `cat ~/mcp/status` to check each server. If it says `catalog changed: remount to apply`, remount to pick up the new definitions. A directory listing shows the saved tool names. For tools that can change data, [restrict which calls are allowed](#security-model). See [how the catalog refresh works](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers) and [when read-only mounts check tool definitions](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#share-a-read-only-group-across-local-mcp-clients).
 
 ## Features
 
