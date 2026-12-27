@@ -1,82 +1,118 @@
 <!-- Modified in OxMCP. -->
-<h1 align="center">OxMCP</h1>
-<p align="center"><b>MCP servers as a folder</b><br>Every tool is a shell command and every resource is a file. The agent loads only what it reads.</p>
+<p align="center">
+  <a href="https://oxfound.com/products/oxmcp">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/oxmcp-header-dark.png">
+      <img src="docs/images/oxmcp-header-light.png" width="310" alt="OxFoundry / OxMCP">
+    </picture>
+  </a>
+</p>
+
+<h1 align="center">MCP servers as a folder</h1>
 
 <p align="center">
-  <a href="https://github.com/anatolykoptev/oxmcp/releases"><img src="https://img.shields.io/github/v/release/anatolykoptev/oxmcp" alt="Release"></a>
-  <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey" alt="Platforms">
+  Give Claude Code, Codex or your shell a folder of tools.<br>
+  Run a command and filter the result before it reaches the chat.
 </p>
 
 <p align="center">
-  <a href="#try-it">Demo</a> ·
-  <a href="#why-files-not-schemas">Why files</a> ·
+  <a href="#try-it"><strong>Try it</strong></a> ·
+  <a href="https://github.com/anatolykoptev/oxmcp/releases/latest">Download latest</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#install">Install</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#security-model">Security</a> ·
-  <a href="#roadmap">Roadmap</a> ·
-  <a href="https://github.com/anatolykoptev/oxmcp/blob/main/docs/INDEX.md">Docs</a>
+  <a href="https://github.com/anatolykoptev/oxmcp/blob/main/docs/INDEX.md">Docs</a> ·
+  <a href="#security-model">Security</a>
 </p>
 
----
+<p align="center">
+  <img src="docs/images/oxmcp-docs-route.png" width="49%" alt="A search for the payment guide starts Docs. GitHub and the database stay idle.">
+  <img src="docs/images/oxmcp-discovery.png" width="49%" alt="Tool discovery with 300 tools took 32,502 tokens for all definitions or 1,043 for a search and one help page.">
+</p>
+
+Imagine asking your coding assistant for a payment guide. It needs the docs server. Your database and GitHub tools can stay asleep. OxMCP remembers the catalog, so the assistant can browse every folder and start just the server it calls.
+
+**[OxMCP v0.5.0](https://github.com/anatolykoptev/oxmcp/releases/tag/v0.5.0)** adds `--progressive-start` on macOS. Use a tool as soon as it’s ready while the rest of the catalog loads. You can also [keep a connection open for repeated calls](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#repeated-calls-to-one-tool).
 
 ## Try it
 
-The demo needs `jq`.
+Find three links in the OpenAI docs. This example uses Homebrew on macOS or Linux and an empty folder at `~/mcp`. Linux also needs FUSE 3. For other setups, see [installation options](#install).
 
 ```sh
-brew install anatolykoptev/ox/oxmcp
-
+brew install anatolykoptev/ox/oxmcp jq
 mkdir -p ~/mcp
-oxmcp mount https://developers.openai.com/mcp ~/mcp &
-until [ -e ~/mcp/search ]; do kill -0 $! || break; sleep 0.1; done
+oxmcp mount https://developers.openai.com/mcp ~/mcp
+```
 
+Leave the mount running. In a second terminal, look at the available tools and check the arguments for one of them.
+
+```sh
 ls ~/mcp/tools
-~/mcp/tools/search_openai_docs --query 'Responses API streaming' --limit=3 | jq -r '.hits[].url'
+~/mcp/tools/search_openai_docs --help
+```
+
+Run the search and keep only the URLs. Only the links reach the terminal.
+
+```sh
+~/mcp/tools/search_openai_docs --query 'Responses API streaming' --limit=3 \
+  | jq -r '.hits[].url'
+```
+
+To read the opening lines of a guide, run the fetch tool by path.
+
+```sh
 ~/mcp/tools/fetch_openai_doc --url https://developers.openai.com/api/docs/guides/streaming-responses | head -3
-
-oxmcp unmount $!
 ```
 
-```text
-fetch_openai_doc
-get_openapi_spec
-list_api_endpoints
-list_openai_docs
-search_openai_docs
-https://developers.openai.com/api/docs/guides/streaming-responses
-https://developers.openai.com/api/docs/guides/migrate-to-responses#7-update-streaming-consumers
-https://developers.openai.com/cookbook/articles/per_run_spending_controller_responses_api#limits-and-other-costs
-# Streaming API responses
+To unmount, press Ctrl+C in the first terminal on macOS or run `fusermount3 -u ~/mcp` on Linux. To keep using the folder, leave it mounted and give your agent the path in its project instructions. [Set up Claude Code or Codex](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#claude-code-and-codex).
 
-By default, when you make a request to the OpenAI API, we generate the model's entire output before sending it back in a single HTTP response. ...
-```
+## Benchmarks
 
-The mount is five files in `tools/`. Each one is a command with `--help` and flags for its arguments. Results go to stdout, as JSON or text: `jq` reads the JSON ones, and `grep`, `head` and shell loops read any. On Linux, unmount with `fusermount3 -u ~/mcp` instead of the last line. Windows has its own [quick start](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
+We gave a macOS client **100 simulated local servers with 300 tools** and asked it to run one lookup. With a saved catalog, OxMCP started one server and left the other 99 idle.
 
-## Why files, not schemas
+| What we measured | Start all servers | OxMCP with a saved catalog |
+| --- | ---: | ---: |
+| Tokens to discover the tool | 32,502 | **1,043** |
+| Time to the first valid result | 4.06 s | **221 ms** |
+| Active process memory | 2,697 MiB | **51 MiB** |
 
-OxMCP puts tools in a folder. When the agent knows the command, it runs it directly and filters stdout with `jq`, `grep` or `head`. When it needs to discover a tool, it can search the catalog and read just that tool's `--help`. Several sessions can use the same mount.
+Finding the tool took **97% fewer tokens**. We compared the full list of tool definitions with a search and one help page. Total conversation tokens depend on the client and the task.
 
-| Discovery on one Mac, 2026-12-10, two servers with 49 tools | Estimated tokens |
-| --- | ---: |
-| All schemas from `tools/list`, including output schemas | 22,500 |
-| Deferred tool search, names only | 330 |
-| OxMCP discovery text | 330 |
+<details>
+<summary>How we measured startup and memory</summary>
 
-In [this comparison](https://github.com/anatolykoptev/oxmcp/issues/35), the mount and deferred search both avoided loading the full catalog. The estimates cover discovery only. For a complete task, count the selected schema, tool arguments, results, client instructions and model turns separately. [Use the folder with Claude Code or Codex](docs/macos.md#claude-code-and-codex).
+We ran each setup three times on an Apple silicon Mac in GitHub Actions and took the median. The timing test knew which tool to call and included setup through the first valid reply. We measured discovery text separately with `o200k_base`. No model ran in the timing test.
+
+With an empty catalog, OxMCP took 3.95 seconds to return the first result. Starting just the target server directly took 106 ms. The saved catalog keeps all 300 tools visible between sessions.
+
+Memory is the sum of resident sizes for the tool processes after the calls, including the OxMCP helper. Shared pages can count more than once.
+
+[GitHub Actions run, December 24, 2026](https://github.com/anatolykoptev/oxmcp/actions/runs/51544173043) · [Workflow at the tested revision](https://github.com/anatolykoptev/oxmcp/blob/9de131f0d7eeab91a74316ef97ddb31f8ae37613/.github/workflows/candidate-verify.yml)
+
+</details>
+
+[See the charts for 10, 50 and 100 servers](https://oxfound.com/blog/oxmcp-100-servers) · [Compare folder discovery with deferred tool search](https://github.com/anatolykoptev/oxmcp/issues/35)
+
+<a id="why-files-not-schemas"></a>
+
+## How the folder works
+
+- **Find a tool.** Run `~/mcp/search --tools streaming`, then read one command’s `--help`. If you know the path, run it directly.
+- **Share a mount.** Several shell or agent sessions can use the same running mount. [Give each server its own directory](#quick-start).
+- **Let idle servers stop.** For restartable local stdio servers, set `--idle-timeout 120` to stop them after two minutes of inactivity. The next call starts them again. The default is to keep them running.
+- **Keep big replies local.** OxMCP saves large results to a file. [Search the saved result](#search-a-saved-result) without repeating the call.
+
+### What happens when a tool changes?
+
+The first mount records the catalog. On a later mount, you can browse the saved names before the server starts. For a regular cached mount, the first call can finish before OxMCP checks the catalog in the background.
+
+Check `cat ~/mcp/status` for changes at the server level. If it says `catalog changed: remount to apply`, remount to pick up the new definitions. A directory listing shows the saved tool names. For tools that can change data, [restrict which calls are allowed](#security-model). See [how the catalog refresh works](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers) and [when read-only mounts check tool definitions](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#share-a-read-only-group-across-local-mcp-clients).
 
 ## Features
 
-- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; Image and audio data in a result is saved to files and the printed JSON carries their path and size. `--spill=false` prints a result whole; `--pretty` indents JSON output. A tool error that holds only text prints that text on stderr.
-- **Resources and skills are files.** `cat`, `grep` and your editor read them. `~/mcp/search 'streaming'` finds tools and resources by name or description.
-- **Many servers, one mount.** `--server NAME URI` gives each server its own directory. HTTP and `stdio://` servers mix freely.
-- **Three bearer-token sources.** A file that is re-read on every request, so a rotated token needs no remount; a program; or an environment variable.
-- **Narrow what an agent can call.** `--allow-tool`, `--deny-tool`, `--read-only-tools`, or a `--policy-command` that approves each call.
-- **No admin rights on macOS.** The mount uses the NFS client built into the system, with no kernel extension and no macFUSE.
-- **Works in sandboxes that deny network access.** `oxmcp-tool` reaches the mount through the file system, so a sandboxed shell that can read the mounted volume and run `oxmcp-tool` calls the tools without network access of its own.
-- **Runs as a service.** A LaunchAgent on macOS, a systemd user service on Linux.
-- **Prebuilt for 4 targets.** macOS and Linux on aarch64 and x86_64, each archive with a SHA-256 file. Windows builds from source.
+- **Shell commands.** Pass flags or JSON, including a JSON object on stdin. Use `--pretty` to indent JSON. Successful output larger than 16 KiB goes to a file by default. The preview includes its path, size and first 1 KiB. Use `--spill=false` for the full output. Image and audio results are saved as files.
+- **Resources and skills.** Read them with `cat`, `grep` or your editor. Search names and descriptions with `~/mcp/search 'streaming'`.
+- **HTTP and stdio.** Combine remote servers and local commands in one mount. A server that fails discovery can retry while healthy servers remain available.
+- **Background services.** Use a LaunchAgent on macOS or a systemd user service on Linux. macOS uses the built-in NFS client without a kernel extension or administrator rights.
 
 ## Install
 
@@ -86,15 +122,13 @@ In [this comparison](https://github.com/anatolykoptev/oxmcp/issues/35), the moun
 brew install anatolykoptev/ox/oxmcp
 ```
 
-Homebrew 7 and later can refuse to load a formula from an untrusted tap, on `brew install` or `brew upgrade`. This is what the refusal message asks for. The one-time fix is to trust the tap, or, for the single formula, to trust only that formula:
+If Homebrew asks you to trust the tap, review the [formula](https://github.com/anatolykoptev/homebrew-ox/blob/main/Formula/oxmcp.rb) first. To trust just this formula, run the following command.
 
 ```sh
-brew trust anatolykoptev/ox
-# or:
 brew trust --formula anatolykoptev/ox/oxmcp
 ```
 
-**Release archives.** Pick your target: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
+**[Release archives](https://github.com/anatolykoptev/oxmcp/releases/latest)** include both binaries for macOS and Linux. The example uses Apple silicon. For another target, set `t` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
 
 ```sh
 v=$(curl -fsSL https://api.github.com/repos/anatolykoptev/oxmcp/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
@@ -116,31 +150,11 @@ Platforms:
 
 - **macOS** 26 or later, through the built-in NFS client.
 - **Linux** through FUSE (needs `fusermount3`), or a virtio-fs share for a guest VM.
-- **Windows** through a native [WinFsp](https://winfsp.dev/) mount, built from source ([status](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md)).
+- **Windows** (experimental) through a native [WinFsp](https://winfsp.dev/) mount, built from source ([status](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md)).
 
 ## Quick start
 
-The mount runs in the foreground, so use a second terminal for the commands, or put it in the background with `&` as in the demo.
-
-**Linux:**
-
-```sh
-mkdir -p ~/mcp && oxmcp mount https://developers.openai.com/mcp ~/mcp
-~/mcp/tools/search_openai_docs --query 'Responses API streaming' --limit=1
-fusermount3 -u ~/mcp
-```
-
-**macOS:**
-
-```sh
-mkdir -p ~/mcp && oxmcp mount https://developers.openai.com/mcp ~/mcp
-~/mcp/tools/search_openai_docs --query 'Responses API streaming' --limit=1
-umount ~/mcp
-```
-
-Run `~/mcp/tools/<name> --help` for a tool's arguments.
-
-**Several servers, a token and filters** in one mount:
+For a single server, [try the docs example](#try-it). To use multiple servers, give each one a name in the same mount. Replace the internal URL and token path with your own.
 
 ```sh
 mkdir -p ~/mcp
@@ -150,6 +164,9 @@ oxmcp mount ~/mcp \
 ```
 
 Tools then appear as `~/mcp/docs/tools/...` and `~/mcp/internal/tools/...`. The token file must be a regular file that only you can access, for example mode `0600`.
+
+<details>
+<summary>Start the mount at login on macOS</summary>
 
 **Keep it mounted on macOS** with a LaunchAgent. It restarts the mount after a crash and starts it at login:
 
@@ -178,6 +195,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/run.oxmcp.mount.plist
 
 Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details: [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md), [macOS](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md), [Windows](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
 
+</details>
+
 ## Search a saved result
 
 When a tool saves a large text response, pass the printed file path to `oxmcp result-search`. For example, to find timeout reports in a saved log, set `file` to that path and run
@@ -186,17 +205,22 @@ When a tool saves a large text response, pass the printed file path to `oxmcp re
 oxmcp result-search "$file" upstream timeout
 ```
 
-By default the search returns up to 20 lines containing all search terms, with a count across the entire file. If no line matches, the summary is followed by up to three BM25 passages where supported. These passages may match only part of the query. Files over 32 MiB stream through literal search only. Check the count and truncation flag before treating the displayed lines as complete.
+The search runs locally. By default it returns up to 20 lines containing all search terms, with a count across the entire file. If no line matches, the summary is followed by up to three BM25 passages where supported. These passages may match only part of the query. Files over 32 MiB stream through literal search only. Check the count and truncation flag before treating the displayed lines as complete.
 
 For literal lines only, use `--literal` (20 lines) or set a count with `--limit 5`. In a session, omit both `limit` and `bm25` for automatic selection. Set `"bm25":false` or specify just a limit alongside the terms for literal lines.
 
-The command searches the local file without calling the server again. Literal search finds lines containing all the terms in any order. The exact phrase ranks first, followed by other matches in file order. The summary counts matching lines across the file even when only a few are shown. Long lines show an excerpt. For compact JSON, use a JSON parser to count individual records.
+<details>
+<summary>Ranking, limits and repeated searches</summary>
+
+Literal search finds lines containing all the terms in any order. The exact phrase ranks first, followed by other matches in file order. The summary counts matching lines across the file even when only a few are shown. Long lines show an excerpt. For compact JSON, use a JSON parser to count individual records.
 
 Use `oxmcp result-search --bm25 "$file" upstream timeout` to rank passages when the words may appear on different lines. A passage can match any query word, including a word in its Markdown heading. The command prints the best three passages with their line ranges. Use `--limit` to change the count. This mode accepts UTF-8 files up to 32 MiB, 131072 passages and 64 distinct query words. It scans the snapshot on each request and saves no index. In a session, send `{"bm25":true,"terms":["upstream","timeout"]}` to rank a single request.
 
 For repeated literal searches, run `oxmcp result-search --session "$file"` and send one JSON object per line, for example `{"terms":["upstream","timeout"],"limit":5}`. Read one JSON reply per line. Check `ok` before reading `result` or `error`. The first query scans an in-memory snapshot. A subsequent query with a term of at least three bytes after lowercasing builds a trigram index if it fits the memory limits. After 60 seconds without a complete request, the session drops the index and starts the next search with a scan. It keeps the original snapshot until stdin closes. Restart the session to see file changes. Use the one-shot command for files over 32 MiB.
 
 On macOS, [connect Claude Code or Codex](docs/macos.md#claude-code-and-codex) to one mounted tool or [keep one helper process open](docs/macos.md#repeated-calls-to-one-tool) from your own application.
+
+</details>
 
 ## Load stdio instructions on demand
 
@@ -256,15 +280,7 @@ On macOS, repeat `--share-user USER` or `--share-group GROUP` immediately after 
 
 ## Roadmap
 
-Planned, not in the current release. Each item is an open issue.
-
-- [Mount the healthy servers when one fails to start](https://github.com/anatolykoptev/oxmcp/issues/26)
-- [Start servers on first call and cache the catalog](https://github.com/anatolykoptev/oxmcp/issues/27)
-- [Ranked multi-word search with descriptions and a shorter `--help`](https://github.com/anatolykoptev/oxmcp/issues/28)
-- [Follow `tools/list_changed` without a remount](https://github.com/anatolykoptev/oxmcp/issues/30)
-- [OAuth for remote servers and import of server definitions from client config](https://github.com/anatolykoptev/oxmcp/issues/32)
-
-The [issue list](https://github.com/anatolykoptev/oxmcp/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement) has the rest.
+The [release notes](CHANGELOG.md) cover what shipped. Current proposals include [refreshing the folder on `tools/list_changed`](https://github.com/anatolykoptev/oxmcp/issues/30) and [OAuth for remote servers](https://github.com/anatolykoptev/oxmcp/issues/32). Follow the [open enhancements](https://github.com/anatolykoptev/oxmcp/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement) for updates.
 
 ## Documentation
 
