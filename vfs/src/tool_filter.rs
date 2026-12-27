@@ -5,9 +5,14 @@ pub(crate) struct ToolFilter {
     pub(crate) allow: Vec<String>,
     pub(crate) deny: Vec<String>,
     pub(crate) read_only: bool,
+    pub(crate) policy: bool,
 }
 
 impl ToolFilter {
+    pub(crate) fn pins_definition(&self) -> bool {
+        self.read_only || self.policy
+    }
+
     pub(crate) fn includes(&self, name: &str, descriptor: &Value) -> bool {
         (!self.read_only || is_read_only(descriptor))
             && (self.allow.is_empty() || self.allow.iter().any(|pattern| matches(pattern, name)))

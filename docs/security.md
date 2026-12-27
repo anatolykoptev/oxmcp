@@ -63,11 +63,17 @@ Filters decide which tools are mounted. Resources and skills are unchanged. `--p
 
 `--policy-command PROGRAM` asks a program before each tool call. Put it directly after `mount` in either form. For virtio-fs, put it after `--guest-helper`, `--uid` and `--gid`. It applies to every server on the mount.
 
-For each call the program receives one line of JSON on stdin and no arguments:
+The policy receives a single line of JSON on stdin and no arguments. The example abbreviates the digest.
 
 ```json
-{"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"}}
+{"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","definition_sha256":"…","arguments":{"query":"streaming"}}
 ```
+
+The `definition_sha256` field holds 64 lowercase hexadecimal digits identifying the complete tool definition in the mounted catalog, including its schemas and annotations. Policies that remember approvals should include this value in the approval key along with the server identity, caller, tool and permitted arguments. Ask again if the value changes. Update strict JSON parsers to accept the new field before upgrading.
+
+After the policy allows a call, OxMCP requests the current tool list from that server on the connection it will use. Mounts with `--read-only-tools` also perform this check before every call. Missing, changed or ambiguous definitions block dispatch. Refresh the mount to review a changed definition. The check shares the call timeout and can require several pages. Ordinary mounts without either option keep the background catalog refresh.
+
+A server can still change between listing and execution or behave differently without changing its description. Enforce permissions on the server too.
 
 On a macOS mount with sharing enabled, the event also includes `uid` (the caller’s numeric UID) and `user` (the local account name, when available). A policy can use these fields to grant different tools to different users.
 

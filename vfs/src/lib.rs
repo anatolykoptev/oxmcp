@@ -485,7 +485,6 @@ pub struct Vfs {
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
-    #[cfg(target_os = "macos")]
     pinned_servers: Vec<bool>,
     next: AtomicU64,
     mounted: SystemTime,
@@ -540,7 +539,7 @@ impl Vfs {
         Self::connect_inner(servers, options, Some(limits), stop, mode, true).await
     }
 
-    /// A shared group binds its advertised read-only definitions to every new connection.
+    /// A shared group verifies the advertised read-only definition before each call.
     #[cfg(target_os = "macos")]
     pub async fn connect_shared(
         servers: Vec<Server>,
@@ -554,7 +553,7 @@ impl Vfs {
     }
 
     async fn connect_inner(
-        servers: Vec<Server>,
+        mut servers: Vec<Server>,
         options: MountOptions,
         limits: Option<OpenLimits>,
         stop: impl Future<Output = ()>,
@@ -583,9 +582,11 @@ impl Vfs {
             .iter()
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
-        #[cfg(target_os = "macos")]
-        let pinned_servers = servers.iter().map(Server::pins_tools).collect();
         let policy = session::command_policy(&servers);
+        let pinned_servers = servers
+            .iter_mut()
+            .map(|server| server.configure_pinning(policy.is_some()))
+            .collect();
         let tools = options.tools.clone();
         let early = early && options.retry_failed;
         let Some(session::Mounted {
@@ -630,7 +631,6 @@ impl Vfs {
             handles: Mutex::default(),
             open_budget,
             policy,
-            #[cfg(target_os = "macos")]
             pinned_servers,
             next: AtomicU64::new(1),
             mounted,
@@ -1140,37 +1140,39 @@ impl Vfs {
         // The policy decides before the server is started, and a closed handle ends the wait for
         // a start without cancelling it: the start is shared with every other caller.
         let acquired = async {
+            if self.policy.is_none() && !self.pinned_servers[node.server] {
+                return self.lease(node.server).await;
+            }
+            let digest = node
+                .entry
+                .attrs
+                .get(tree::TOOL_DEFINITION)
+                .ok_or_else(|| "missing pinned tool definition".to_owned())?;
+            let expected = std::str::from_utf8(digest).map_err(|error| error.to_string())?;
             if let Some(policy) = &self.policy
                 && let Err(reason) = policy
-                    .check(node.server, &tool.name, &arguments, caller.as_ref())
+                    .check(
+                        node.server,
+                        &tool.name,
+                        expected,
+                        &arguments,
+                        caller.as_ref(),
+                    )
                     .await
             {
                 return Err(format!("denied by policy: {reason}"));
             }
             let (lease, budget) = self.lease(node.server).await?;
-            #[cfg(target_os = "macos")]
-            if self.pinned_servers[node.server] {
-                let started = tokio::time::Instant::now();
-                tokio::time::timeout(
-                    budget,
-                    lease.verify_member(
-                        &tool.name,
-                        node.entry
-                            .attrs
-                            .get(tree::GROUP_DEFINITION)
-                            .map(Vec::as_slice),
-                    ),
-                )
+            let started = tokio::time::Instant::now();
+            tokio::time::timeout(budget, lease.verify_definition(&tool.name, expected))
                 .await
-                .map_err(|_| "timed out checking shared tool definitions".to_owned())?
+                .map_err(|_| "timed out checking tool definition".to_owned())?
                 .map_err(|error| error.to_string())?;
-                let left = budget
-                    .checked_sub(started.elapsed())
-                    .filter(|left| !left.is_zero())
-                    .ok_or_else(|| "timed out checking shared tool definitions".to_owned())?;
-                return Ok((lease, left));
-            }
-            Ok((lease, budget))
+            let left = budget
+                .checked_sub(started.elapsed())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| "timed out checking tool definition".to_owned())?;
+            Ok((lease, left))
         };
         let acquired = tokio::select! {
             biased;
@@ -3943,7 +3945,6 @@ mod tests {
             handles: Mutex::default(),
             open_budget: None,
             policy: None,
-            #[cfg(target_os = "macos")]
             pinned_servers: Vec::new(),
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),

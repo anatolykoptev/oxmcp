@@ -24,6 +24,7 @@ struct ToolCall<'a> {
     event: &'static str,
     server: Option<&'a str>,
     tool: &'a str,
+    definition_sha256: &'a str,
     arguments: &'a Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     uid: Option<u32>,
@@ -60,6 +61,7 @@ impl CommandPolicy {
         &self,
         server: usize,
         tool: &str,
+        definition_sha256: &str,
         arguments: &Map<String, Value>,
         caller: Option<&crate::share::Caller>,
     ) -> Result<(), String> {
@@ -68,6 +70,7 @@ impl CommandPolicy {
             event: "tools/call",
             server: self.server_names[server].as_deref(),
             tool,
+            definition_sha256,
             arguments,
             uid: caller.map(|caller| caller.uid),
             user: caller.and_then(|caller| caller.user.as_deref()),
@@ -150,7 +153,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = policy(dir.path().join("missing"));
         let error = missing
-            .check(0, "test", &Map::new(), None)
+            .check(0, "test", "digest", &Map::new(), None)
             .await
             .unwrap_err();
         assert!(error.contains("policy command failed"), "{error}");
@@ -163,14 +166,14 @@ mod tests {
         let mut arguments = Map::new();
         arguments.insert("data".into(), Value::String("x".repeat(1024 * 1024)));
         let error = partial
-            .check(0, "test", &arguments, None)
+            .check(0, "test", "digest", &arguments, None)
             .await
             .unwrap_err();
         assert!(error.contains("writing stdin"), "{error}");
 
         arguments.insert("data".into(), Value::String("x".repeat(MAX_TOOL_INPUT)));
         let error = partial
-            .check(0, "test", &arguments, None)
+            .check(0, "test", "digest", &arguments, None)
             .await
             .unwrap_err();
         assert!(error.contains("exceeds the tool argument limit"), "{error}");
@@ -189,10 +192,15 @@ mod tests {
             Arc::default(),
             vec![None],
         );
-        let error = short.check(0, "test", &Map::new(), None).await.unwrap_err();
+        let error = short
+            .check(0, "test", "digest", &Map::new(), None)
+            .await
+            .unwrap_err();
         assert_eq!(error, "policy command timed out");
 
         let long = CommandPolicy::new(program, Duration::from_secs(20), Arc::default(), vec![None]);
-        long.check(0, "test", &Map::new(), None).await.unwrap();
+        long.check(0, "test", "digest", &Map::new(), None)
+            .await
+            .unwrap();
     }
 }

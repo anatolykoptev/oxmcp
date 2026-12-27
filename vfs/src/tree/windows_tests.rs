@@ -47,10 +47,14 @@ fn windows_case_escaping_reserved_names_and_full_paths() {
     for name in [
         "AAA", "AaA", "aaa", "nul.txt", "COM¹", "CONOUT$", "log.. ", "~:%", "Café", "page.exe",
     ] {
-        paths.add_tool(name, &schema, &form, false).unwrap();
+        paths
+            .add_tool(name, &schema, &form, &ToolFilter::default())
+            .unwrap();
     }
     let long = "x".repeat(900);
-    paths.add_tool(&long, &schema, &form, false).unwrap();
+    paths
+        .add_tool(&long, &schema, &form, &ToolFilter::default())
+        .unwrap();
     let uri = format!("repo://host/alpha/{}/tail", "deep/".repeat(80));
     add_resource(&mut paths, &uri, Entry::resource(&uri, &Value::Null)).unwrap();
     let mut tree = Tree::build(paths).unwrap();
@@ -111,7 +115,8 @@ fn named_windows_mount_indexes_merged_aliases_and_scoped_published_paths() {
     );
     let schema = json!({"inputSchema": {"type": "object", "properties": {"flag": {"type":"boolean"}}}, "description":"Find cases"});
     for path in &mut paths {
-        path.add_tool("lookup", &schema, &form, false).unwrap();
+        path.add_tool("lookup", &schema, &form, &ToolFilter::default())
+            .unwrap();
     }
     let built: Vec<_> = names
         .into_iter()

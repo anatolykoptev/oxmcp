@@ -496,7 +496,7 @@ impl Server {
         );
         ensure!(self.name.is_some(), "owner requires named servers");
         ensure!(
-            self.pins_tools(),
+            self.tool_filter.read_only,
             "owner requires --read-only-tools on every server"
         );
         ensure!(
@@ -506,9 +506,9 @@ impl Server {
         Ok(())
     }
 
-    // Both file-backed groups and shared groups admit only filtered read-only tools.
-    pub(crate) fn pins_tools(&self) -> bool {
-        cfg!(target_os = "macos") && self.tool_filter.read_only
+    pub(crate) fn configure_pinning(&mut self, policy: bool) -> bool {
+        self.tool_filter.policy = policy;
+        self.tool_filter.pins_definition()
     }
 
     /// How long this server may sit unused before it is stopped. Only a stdio server the mount
@@ -1123,7 +1123,7 @@ impl Connector {
             ledger,
             mcp::TransportOptions {
                 idle_stop: self.server.idle_timeout().is_some(),
-                pin_session: self.server.pins_tools(),
+                pin_session: self.server.tool_filter.pins_definition(),
             },
         )
         .await
@@ -1368,8 +1368,6 @@ pub(crate) struct Live {
     ledger: Option<Arc<credential::Ledger>>,
     catalog: watch::Sender<CatalogState>,
     background: std::sync::Mutex<Background>,
-    #[cfg(target_os = "macos")]
-    members: tokio::sync::OnceCell<std::collections::HashMap<String, [u8; 32]>>,
 }
 
 impl Live {
@@ -1394,47 +1392,33 @@ impl Live {
             revalidation,
             ledger,
             catalog: watch::Sender::new(CatalogState::Unchecked),
-            #[cfg(target_os = "macos")]
-            members: tokio::sync::OnceCell::new(),
         })
     }
 
-    // A background cache refresh can happen after a call. A read-only group must instead
-    // validate its pinned definitions before dispatch, on the very same leased link.
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn verify_member(&self, name: &str, definition: Option<&[u8]>) -> Result<()> {
-        let expected = definition.context("missing shared tool definition")?;
-        let members = self
-            .members
-            .get_or_try_init(|| async {
-                let source = mcp::Source::live(self.client.clone())?;
-                let entries = mcp::list(
-                    &source,
-                    "tools/list",
-                    "tools",
-                    None,
-                    &crate::catalog_budget::CatalogBudget::default(),
-                )
-                .await?;
-                let mut definitions = std::collections::HashMap::new();
-                for entry in entries {
-                    let name = entry["name"].as_str().context("missing tool name")?;
-                    ensure!(
-                        definitions
-                            .insert(name.to_owned(), tree::tool_definition(&entry)?)
-                            .is_none(),
-                        "duplicate tool in shared catalog"
-                    );
-                }
-                Ok::<_, anyhow::Error>(definitions)
-            })
-            .await?;
-        // Membership was admitted only with explicit, non-destructive read-only hints.
-        // The digest includes the full schema and annotations, including absent fields.
-        ensure!(
-            members.get(name).map(<[u8; 32]>::as_slice) == Some(expected),
-            "read-only tool definition changed. Refresh the mount or group catalog."
-        );
+    // Check the specific tool on the leased connection after policy approval. A server
+    // can change a definition without reconnecting or sending a list change notification.
+    pub(crate) async fn verify_definition(&self, name: &str, expected: &str) -> Result<()> {
+        let source = mcp::Source::live(self.client.clone())?;
+        let entries = mcp::list(
+            &source,
+            "tools/list",
+            "tools",
+            None,
+            &crate::catalog_budget::CatalogBudget::default(),
+        )
+        .await?;
+        let mut found = false;
+        for entry in entries {
+            if entry["name"].as_str().context("missing tool name")? == name {
+                ensure!(!found, "duplicate tool in live catalog");
+                ensure!(
+                    tree::tool_definition(&entry)? == expected,
+                    "tool definition changed. Refresh the mount or group catalog."
+                );
+                found = true;
+            }
+        }
+        ensure!(found, "tool missing. Refresh the mount or group catalog.");
         Ok(())
     }
 

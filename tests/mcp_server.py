@@ -249,6 +249,10 @@ def dispatch(method, params):
                 for name in names
             ],
         }
+        if "--changed-input" in sys.argv and Path(flag_value("--changed-input")).exists():
+            for tool in result["tools"]:
+                if tool["name"] == "lookup":
+                    tool["inputSchema"] = {**SCHEMA, "required": ["foo"]}
         if "--route-options" in sys.argv and params.get("cursor"):
             for i in range(9):
                 result["tools"].append({

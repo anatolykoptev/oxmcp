@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::catalog_budget::{CatalogBudget, Charged, Scoped};
+use crate::tool_filter::ToolFilter;
 use crate::{NamingPolicy, ScriptMode, ToolForm};
 
 pub(crate) const ROOT: u64 = 1;
@@ -50,14 +51,13 @@ pub(crate) struct Tool {
     pub(crate) executable: Executable,
 }
 
-// Only tools from read-only mounts or groups carry this internal attribute. Keeping it out of Tool preserves
-// the size of every catalog entry, including unrelated resources and directories.
-#[cfg(target_os = "macos")]
-pub(crate) const GROUP_DEFINITION: &str = "oxmcp.group-definition";
+pub(crate) const TOOL_DEFINITION: &str = "user.mcp.definition_sha256";
 
-#[cfg(target_os = "macos")]
-pub(crate) fn tool_definition(descriptor: &Value) -> Result<[u8; 32]> {
-    Ok(Sha256::digest(serde_json::to_vec(descriptor)?).into())
+pub(crate) fn tool_definition(descriptor: &Value) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(descriptor)?)
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -599,7 +599,7 @@ impl Paths {
         desc: &Value,
         tools: &ToolForm,
         command: &str,
-        read_only_filter: bool,
+        filter: &ToolFilter,
     ) -> Result<Entry> {
         let (executable, mime): (_, &[u8]) = match tools {
             ToolForm::Bash {
@@ -624,7 +624,7 @@ impl Paths {
                         self.mode != ScriptMode::Bash,
                         name,
                         desc,
-                        read_only_filter,
+                        filter.read_only,
                     )),
                     b"text/x-shellscript",
                 )
@@ -638,9 +638,8 @@ impl Paths {
             }
         };
         let mut attrs = BTreeMap::from([(NAME, name.as_bytes().to_vec()), (MIME, mime.to_vec())]);
-        #[cfg(target_os = "macos")]
-        if read_only_filter {
-            attrs.insert(GROUP_DEFINITION, tool_definition(desc)?.to_vec());
+        if filter.pins_definition() {
+            attrs.insert(TOOL_DEFINITION, tool_definition(desc)?.into_bytes());
         }
         if self.naming == NamingPolicy::Posix {
             attrs.insert(
@@ -670,7 +669,7 @@ impl Paths {
         name: &str,
         desc: &Value,
         tools: &ToolForm,
-        read_only_filter: bool,
+        filter: &ToolFilter,
     ) -> Result<()> {
         let command = match self.naming {
             NamingPolicy::Posix => component(name),
@@ -679,7 +678,7 @@ impl Paths {
                 windows_names::MAX_PATH - self.windows_prefix - "tools/".len(),
             ),
         };
-        let entry = self.tool_entry(name, desc, tools, &command, read_only_filter)?;
+        let entry = self.tool_entry(name, desc, tools, &command, filter)?;
         self.insert(vec!["tools".into(), command], entry)
     }
 
@@ -1750,8 +1749,14 @@ mod tests {
             ),
             ..Paths::default()
         };
-        assert!(short.tool_entry(name, &desc, &form, name, false).is_err());
-        let entry = paths.tool_entry(name, &desc, &form, name, false).unwrap();
+        assert!(
+            short
+                .tool_entry(name, &desc, &form, name, &ToolFilter::default())
+                .is_err()
+        );
+        let entry = paths
+            .tool_entry(name, &desc, &form, name, &ToolFilter::default())
+            .unwrap();
         let Kind::Tool(tool) = &entry.kind else {
             unreachable!()
         };
@@ -1798,11 +1803,20 @@ mod tests {
                 mode,
                 ..Paths::default()
             }
-            .tool_entry("lookup", &desc, &form, "lookup", true)
+            .tool_entry(
+                "lookup",
+                &desc,
+                &form,
+                "lookup",
+                &ToolFilter {
+                    read_only: true,
+                    ..ToolFilter::default()
+                },
+            )
             .unwrap();
             assert_eq!(
-                entry.attrs[GROUP_DEFINITION],
-                tool_definition(&desc).unwrap()
+                entry.attrs[TOOL_DEFINITION],
+                tool_definition(&desc).unwrap().as_bytes()
             );
             let Kind::Tool(tool) = &entry.kind else {
                 unreachable!()
@@ -1960,7 +1974,9 @@ mod tests {
         let form = ToolForm::bash("oxmcp-tool");
         let desc = json!({"inputSchema": {"type": "object"}, "description": "a tool"});
         for tool in tools {
-            paths.add_tool(tool, &desc, &form, false).unwrap();
+            paths
+                .add_tool(tool, &desc, &form, &ToolFilter::default())
+                .unwrap();
         }
         for uri in uris {
             add_resource(paths, uri, Entry::resource(uri, &json!({}))).unwrap();

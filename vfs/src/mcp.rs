@@ -1417,7 +1417,7 @@ pub(crate) async fn catalog(
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
         if tool_filter.includes(name, &desc) {
-            paths.add_tool(name, &desc, form, tool_filter.read_only)?;
+            paths.add_tool(name, &desc, form, tool_filter)?;
         }
     }
     Tree::build(paths)
@@ -2511,7 +2511,11 @@ mod tests {
                 args.push("--read-only-tools".into());
             }
             args.push("--".into());
-            args.extend(server_command("--writable-lookup"));
+            args.extend(server_command(if policy {
+                "--changed-input"
+            } else {
+                "--writable-lookup"
+            }));
             args.extend([
                 marker.clone().into(),
                 "--call-log".into(),
@@ -2607,11 +2611,16 @@ if mode >= 3:
         assert_eq!(allowed.status, ToolStatus::Json);
         let input: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("input")).unwrap()).unwrap();
+        let digest = vfs
+            .getxattr(&view, ino, "user.mcp.definition_sha256".as_ref())
+            .unwrap();
+        assert_eq!(digest.len(), 64);
         assert_eq!(
             input,
             json!({
                 "version": 1, "event": "tools/call", "server": "fixture",
-                "tool": "do_stuff", "arguments": {"foo": 1}
+                "tool": "do_stuff", "arguments": {"foo": 1},
+                "definition_sha256": std::str::from_utf8(&digest).unwrap()
             })
         );
         let denied = vfs.invoke(&view, ino, fh, arguments(2)).await.unwrap();
@@ -2794,6 +2803,7 @@ if mode >= 3:
                 allow: allow.iter().map(|pattern| (*pattern).to_owned()).collect(),
                 deny: deny.iter().map(|pattern| (*pattern).to_owned()).collect(),
                 read_only,
+                ..ToolFilter::default()
             };
             let tree = catalog(
                 &Source::live(service.peer().clone()).unwrap(),
