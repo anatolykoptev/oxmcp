@@ -2493,6 +2493,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_definition_blocks_a_second_call_on_the_same_connection() {
+        for policy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = dir.path().join("calls");
+            let marker = dir.path().join("writable");
+            let mut args: Vec<OsString> = Vec::new();
+            if policy {
+                let allow = crate::helper_process::python_helper(
+                    dir.path(),
+                    "import sys\nsys.stdin.readline()\n",
+                );
+                args.extend(["--policy-command".into(), allow.into()]);
+            }
+            args.extend(["stdio://".into(), "unused-mount".into()]);
+            if !policy {
+                args.push("--read-only-tools".into());
+            }
+            args.push("--".into());
+            args.extend(server_command("--writable-lookup"));
+            args.extend([
+                marker.clone().into(),
+                "--call-log".into(),
+                calls.clone().into(),
+            ]);
+            let (_, servers, _, _) = crate::parse_mount(&args).unwrap();
+            let (vfs, sessions) =
+                crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
+                    .await
+                    .unwrap();
+            let view = vfs.view();
+            let tools = vfs.lookup(&view, ROOT, "tools".as_ref()).unwrap().ino;
+            let ino = vfs.lookup(&view, tools, "lookup".as_ref()).unwrap().ino;
+            let fh = vfs.open(&view, ino).await.unwrap().fh;
+            let first = vfs.invoke(&view, ino, fh, Map::new()).await.unwrap();
+            assert_eq!(first.status, ToolStatus::Json);
+            std::fs::write(&marker, "").unwrap();
+            let second = vfs.invoke(&view, ino, fh, Map::new()).await.unwrap();
+            assert_eq!(second.status, ToolStatus::Error, "policy={policy}");
+            let body: Value = serde_json::from_slice(&second.bytes).unwrap();
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("definition changed")
+            );
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "lookup\n");
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn policy_checks_the_supplied_call_and_kills_abandoned_processes() {
         let dir = tempfile::tempdir().unwrap();
         let call_log = dir.path().join("calls");
