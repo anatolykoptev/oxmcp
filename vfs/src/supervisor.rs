@@ -1015,6 +1015,7 @@ mod tests {
     enum Step {
         Serve(Duration, Arc<FakeLink>),
         Fail(Duration, String),
+        Panic,
     }
 
     type Connect =
@@ -1032,6 +1033,7 @@ mod tests {
             let (delay, outcome) = match step {
                 Step::Serve(delay, link) => (delay, Ok(link)),
                 Step::Fail(delay, detail) => (delay, Err(StartFailure::new(detail))),
+                Step::Panic => return Box::pin(async { panic!("simulated connector failure") }),
             };
             Box::pin(async move {
                 if !delay.is_zero() {
@@ -1139,6 +1141,31 @@ mod tests {
         let snapshot = supervisor.snapshot();
         assert_eq!(snapshot.phase, Phase::Running);
         assert_eq!(snapshot.failure, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connector_panic_releases_all_waiters_and_allows_a_fresh_start() {
+        let link = FakeLink::new();
+        let (calls, connect) = scripted_connect(vec![
+            Step::Panic,
+            Step::Serve(Duration::ZERO, Arc::clone(&link)),
+        ]);
+        let supervisor = Supervisor::new(connect, Ok(None), None);
+        let waiters = async { tokio::join!(supervisor.lease(), supervisor.lease()) };
+        let (first, second) = tokio::time::timeout(Duration::from_secs(1), waiters)
+            .await
+            .expect("a panicking connector left callers waiting");
+        for result in [first, second] {
+            assert_eq!(
+                result.err().expect("connect must fail").to_string(),
+                "server not running: connector panicked"
+            );
+        }
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let lease = supervisor.lease().await.unwrap();
+        assert!(Arc::ptr_eq(&lease.link, &link));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(start_paused = true)]
