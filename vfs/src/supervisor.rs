@@ -4,9 +4,11 @@
 
 use std::fmt;
 use std::ops::{Add, Deref};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -757,7 +759,11 @@ impl<L: Link> Supervisor<L> {
             let outcome = tokio::select! {
                 // A ready link must reach stop even when cancellation is also ready.
                 biased;
-                outcome = async { connect().await } => Some(outcome),
+                // The detached task owns completion. A connector panic must still wake every waiter.
+                outcome = AssertUnwindSafe(async { connect().await }).catch_unwind() => Some(match outcome {
+                    Ok(result) => result,
+                    Err(_) => Err(StartFailure::new("connector panicked".to_string())),
+                }),
                 () = attempt.cancel.cancelled() => None,
             };
             let mut state = this.state.lock().unwrap();
@@ -963,8 +969,6 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    use futures::FutureExt;
 
     use super::*;
 
