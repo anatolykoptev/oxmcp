@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "fuser",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-ioctl"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-tool"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "oxmcp-ioctl",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-vfs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-virtiofs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "fuse-backend-rs",
