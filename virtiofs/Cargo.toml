@@ -8,6 +8,9 @@ license.workspace = true
 publish = false
 description = "Serve MCP filesystems to Linux guests over vhost-user virtio-fs"
 
+[lints]
+workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 fuse-backend-rs = { version = "0.14", default-features = false, features = ["fusedev", "virtiofs"] }

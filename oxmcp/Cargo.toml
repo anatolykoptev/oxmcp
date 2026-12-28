@@ -10,6 +10,9 @@ categories.workspace = true
 readme = "../README.md"
 description = "Mount MCP servers as a folder on Linux, macOS and Windows"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "oxmcp"
 path = "src/main.rs"
