@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{self, Write};
 
@@ -524,6 +525,8 @@ fn render(
     line(out, 2, &format!("{}{marker}", visible(name)))?;
     out.write_str("\nDESCRIPTION\n")?;
     line(out, 2, description)?;
+    let digest = crate::tree::tool_definition(desc).map_err(|_| fmt::Error)?;
+    writeln!(out, "\nDEFINITION SHA-256\n  {digest}")?;
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
     if default_empty {
         writeln!(out, "  {command} [--pretty]")?;

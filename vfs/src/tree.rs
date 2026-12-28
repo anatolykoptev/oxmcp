@@ -638,9 +638,7 @@ impl Paths {
             }
         };
         let mut attrs = BTreeMap::from([(NAME, name.as_bytes().to_vec()), (MIME, mime.to_vec())]);
-        if filter.pins_definition() {
-            attrs.insert(TOOL_DEFINITION, tool_definition(desc)?.into_bytes());
-        }
+        attrs.insert(TOOL_DEFINITION, tool_definition(desc)?.into_bytes());
         if self.naming == NamingPolicy::Posix {
             attrs.insert(
                 "user.mcp.input_schema",

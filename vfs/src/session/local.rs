@@ -1,7 +1,7 @@
 //! A local, tools-only HTTP endpoint uses the same stdio leases and catalog store as a mount.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -29,10 +29,9 @@ struct Catalog {
     published: Option<Arc<Value>>,
     // A live probe is not publication. Only tools/list commits this recording.
     pending: Option<Arc<mcp::Recording>>,
-    verified: Weak<Live>,
 }
 
-/// A stateless tool catalog. The first call after idle checks the catalog on the new link.
+/// A stateless tool catalog. Each call checks the published definition on its leased link.
 pub struct LocalServer {
     supervisor: Arc<Supervisor<Live>>,
     dir: PathBuf,
@@ -54,11 +53,13 @@ async fn tools(source: &mcp::Source) -> Result<Value> {
     Ok(json!({"tools": tools}))
 }
 
-fn definition<'a>(catalog: &'a Value, name: &str) -> Option<&'a Value> {
-    catalog["tools"]
-        .as_array()?
-        .iter()
-        .find(|tool| tool["name"] == name)
+fn definition<'a>(catalog: &'a Value, name: &str) -> Result<Option<&'a Value>> {
+    mcp::selected_tool(
+        catalog["tools"]
+            .as_array()
+            .context("invalid tool catalog")?,
+        name,
+    )
 }
 
 impl LocalServer {
@@ -99,7 +100,6 @@ impl LocalServer {
                 published: Some(tools.clone()),
                 tools,
                 pending: None,
-                verified: Weak::new(),
             });
         }
         let connector = Arc::new(Connector {
@@ -156,7 +156,6 @@ impl LocalServer {
             tools,
             published,
             pending,
-            verified: link.weak_link(),
         })
     }
 
@@ -199,34 +198,24 @@ impl LocalServer {
         };
         // A cached publication authorizes direct calls. An empty cache or initialize
         // alone never authorizes dispatch, including after a listener restart.
-        if self
+        let Some(published) = self
             .catalog
             .lock()
             .await
             .as_ref()
-            .is_none_or(|old| old.published.is_none())
-        {
+            .and_then(|old| old.published.clone())
+        else {
             return Ok(Err(
                 json!({"code":-32602,"message":"Request tools/list before calling tools."}),
             ));
-        }
+        };
         let link = self.supervisor.lease().await?;
         {
             let mut catalog = self.catalog.lock().await;
-            if !catalog
-                .as_ref()
-                .is_some_and(|c| c.verified.ptr_eq(&link.weak_link()))
-            {
-                let fresh = self.refresh(&link, catalog.as_ref()).await?;
-                *catalog = Some(fresh);
-            }
-            let current = catalog.as_ref().context("missing local catalog")?;
-            let published = current
-                .published
-                .as_ref()
-                .context("missing published catalog")?;
-            let tool = definition(&current.tools, name);
-            if !Arc::ptr_eq(published, &current.tools) && definition(published, name) != tool {
+            let fresh = self.refresh(&link, catalog.as_ref()).await?;
+            let current = catalog.insert(fresh);
+            let tool = definition(&current.tools, name)?;
+            if !Arc::ptr_eq(&published, &current.tools) && definition(&published, name)? != tool {
                 return Ok(Err(
                     json!({"code":-32602,"message":"Tool definition changed. Refresh tools/list."}),
                 ));

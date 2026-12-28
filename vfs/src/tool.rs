@@ -318,9 +318,7 @@ fn script_with_limits(
     let hints = cfg!(target_os = "macos").then(|| {
         let (options, fallback) = option_hints(options);
         ScriptHints {
-            read_only: read_only_filter
-                && crate::tool_filter::is_read_only(desc)
-                && !matches!(desc["annotations"].get("destructiveHint"), Some(value) if value != false),
+            read_only: read_only_filter && crate::tool_filter::is_read_only(desc),
             default_stdin: if default_empty {
                 "--stdin-or-empty"
             } else {

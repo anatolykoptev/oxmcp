@@ -49,7 +49,7 @@ Put filters after the mountpoint in the single-server form, before `--` for stdi
 
 - Repeat `--allow-tool PATTERN` to mount only tools that match at least one allow pattern.
 - Repeat `--deny-tool PATTERN` to hide tools that match any deny pattern. Deny wins over allow. A deny pattern that matches no tool prints one line at startup, so a typo is visible. `--exclude-tool` is a deprecated alias of `--deny-tool` (see the [README](../README.md#mount-options)).
-- Use `--read-only-tools` once per server to mount only tools whose `annotations.readOnlyHint` is `true`. The server sets this hint, and OxMCP does not verify it. A server you do not trust can mark a write tool as read-only.
+- Use `--read-only-tools` once per server. OxMCP requires `annotations.readOnlyHint` to be `true` and `destructiveHint` to be absent or `false`. Only trust these hints from a server you trust. The server still controls what the tool does.
 
 Patterns match the full MCP tool name before filename escaping. `*` matches any number of characters, including zero. `?` matches one Unicode scalar. All other characters are literal. Matching is case-sensitive, with no escaping or character classes. Quote patterns so the shell passes them as written.
 
@@ -69,11 +69,13 @@ The policy receives a single line of JSON on stdin and no arguments. The example
 {"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","definition_sha256":"…","arguments":{"query":"streaming"}}
 ```
 
-The `definition_sha256` field holds 64 lowercase hexadecimal digits identifying the complete tool definition in the mounted catalog, including its schemas and annotations. Policies that remember approvals should include this value in the approval key along with the server identity, caller, tool and permitted arguments. Ask again if the value changes. Update strict JSON parsers to accept the new field before upgrading.
+The `definition_sha256` field identifies the mounted tool definition, including its schemas, description and annotations. It contains 64 lowercase hexadecimal digits. Update strict JSON parsers to accept this field before upgrading. A tool’s detailed `--help` shows the same fingerprint. On Linux it is also available as `user.mcp.definition_sha256`.
 
-After the policy allows a call, OxMCP requests the current tool list from that server on the connection it will use. Mounts with `--read-only-tools` also perform this check before every call. Missing, changed or ambiguous definitions block dispatch. Refresh the mount to review a changed definition. The check shares the call timeout and can require several pages. Ordinary mounts without either option keep the background catalog refresh.
+If your policy remembers approvals, key each decision by the trusted mount and account, server, caller, tool, permitted arguments and fingerprint. Require fresh approval for a new fingerprint. Give each trust context its own policy configuration or separate approval store. The event alone cannot identify an account. The `server` field is a local name and is `null` on an unnamed mount. OxMCP runs the policy on every call and keeps no approval store of its own.
 
-A server can still change between listing and execution or behave differently without changing its description. Enforce permissions on the server too.
+Every mounted invocation checks the selected definition after any policy approval, on the session used for dispatch. OxMCP reads all pages of `tools/list` within the call timeout. An unavailable list, missing tool, duplicate name or changed definition blocks the call. No change notification is required. A changed definition requires reviewing a refreshed mount or group. For an expired HTTP session, the next invocation obtains a new session and verifies the definition again.
+
+The fingerprint identifies the definition as parsed by the client. It does not authenticate the server or guarantee its behavior. A server can change between listing and execution or behave differently under the same definition. Enforce access controls on the server as well.
 
 On a macOS mount with sharing enabled, the event also includes `uid` (the caller’s numeric UID) and `user` (the local account name, when available). A policy can use these fields to grant different tools to different users.
 

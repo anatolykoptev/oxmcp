@@ -508,7 +508,6 @@ pub(crate) struct Connected {
 #[derive(Default)]
 pub(crate) struct TransportOptions {
     pub(crate) idle_stop: bool,
-    pub(crate) pin_session: bool,
 }
 
 /// Connect to a URI or an explicitly supplied local stdio command.
@@ -578,15 +577,10 @@ pub(crate) async fn connect(
         }
         None => None,
     };
-    // A POST the server refused with 404 was never dispatched, so rmcp sends it again after a new
-    // `initialize`: a restarted stateful server is reached again. A POST whose response was lost
-    // (stream broke after dispatch) is failed, never replayed: a side-effecting tool call must not
-    // run twice. vfs/tests/session_recovery.rs proves both.
-    // Pinned definitions belong to one session. Do not let the SDK replay a POST
-    // under a new identity. The next lease reconnects and rechecks the catalog.
-    config.reinit_on_expired_session = !options.pin_session;
+    // A tool verified on this session must never be replayed on a new one.
+    config.reinit_on_expired_session = false;
     let mut client = crate::http::BoundedHttpClient::new(token_source)?.with_ledger(ledger);
-    let expired = options.pin_session.then(|| client.track_expiry());
+    let expired = Some(client.track_expiry());
     let refused = client.refusal();
     let transport = StreamableHttpClientTransport::with_client(client, config);
     // The HTTP worker switches to legacy stream and session handling even when
@@ -1370,6 +1364,17 @@ async fn read_skill_tree(
         }
     }
     Ok(())
+}
+
+pub(crate) fn selected_tool<'a>(entries: &'a [Value], name: &str) -> Result<Option<&'a Value>> {
+    let mut found = None;
+    for entry in entries {
+        if entry["name"].as_str().context("missing tool name")? == name {
+            ensure!(found.is_none(), "duplicate tool in live catalog");
+            found = Some(entry);
+        }
+    }
+    Ok(found)
 }
 
 /// Snapshot enumerable names and optionally include concrete URIs from resource templates.
@@ -2494,7 +2499,12 @@ mod tests {
 
     #[tokio::test]
     async fn changed_definition_blocks_a_second_call_on_the_same_connection() {
-        for policy in [false, true] {
+        for (policy, read_only, change) in [
+            (false, false, "--changed-input"),
+            (false, true, "--writable-lookup"),
+            (true, false, "--changed-input"),
+            (true, false, "--changed-description"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let calls = dir.path().join("calls");
             let marker = dir.path().join("writable");
@@ -2507,15 +2517,11 @@ mod tests {
                 args.extend(["--policy-command".into(), allow.into()]);
             }
             args.extend(["stdio://".into(), "unused-mount".into()]);
-            if !policy {
+            if read_only {
                 args.push("--read-only-tools".into());
             }
             args.push("--".into());
-            args.extend(server_command(if policy {
-                "--changed-input"
-            } else {
-                "--writable-lookup"
-            }));
+            args.extend(server_command(change));
             args.extend([
                 marker.clone().into(),
                 "--call-log".into(),
@@ -2534,7 +2540,11 @@ mod tests {
             assert_eq!(first.status, ToolStatus::Json);
             std::fs::write(&marker, "").unwrap();
             let second = vfs.invoke(&view, ino, fh, Map::new()).await.unwrap();
-            assert_eq!(second.status, ToolStatus::Error, "policy={policy}");
+            assert_eq!(
+                second.status,
+                ToolStatus::Error,
+                "policy={policy} read_only={read_only}"
+            );
             let body: Value = serde_json::from_slice(&second.bytes).unwrap();
             assert!(
                 body["error"]["message"]
@@ -2543,6 +2553,13 @@ mod tests {
                     .contains("definition changed")
             );
             assert_eq!(std::fs::read_to_string(&calls).unwrap(), "lookup\n");
+            let status = String::from_utf8(vfs.status_bytes()).unwrap();
+            let reason = if change == "--changed-description" {
+                "lookup: tool definition changed (description)."
+            } else {
+                "lookup: tool definition changed."
+            };
+            assert!(status.contains(reason), "{status}");
             sessions.shutdown().await.unwrap();
         }
     }

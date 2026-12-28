@@ -506,11 +506,6 @@ impl Server {
         Ok(())
     }
 
-    pub(crate) fn configure_pinning(&mut self, policy: bool) -> bool {
-        self.tool_filter.policy = policy;
-        self.tool_filter.pins_definition()
-    }
-
     /// How long this server may sit unused before it is stopped. Only a stdio server the mount
     /// started itself has one.
     fn idle_timeout(&self) -> Option<Duration> {
@@ -1123,7 +1118,6 @@ impl Connector {
             ledger,
             mcp::TransportOptions {
                 idle_stop: self.server.idle_timeout().is_some(),
-                pin_session: self.server.tool_filter.pins_definition(),
             },
         )
         .await
@@ -1367,6 +1361,7 @@ pub(crate) struct Live {
     // What this session's requests carried and were answered with, which binds a revalidation.
     ledger: Option<Arc<credential::Ledger>>,
     catalog: watch::Sender<CatalogState>,
+    definition_change: std::sync::Mutex<Option<String>>,
     background: std::sync::Mutex<Background>,
 }
 
@@ -1392,12 +1387,18 @@ impl Live {
             revalidation,
             ledger,
             catalog: watch::Sender::new(CatalogState::Unchecked),
+            definition_change: std::sync::Mutex::new(None),
         })
     }
 
     // Check the specific tool on the leased connection after policy approval. A server
     // can change a definition without reconnecting or sending a list change notification.
-    pub(crate) async fn verify_definition(&self, name: &str, expected: &str) -> Result<()> {
+    pub(crate) async fn verify_definition(
+        &self,
+        name: &str,
+        expected: &str,
+        description: Option<&[u8]>,
+    ) -> Result<()> {
         let source = mcp::Source::live(self.client.clone())?;
         let entries = mcp::list(
             &source,
@@ -1407,19 +1408,21 @@ impl Live {
             &crate::catalog_budget::CatalogBudget::default(),
         )
         .await?;
-        let mut found = false;
-        for entry in entries {
-            if entry["name"].as_str().context("missing tool name")? == name {
-                ensure!(!found, "duplicate tool in live catalog");
-                ensure!(
-                    tree::tool_definition(&entry)? == expected,
-                    "tool definition changed. Refresh the mount or group catalog."
-                );
-                found = true;
+        let reason = match mcp::selected_tool(&entries, name) {
+            Ok(Some(tool)) if tree::tool_definition(tool)? == expected => return Ok(()),
+            Ok(Some(tool)) if tool["description"].as_str().map(str::as_bytes) != description => {
+                "tool definition changed (description)"
             }
-        }
-        ensure!(found, "tool missing. Refresh the mount or group catalog.");
-        Ok(())
+            Ok(Some(_)) => "tool definition changed",
+            Ok(None) => "tool missing",
+            Err(_) => "invalid or ambiguous tool listing",
+        };
+        let detail = format!(
+            "{}: {reason}. Refresh the mount or group catalog.",
+            tree::component(name)
+        );
+        *self.definition_change.lock().unwrap() = Some(detail.clone());
+        bail!("{detail}")
     }
 
     pub(crate) fn client(&self) -> &mcp::Client {
@@ -1528,11 +1531,16 @@ impl Link for Live {
     }
 
     fn note(&self) -> Option<String> {
-        match &*self.catalog.borrow() {
+        let change = self.definition_change.lock().unwrap().clone();
+        let background = match &*self.catalog.borrow() {
             CatalogState::Unchecked | CatalogState::Current => None,
             CatalogState::Revalidating => Some("revalidating catalog".to_owned()),
             CatalogState::Changed => Some("catalog changed: remount to apply".to_owned()),
             CatalogState::Failed(error) => Some(format!("catalog revalidation failed: {error}")),
+        };
+        match (change, background) {
+            (Some(detail), Some(note)) => Some(format!("{detail} - {note}")),
+            (detail, note) => detail.or(note),
         }
     }
 
@@ -2549,6 +2557,22 @@ mod tests {
             std::fs::read_to_string(dir.path().join("calls")).unwrap(),
             "do_stuff\nlookup\n"
         );
+        std::fs::remove_file(dir.path().join("changed")).unwrap();
+        let error = server.rpc("tools/call", &args).await.unwrap().unwrap_err();
+        assert_eq!(
+            error["message"],
+            "Tool definition changed. Refresh tools/list."
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "do_stuff\nlookup\n"
+        );
+        assert_eq!(
+            server.rpc("tools/list", &json!({})).await.unwrap().unwrap(),
+            first
+        );
+        let reply = server.rpc("tools/call", &args).await.unwrap().unwrap();
+        assert_eq!(reply["structuredContent"]["foo"], 3);
         server.shutdown().await.unwrap();
     }
 

@@ -80,9 +80,10 @@ automatic tool bundling is involved.
 When the cache is empty, request `tools/list` before the first call. An
 `initialize` request alone does not publish a catalog. A saved catalog
 allows direct calls after restarting the listener. Cached discovery
-does not launch the program. After a restart or idle stop, the first call
-checks the selected definition against the live server. A changed definition
-requires a fresh `tools/list`. Only that request saves the updated catalog,
+does not launch the program. Each call checks the selected definition against the live server,
+even when the connection is still open. A changed definition blocks
+dispatch until a client requests `tools/list`. Publication is shared
+by all clients of this stateless listener. Only that request saves the updated catalog,
 so restarting the listener cannot acknowledge a pending change. A timeout
 never causes automatic redispatch.
 
@@ -118,7 +119,7 @@ target/release/oxmcp shared --route --select lookup /foo fixture/lookup fixture/
 
 Use an unused socket for this command. Calling `lookup` with `{"foo":7}` returns the selected number in the text block and `{"value":7}` in `structuredContent`. An inline selection preserves objects, arrays, strings, numbers, booleans and JSON null. An error or a file notice has no structured copy. Selections apply to all clients on the socket. Omit the selection for tools that need to return different fields across calls. A client that generates a final answer still controls its own output format.
 
-For shared groups and mounts using `--read-only-tools` or `--policy-command`, OxMCP checks the selected tool before each call, even on an open connection. This adds a paginated tool listing on the target server. If an HTTP session expires, a pending request can fail. The next call opens a new session and checks the definitions before dispatch. Changed tools require refreshing the mount or group catalog. Restart existing mounts with the updated binary to get this behavior.
+For shared groups and all mounts, OxMCP checks the selected tool before every call, even on an open connection. This adds a paginated tool listing on the target server. If an HTTP session expires, the pending request can fail. The next call opens a new session and checks the definition before dispatch. Review changed tools on a refreshed mount or group. Restart existing mounts with the updated binary to get this behavior.
 
 The group accepts 2 to 8 distinct tool names in `SERVER/TOOL` form. Each member must advertise the read-only hint and a self-contained object schema. The hint is a declaration by the upstream server. Only include trusted, stateless tools. Use separate processes for different accounts, policies, workspaces with private state or mutually untrusted clients. Any process with your user ID and access to the socket can call the entire group. Each invocation goes through the configured tool policy. The service shares upstream session state, including credentials, across all attached clients. It does not cache tool answers.
 

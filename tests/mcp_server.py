@@ -253,6 +253,10 @@ def dispatch(method, params):
             for tool in result["tools"]:
                 if tool["name"] == "lookup":
                     tool["inputSchema"] = {**SCHEMA, "required": ["foo"]}
+        if "--changed-description" in sys.argv and Path(flag_value("--changed-description")).exists():
+            for tool in result["tools"]:
+                if tool["name"] == "lookup":
+                    tool["description"] = "Look up a record"
         if "--route-options" in sys.argv and params.get("cursor"):
             for i in range(9):
                 result["tools"].append({
@@ -586,6 +590,9 @@ def serve_stdio():
         if request_log:
             with request_log.open("a") as log:
                 print(method, file=log)
+        if method == "resources/list" and "--hold-resources" in sys.argv:
+            Path(flag_value("--hold-resources")).touch()
+            continue
         if startup and method == "tools/list":
             startup.touch()
             continue
@@ -655,7 +662,9 @@ def serve_stdio():
             send(reply)
         if flooded and method == "tools/list" and params.get("cursor"):
             threading.Thread(target=flood_stderr, daemon=True).start()
-        if method == "tools/list" and "--stop-reading" in sys.argv:
+        if (method == "tools/list" and "--stop-reading" in sys.argv) or (
+            method == "resources/list" and "--stop-after-resources" in sys.argv
+        ):
             while True:
                 time.sleep(20)
     if exit_marker:

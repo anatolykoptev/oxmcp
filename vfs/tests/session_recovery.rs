@@ -200,6 +200,8 @@ async fn expired_session_is_reinitialised_and_the_call_runs_once() {
     let second = args(&log2);
     let second_refs: Vec<&str> = second.iter().map(String::as_str).collect();
     let _fixture = Fixture::start(port, &second_refs).await;
+    assert!(!call(&vfs, tool).await, "expired session must fail closed");
+    assert_eq!(lines(&calls), ["do_stuff"]);
     let second_call = call(&vfs, tool).await;
     assert!(
         second_call,
@@ -210,6 +212,7 @@ async fn expired_session_is_reinitialised_and_the_call_runs_once() {
     let requests = lines(&log2);
     assert_eq!(count(&requests, "initialize"), 1, "{requests:?}");
     assert_eq!(count(&requests, "tools/call"), 1, "{requests:?}");
+    assert_eq!(count(&requests, "tools/list"), 2, "{requests:?}");
 }
 
 async fn broken_stream_runs_once(drop_mode: &str) {

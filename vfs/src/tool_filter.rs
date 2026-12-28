@@ -5,14 +5,9 @@ pub(crate) struct ToolFilter {
     pub(crate) allow: Vec<String>,
     pub(crate) deny: Vec<String>,
     pub(crate) read_only: bool,
-    pub(crate) policy: bool,
 }
 
 impl ToolFilter {
-    pub(crate) fn pins_definition(&self) -> bool {
-        self.read_only || self.policy
-    }
-
     pub(crate) fn includes(&self, name: &str, descriptor: &Value) -> bool {
         (!self.read_only || is_read_only(descriptor))
             && (self.allow.is_empty() || self.allow.iter().any(|pattern| matches(pattern, name)))
@@ -30,7 +25,11 @@ impl ToolFilter {
 }
 
 pub(crate) fn is_read_only(descriptor: &Value) -> bool {
-    descriptor["annotations"]["readOnlyHint"].as_bool() == Some(true)
+    let hints = &descriptor["annotations"];
+    hints["readOnlyHint"].as_bool() == Some(true)
+        && hints
+            .get("destructiveHint")
+            .is_none_or(|hint| hint == false)
 }
 
 fn matches(pattern: &str, name: &str) -> bool {
@@ -104,6 +103,16 @@ mod tests {
             read_only: true,
             ..ToolFilter::default()
         };
+        for hint in [
+            Value::Bool(true),
+            Value::Null,
+            Value::from("false"),
+            Value::Bool(false),
+        ] {
+            let desc =
+                serde_json::json!({"annotations": {"readOnlyHint": true, "destructiveHint": hint}});
+            assert_eq!(filter.includes("tool", &desc), hint == false);
+        }
         for hint in [
             Value::Bool(false),
             Value::Null,
