@@ -54,6 +54,9 @@ readme = "README.md"
 description = "Common command helpers for MCP filesystems"
 include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 oxmcp-ioctl.workspace = true

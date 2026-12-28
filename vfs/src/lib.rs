@@ -485,8 +485,6 @@ pub struct Vfs {
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
-    #[cfg(target_os = "macos")]
-    pinned_servers: Vec<bool>,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -540,7 +538,7 @@ impl Vfs {
         Self::connect_inner(servers, options, Some(limits), stop, mode, true).await
     }
 
-    /// A shared group binds its advertised read-only definitions to every new connection.
+    /// A shared group verifies the advertised read-only definition before each call.
     #[cfg(target_os = "macos")]
     pub async fn connect_shared(
         servers: Vec<Server>,
@@ -583,8 +581,6 @@ impl Vfs {
             .iter()
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
-        #[cfg(target_os = "macos")]
-        let pinned_servers = servers.iter().map(Server::pins_tools).collect();
         let policy = session::command_policy(&servers);
         let tools = options.tools.clone();
         let early = early && options.retry_failed;
@@ -630,8 +626,6 @@ impl Vfs {
             handles: Mutex::default(),
             open_budget,
             policy,
-            #[cfg(target_os = "macos")]
-            pinned_servers,
             next: AtomicU64::new(1),
             mounted,
         });
@@ -1140,37 +1134,40 @@ impl Vfs {
         // The policy decides before the server is started, and a closed handle ends the wait for
         // a start without cancelling it: the start is shared with every other caller.
         let acquired = async {
+            let digest = node
+                .entry
+                .attrs
+                .get(tree::TOOL_DEFINITION)
+                .ok_or_else(|| "missing pinned tool definition".to_owned())?;
+            let expected = std::str::from_utf8(digest).map_err(|error| error.to_string())?;
             if let Some(policy) = &self.policy
                 && let Err(reason) = policy
-                    .check(node.server, &tool.name, &arguments, caller.as_ref())
+                    .check(
+                        node.server,
+                        &tool.name,
+                        expected,
+                        &arguments,
+                        caller.as_ref(),
+                    )
                     .await
             {
                 return Err(format!("denied by policy: {reason}"));
             }
             let (lease, budget) = self.lease(node.server).await?;
-            #[cfg(target_os = "macos")]
-            if self.pinned_servers[node.server] {
-                let started = tokio::time::Instant::now();
-                tokio::time::timeout(
-                    budget,
-                    lease.verify_member(
-                        &tool.name,
-                        node.entry
-                            .attrs
-                            .get(tree::GROUP_DEFINITION)
-                            .map(Vec::as_slice),
-                    ),
-                )
-                .await
-                .map_err(|_| "timed out checking shared tool definitions".to_owned())?
-                .map_err(|error| error.to_string())?;
-                let left = budget
-                    .checked_sub(started.elapsed())
-                    .filter(|left| !left.is_zero())
-                    .ok_or_else(|| "timed out checking shared tool definitions".to_owned())?;
-                return Ok((lease, left));
-            }
-            Ok((lease, budget))
+            let started = tokio::time::Instant::now();
+            let description = node.entry.attrs.get(tree::DESCRIPTION).map(Vec::as_slice);
+            tokio::time::timeout(
+                budget,
+                lease.verify_definition(&tool.name, expected, description),
+            )
+            .await
+            .map_err(|_| "timed out checking tool definition".to_owned())?
+            .map_err(|error| error.to_string())?;
+            let left = budget
+                .checked_sub(started.elapsed())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| "timed out checking tool definition".to_owned())?;
+            Ok((lease, left))
         };
         let acquired = tokio::select! {
             biased;
@@ -1187,16 +1184,10 @@ impl Vfs {
         let (lease, budget) = lease;
         // A failed or cancelled invocation may still have changed remote state.
         let _invalidate = InvalidateAfterTool(lease.cache());
-        Ok(mcp::call(
-            lease.client(),
-            &tool.name,
-            arguments,
-            budget,
-            cancelled,
-            reservation,
-            writer,
-        )
-        .await)
+        let result = lease
+            .call_tool(&tool.name, arguments, budget, cancelled, reservation)
+            .await;
+        Ok(mcp::write_tool_output(result, writer).await)
     }
 }
 
@@ -3123,7 +3114,8 @@ mod tests {
         let cached = seed(dir.path(), &cache_key("stdio://", &recorded), &to);
 
         let (vfs, sessions) = mount(&failing).await;
-        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        assert_eq!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        assert!(!logged(&log).iter().any(|m| m == "tools/call"));
         revalidated(&vfs).await;
         let status = status_fields(&vfs).await;
         assert_eq!(status[1], "ready");
@@ -3148,7 +3140,7 @@ mod tests {
             dir.path(),
             &marker,
             &format!(
-                "{extra} --hold-discovery {} --exit-marker {}",
+                "{extra} --hold-resources {} --exit-marker {}",
                 held.display(),
                 exited.display()
             ),
@@ -3191,8 +3183,8 @@ mod tests {
         assert_eq!((status[1].as_str(), status[3].as_str()), ("cold", ""));
     }
 
-    // A server that answers one request at a time and stops reading after its first
-    // discovery reply: a discovery sent ahead of the first call would leave the call unanswered.
+    // The server stops at resource discovery. Only the selected tool's verification
+    // may precede the first call on a warm connection.
     #[tokio::test]
     async fn the_first_call_runs_before_the_revalidation_on_a_one_request_at_a_time_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -3200,7 +3192,11 @@ mod tests {
         let extra = format!(" --request-log {}", log.display());
         let recorded = cached_fixture_args(dir.path(), &marker, &extra);
         populate(&recorded, &log).await;
-        let serial = cached_fixture_args(dir.path(), &marker, &format!("{extra} --stop-reading"));
+        let serial = cached_fixture_args(
+            dir.path(),
+            &marker,
+            &format!("{extra} --stop-after-resources"),
+        );
         seed(
             dir.path(),
             &cache_key("stdio://", &recorded),
@@ -3217,9 +3213,17 @@ mod tests {
         );
         let methods = logged(&log);
         let call = methods.iter().position(|method| method == "tools/call");
-        let list = methods.iter().position(|method| method == "tools/list");
+        let call = call.expect("missing tool invocation");
+        let before = &methods[..call];
+        assert_eq!(
+            before.iter().filter(|m| *m == "tools/list").count(),
+            2,
+            "{methods:?}"
+        );
         assert!(
-            call.is_some() && list.is_none_or(|list| call < Some(list)),
+            !before
+                .iter()
+                .any(|m| m == "resources/list" || m == "skills/list"),
             "{methods:?}"
         );
         tokio::time::timeout(Duration::from_secs(30), live(&vfs).fetching())
@@ -3745,8 +3749,7 @@ mod tests {
         assert!(!mounted_tools(&args).await, "another token's replay");
     }
 
-    // The revalidation's `tools/list` is answered with 401 or 403, a JSON-RPC error body and no
-    // challenge header: the entry the mount replayed goes, though the call itself went through.
+    // The call log acts as the refusal marker, so only the background listing fails.
     // Mutation: look at the ledger only after `fetched?` in `Revalidation::run` -> the entry stays.
     #[cfg(unix)]
     #[tokio::test]
@@ -3761,11 +3764,13 @@ mod tests {
                     OsStr::new("tools/list"),
                     OsStr::new(status),
                     marker.as_os_str(),
+                    OsStr::new("--call-log"),
+                    marker.as_os_str(),
                 ],
             )
             .await;
             let entry = dir.path().join("cache").join(format!("{key}.json"));
-            std::fs::write(&marker, b"").unwrap();
+            assert!(!marker.exists());
 
             let (vfs, sessions) = mount(&args).await;
             assert!(entry.exists(), "{status}");
@@ -3943,8 +3948,6 @@ mod tests {
             handles: Mutex::default(),
             open_budget: None,
             policy: None,
-            #[cfg(target_os = "macos")]
-            pinned_servers: Vec::new(),
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         }

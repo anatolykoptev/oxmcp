@@ -67,7 +67,7 @@ To unmount, press Ctrl+C in the first terminal on macOS or run `fusermount3 -u ~
 
 ## Benchmarks
 
-We gave a macOS client **100 simulated local servers with 300 tools** and asked it to run one lookup. With a saved catalog, OxMCP started one server and left the other 99 idle.
+In the December 24 benchmark, before per-call definition checks, we gave a macOS client **100 simulated local servers with 300 tools** and asked it to run one lookup. With a saved catalog, OxMCP started one server and left the other 99 idle.
 
 | What we measured | Start all servers | OxMCP with a saved catalog |
 | --- | ---: | ---: |
@@ -103,9 +103,11 @@ Memory is the sum of resident sizes for the tool processes after the calls, incl
 
 ### What happens when a tool changes?
 
-The first mount records the catalog. On a later mount, you can browse the saved names before the server starts. For a regular cached mount, the first call can finish before OxMCP checks the catalog in the background.
+A cached folder is a snapshot. Listing it with `ls` leaves the servers asleep. A tool’s detailed `--help` shows the SHA-256 fingerprint of the definition in that snapshot.
 
-Run `cat ~/mcp/status` to check each server. If it says `catalog changed: remount to apply`, remount to pick up the new definitions. A directory listing shows the saved tool names. For tools that can change data, [restrict which calls are allowed](#security-model). See [how the catalog refresh works](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md#mount-multiple-servers) and [when read-only mounts check tool definitions](https://github.com/anatolykoptev/oxmcp/blob/main/docs/macos.md#share-a-read-only-group-across-local-mcp-clients).
+Before every mounted call, OxMCP reads all pages of `tools/list` from the selected server. It sends the call only if the tool appears once and its definition still matches. This check costs a round trip per page, including on an open connection. A failed check stops the call.
+
+Check `cat ~/mcp/status` for the last affected tool on a live connection. A description change is flagged even when the name and input schema stay the same. Remount to review the new definition. If you use a [policy program](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md), bind saved approvals to the fingerprint and the trusted account and server context.
 
 ## Features
 
@@ -262,7 +264,7 @@ To revert, restore the original program and arguments and reconnect the client.
 | `--bearer-token-command PROGRAM` | Gets the token from a program, refreshed on expiry and after HTTP 401. |
 | `--bearer-token-env VAR` | Reads the token from an environment variable (named form). Without any token option, a single server uses `OXMCP_BEARER_TOKEN`. |
 | `--allow-tool PATTERN`, `--deny-tool PATTERN` | Mount only matching tools, or hide matching tools. Deny wins. Repeatable. |
-| `--read-only-tools` | Mount only tools that the server marks `readOnlyHint`. |
+| `--read-only-tools` | Require `readOnlyHint: true` and an absent or false `destructiveHint`. |
 | `--policy-command PROGRAM`, `--policy-timeout SECONDS` | Asks a program to allow or block each tool call. |
 
 On macOS, repeat `--share-user USER` or `--share-group GROUP` immediately after `mount` to let multiple local users read the mount and run its tools. Each option accepts a local name or numeric ID. Tool calls use the mount’s policy, and bearer tokens stay in the mounting process. Shared users need to be able to traverse the mountpoint’s parent directories and run the installed `oxmcp-tool` helper.

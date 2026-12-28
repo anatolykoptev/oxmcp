@@ -496,7 +496,7 @@ impl Server {
         );
         ensure!(self.name.is_some(), "owner requires named servers");
         ensure!(
-            self.pins_tools(),
+            self.tool_filter.read_only,
             "owner requires --read-only-tools on every server"
         );
         ensure!(
@@ -504,11 +504,6 @@ impl Server {
             "owner requires a token command or file instead of --bearer-token-env"
         );
         Ok(())
-    }
-
-    // Both file-backed groups and shared groups admit only filtered read-only tools.
-    pub(crate) fn pins_tools(&self) -> bool {
-        cfg!(target_os = "macos") && self.tool_filter.read_only
     }
 
     /// How long this server may sit unused before it is stopped. Only a stdio server the mount
@@ -1123,7 +1118,6 @@ impl Connector {
             ledger,
             mcp::TransportOptions {
                 idle_stop: self.server.idle_timeout().is_some(),
-                pin_session: self.server.pins_tools(),
             },
         )
         .await
@@ -1367,9 +1361,8 @@ pub(crate) struct Live {
     // What this session's requests carried and were answered with, which binds a revalidation.
     ledger: Option<Arc<credential::Ledger>>,
     catalog: watch::Sender<CatalogState>,
+    definition_change: std::sync::Mutex<Option<String>>,
     background: std::sync::Mutex<Background>,
-    #[cfg(target_os = "macos")]
-    members: tokio::sync::OnceCell<std::collections::HashMap<String, [u8; 32]>>,
 }
 
 impl Live {
@@ -1394,48 +1387,73 @@ impl Live {
             revalidation,
             ledger,
             catalog: watch::Sender::new(CatalogState::Unchecked),
-            #[cfg(target_os = "macos")]
-            members: tokio::sync::OnceCell::new(),
+            definition_change: std::sync::Mutex::new(None),
         })
     }
 
-    // A background cache refresh can happen after a call. A read-only group must instead
-    // validate its pinned definitions before dispatch, on the very same leased link.
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn verify_member(&self, name: &str, definition: Option<&[u8]>) -> Result<()> {
-        let expected = definition.context("missing shared tool definition")?;
-        let members = self
-            .members
-            .get_or_try_init(|| async {
-                let source = mcp::Source::live(self.client.clone())?;
-                let entries = mcp::list(
-                    &source,
-                    "tools/list",
-                    "tools",
-                    None,
-                    &crate::catalog_budget::CatalogBudget::default(),
-                )
-                .await?;
-                let mut definitions = std::collections::HashMap::new();
-                for entry in entries {
-                    let name = entry["name"].as_str().context("missing tool name")?;
-                    ensure!(
-                        definitions
-                            .insert(name.to_owned(), tree::tool_definition(&entry)?)
-                            .is_none(),
-                        "duplicate tool in shared catalog"
-                    );
-                }
-                Ok::<_, anyhow::Error>(definitions)
-            })
-            .await?;
-        // Membership was admitted only with explicit, non-destructive read-only hints.
-        // The digest includes the full schema and annotations, including absent fields.
-        ensure!(
-            members.get(name).map(<[u8; 32]>::as_slice) == Some(expected),
-            "read-only tool definition changed. Refresh the mount or group catalog."
+    // Check the specific tool on the leased connection after policy approval. A server
+    // can change a definition without reconnecting or sending a list change notification.
+    pub(crate) async fn verify_definition(
+        &self,
+        name: &str,
+        expected: &str,
+        description: Option<&[u8]>,
+    ) -> Result<()> {
+        let source = mcp::Source::live(self.client.clone())?;
+        let entries = mcp::list(
+            &source,
+            "tools/list",
+            "tools",
+            None,
+            &crate::catalog_budget::CatalogBudget::default(),
+        )
+        .await?;
+        let reason = match mcp::selected_tool(&entries, name) {
+            Ok(Some(tool)) if tree::tool_definition(tool)? == expected => return Ok(()),
+            Ok(Some(tool)) if tool["description"].as_str().map(str::as_bytes) != description => {
+                "tool definition changed (description)"
+            }
+            Ok(Some(_)) => "tool definition changed",
+            Ok(None) => "tool missing",
+            Err(_) => "invalid or ambiguous tool listing",
+        };
+        let detail = format!(
+            "{}: {reason}. Refresh the mount or group catalog.",
+            tree::component(name)
         );
-        Ok(())
+        *self.definition_change.lock().unwrap() = Some(detail.clone());
+        bail!("{detail}")
+    }
+
+    pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+        deadline: Duration,
+        cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+        reservation: Option<OwnedSemaphorePermit>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::service::ServiceError> {
+        use rmcp::service::ServiceError;
+        let result = mcp::call_tool(
+            &self.client,
+            name,
+            arguments,
+            deadline,
+            cancelled,
+            reservation,
+        )
+        .await;
+        // A lost HTTP reply can leave the worker alive on an expired session.
+        // Retire it for the next lease. Never retry a possibly dispatched call.
+        if let Some(expired) = &self.expired
+            && matches!(
+                &result,
+                Err(ServiceError::TransportClosed | ServiceError::TransportSend(_))
+            )
+        {
+            expired.store(true, Ordering::Release);
+        }
+        result
     }
 
     pub(crate) fn client(&self) -> &mcp::Client {
@@ -1544,11 +1562,16 @@ impl Link for Live {
     }
 
     fn note(&self) -> Option<String> {
-        match &*self.catalog.borrow() {
+        let change = self.definition_change.lock().unwrap().clone();
+        let background = match &*self.catalog.borrow() {
             CatalogState::Unchecked | CatalogState::Current => None,
             CatalogState::Revalidating => Some("revalidating catalog".to_owned()),
             CatalogState::Changed => Some("catalog changed: remount to apply".to_owned()),
             CatalogState::Failed(error) => Some(format!("catalog revalidation failed: {error}")),
+        };
+        match (change, background) {
+            (Some(detail), Some(note)) => Some(format!("{detail} - {note}")),
+            (detail, note) => detail.or(note),
         }
     }
 
@@ -2565,6 +2588,22 @@ mod tests {
             std::fs::read_to_string(dir.path().join("calls")).unwrap(),
             "do_stuff\nlookup\n"
         );
+        std::fs::remove_file(dir.path().join("changed")).unwrap();
+        let error = server.rpc("tools/call", &args).await.unwrap().unwrap_err();
+        assert_eq!(
+            error["message"],
+            "Tool definition changed. Refresh tools/list."
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "do_stuff\nlookup\n"
+        );
+        assert_eq!(
+            server.rpc("tools/list", &json!({})).await.unwrap().unwrap(),
+            first
+        );
+        let reply = server.rpc("tools/call", &args).await.unwrap().unwrap();
+        assert_eq!(reply["structuredContent"]["foo"], 3);
         server.shutdown().await.unwrap();
     }
 

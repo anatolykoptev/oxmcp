@@ -729,6 +729,15 @@ mod tests {
 
     use super::*;
 
+    // A failed connection can leave the server in accept even after the client returns.
+    async fn exchange<S: Future, C: Future>(serve: S, request: C) -> (S::Output, C::Output) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, request)
+        })
+        .await
+        .expect("timed out waiting for the HTTP fixture and client")
+    }
+
     async fn serve_response(listener: &TcpListener, response: &str) -> String {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
@@ -796,10 +805,11 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
             let client = BoundedHttpClient::new(None).unwrap();
-            let (_, stream) = tokio::join!(
+            let (_, stream) = exchange(
                 serve_response(&listener, &reply),
-                client.get_stream(url, None, None, Some("synthetic".into()), HashMap::new())
-            );
+                client.get_stream(url, None, None, Some("synthetic".into()), HashMap::new()),
+            )
+            .await;
             match (stream.err().unwrap(), expected) {
                 (HttpError::HttpStatus(error), Some((code, retry))) => {
                     assert_eq!(error.status, code, "{status}");
@@ -861,10 +871,11 @@ mod tests {
 
         // Close the successful connection explicitly so the next request must connect
         // again instead of racing a reset on a pooled socket.
-        tokio::join!(
-            async { client.send(client.client.get(&url), None).await.unwrap() },
+        exchange(
             serve_response(&listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
-        );
+            async { client.send(client.client.get(&url), None).await.unwrap() },
+        )
+        .await;
         assert!(!refused.load(Ordering::Relaxed));
 
         drop(listener);
@@ -1318,10 +1329,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let (seen, ()) =
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
-                .await
-                .unwrap();
+        let (seen, ()) = exchange(serve, send).await;
         assert_eq!(
             seen,
             [
@@ -1400,10 +1408,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let ((get, delete), ()) =
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
-                .await
-                .unwrap();
+        let ((get, delete), ()) = exchange(serve, send).await;
         for (request, method) in [(get, "GET "), (delete, "DELETE ")] {
             assert!(request.starts_with(method), "{request}");
             assert_eq!(request.matches("authorization:").count(), 1, "{request}");
@@ -1481,10 +1486,11 @@ mod tests {
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
-            let (_, posted) = tokio::join!(
+            let (_, posted) = exchange(
                 serve_response(&listener, &reply),
-                client.post_message(url, ping(), None, None, HashMap::new())
-            );
+                client.post_message(url, ping(), None, None, HashMap::new()),
+            )
+            .await;
             assert!(
                 matches!(
                     &posted,
@@ -1511,16 +1517,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
         for _ in 0..2 {
-            let (_, posted) = tokio::join!(
+            let (_, posted) = exchange(
                 serve_response(&listener, accepted),
                 client.post_message(
                     url.clone(),
                     ping(),
                     None,
                     Some("synthetic-fixed".into()),
-                    HashMap::new()
-                )
-            );
+                    HashMap::new(),
+                ),
+            )
+            .await;
             posted.unwrap();
         }
         assert_eq!(
@@ -1540,13 +1547,13 @@ mod tests {
                     .unwrap()
             }
         };
-        tokio::join!(serve_response(&listener, accepted), post(&client));
+        exchange(serve_response(&listener, accepted), post(&client)).await;
         assert_eq!(
             ledger.outcome(),
             Outcome::Bound(key.digest("synthetic-first"))
         );
         std::fs::write(dir.path().join("token"), "synthetic-second\n").unwrap();
-        tokio::join!(serve_response(&listener, accepted), post(&client));
+        exchange(serve_response(&listener, accepted), post(&client)).await;
         assert_eq!(ledger.outcome(), Outcome::Unbound);
     }
 
@@ -1569,13 +1576,14 @@ mod tests {
         .with_ledger(Some(recorded.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
-        let (_, posted) = tokio::join!(
+        let (_, posted) = exchange(
             serve_response(
                 &listener,
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
             ),
-            client.post_message(url, ping(), None, None, HashMap::new())
-        );
+            client.post_message(url, ping(), None, None, HashMap::new()),
+        )
+        .await;
         let error = posted.err().unwrap().to_string();
         assert!(error.contains("credential helper exited with"), "{error}");
         assert_eq!(recorded.outcome(), Outcome::Refused);
@@ -1598,16 +1606,17 @@ mod tests {
             .unwrap()
             .with_ledger(Some(recorded.clone()));
         let events = sse_response("data: x\n\n");
-        let (open, stream) = tokio::join!(
+        let (open, stream) = exchange(
             serve_response(&listener, &events),
             client.get_stream(
                 url.clone(),
                 None,
                 None,
                 Some("synthetic-a".into()),
-                HashMap::new()
-            )
-        );
+                HashMap::new(),
+            ),
+        )
+        .await;
         let _stream = stream.unwrap();
         assert!(
             open.contains("authorization: Bearer synthetic-a\r\n"),
@@ -1617,15 +1626,16 @@ mod tests {
             recorded.outcome(),
             Outcome::Bound(key.digest("synthetic-a"))
         );
-        let (_, deleted) = tokio::join!(
+        let (_, deleted) = exchange(
             serve_response(&listener, ok),
             client.delete_session(
                 url.clone(),
                 "s".into(),
                 Some("synthetic-b".into()),
-                HashMap::new()
-            )
-        );
+                HashMap::new(),
+            ),
+        )
+        .await;
         deleted.unwrap();
         assert_eq!(recorded.outcome(), Outcome::Unbound);
 
@@ -1633,13 +1643,14 @@ mod tests {
         let client = BoundedHttpClient::new(None)
             .unwrap()
             .with_ledger(Some(recorded.clone()));
-        let (_, stream) = tokio::join!(
+        let (_, stream) = exchange(
             serve_response(
                 &listener,
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
             ),
-            client.get_stream(url, None, None, Some("synthetic-a".into()), HashMap::new())
-        );
+            client.get_stream(url, None, None, Some("synthetic-a".into()), HashMap::new()),
+        )
+        .await;
         assert!(stream.is_err());
         assert_eq!(recorded.outcome(), Outcome::Refused);
     }
@@ -1722,10 +1733,7 @@ mod tests {
             }
             outcomes
         };
-        let ((), outcomes) =
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
-                .await
-                .unwrap();
+        let ((), outcomes) = exchange(serve, send).await;
         for outcome in &outcomes {
             assert!(!outcome.contains("reflect-secret-1234"), "{outcome}");
             assert!(outcome.contains("[redacted]"), "{outcome}");
@@ -1785,10 +1793,7 @@ mod tests {
             };
             stream.next().await.unwrap().unwrap().data.unwrap()
         };
-        let (_, data) =
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
-                .await
-                .unwrap();
+        let (_, data) = exchange(serve, send).await;
         assert_eq!(data, event);
     }
 }

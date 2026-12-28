@@ -97,6 +97,8 @@ fn manual_formats_input_and_output_as_text() {
     );
     let manual = String::from_utf8(output.stdout).unwrap();
     assert!(manual.contains("DESCRIPTION\n  Pick a size.\n  Return the result."));
+    let digest = crate::tree::tool_definition(&descriptor()).unwrap();
+    assert!(manual.contains(&format!("DEFINITION SHA-256\n  {digest}\n")));
     assert_eq!(
         manual.split_once("INPUT SCHEMA\n").unwrap().1,
         "  --count (required)  integer
@@ -140,7 +142,7 @@ fn the_name_line_marks_read_only_and_destructive_tools() {
         (json!({"destructiveHint": true}), "  choose [destructive]\n"),
         (
             json!({"readOnlyHint": true, "destructiveHint": true}),
-            "  choose [read-only]\n",
+            "  choose [destructive]\n",
         ),
         (json!({"readOnlyHint": "true"}), "  choose\n"),
     ] {

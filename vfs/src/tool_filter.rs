@@ -25,7 +25,11 @@ impl ToolFilter {
 }
 
 pub(crate) fn is_read_only(descriptor: &Value) -> bool {
-    descriptor["annotations"]["readOnlyHint"].as_bool() == Some(true)
+    let hints = &descriptor["annotations"];
+    hints["readOnlyHint"].as_bool() == Some(true)
+        && hints
+            .get("destructiveHint")
+            .is_none_or(|hint| hint == false)
 }
 
 fn matches(pattern: &str, name: &str) -> bool {
@@ -99,6 +103,16 @@ mod tests {
             read_only: true,
             ..ToolFilter::default()
         };
+        for hint in [
+            Value::Bool(true),
+            Value::Null,
+            Value::from("false"),
+            Value::Bool(false),
+        ] {
+            let desc =
+                serde_json::json!({"annotations": {"readOnlyHint": true, "destructiveHint": hint}});
+            assert_eq!(filter.includes("tool", &desc), hint == false);
+        }
         for hint in [
             Value::Bool(false),
             Value::Null,

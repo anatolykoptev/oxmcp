@@ -4,9 +4,11 @@
 
 use std::fmt;
 use std::ops::{Add, Deref};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -757,7 +759,11 @@ impl<L: Link> Supervisor<L> {
             let outcome = tokio::select! {
                 // A ready link must reach stop even when cancellation is also ready.
                 biased;
-                outcome = async { connect().await } => Some(outcome),
+                // The detached task owns completion. A connector panic must still wake every waiter.
+                outcome = AssertUnwindSafe(async { connect().await }).catch_unwind() => Some(match outcome {
+                    Ok(result) => result,
+                    Err(_) => Err(StartFailure::new("connector panicked".to_string())),
+                }),
                 () = attempt.cancel.cancelled() => None,
             };
             let mut state = this.state.lock().unwrap();
@@ -804,11 +810,6 @@ pub(crate) struct Lease<L: Link> {
 }
 
 impl<L: Link> Lease<L> {
-    #[cfg(target_os = "macos")]
-    pub(crate) fn weak_link(&self) -> std::sync::Weak<L> {
-        Arc::downgrade(&self.link)
-    }
-
     /// Waits until a call has finished on this connection and none is running, so background
     /// work runs behind the first call, not beside it. False if the connection was replaced
     /// first.
@@ -969,8 +970,6 @@ mod proofs {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use futures::FutureExt;
-
     use super::*;
 
     struct FakeLink {
@@ -1020,6 +1019,7 @@ mod tests {
     enum Step {
         Serve(Duration, Arc<FakeLink>),
         Fail(Duration, String),
+        Panic,
     }
 
     type Connect =
@@ -1037,6 +1037,7 @@ mod tests {
             let (delay, outcome) = match step {
                 Step::Serve(delay, link) => (delay, Ok(link)),
                 Step::Fail(delay, detail) => (delay, Err(StartFailure::new(detail))),
+                Step::Panic => return Box::pin(async { panic!("simulated connector failure") }),
             };
             Box::pin(async move {
                 if !delay.is_zero() {
@@ -1144,6 +1145,31 @@ mod tests {
         let snapshot = supervisor.snapshot();
         assert_eq!(snapshot.phase, Phase::Running);
         assert_eq!(snapshot.failure, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connector_panic_releases_all_waiters_and_allows_a_fresh_start() {
+        let link = FakeLink::new();
+        let (calls, connect) = scripted_connect(vec![
+            Step::Panic,
+            Step::Serve(Duration::ZERO, Arc::clone(&link)),
+        ]);
+        let supervisor = Supervisor::new(connect, Ok(None), None);
+        let waiters = async { tokio::join!(supervisor.lease(), supervisor.lease()) };
+        let (first, second) = tokio::time::timeout(Duration::from_secs(1), waiters)
+            .await
+            .expect("a panicking connector left callers waiting");
+        for result in [first, second] {
+            assert_eq!(
+                result.err().expect("connect must fail").to_string(),
+                "server not running: connector panicked"
+            );
+        }
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let lease = supervisor.lease().await.unwrap();
+        assert!(Arc::ptr_eq(&lease.link, &link));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(start_paused = true)]

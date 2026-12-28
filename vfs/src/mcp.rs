@@ -508,7 +508,6 @@ pub(crate) struct Connected {
 #[derive(Default)]
 pub(crate) struct TransportOptions {
     pub(crate) idle_stop: bool,
-    pub(crate) pin_session: bool,
 }
 
 /// Connect to a URI or an explicitly supplied local stdio command.
@@ -578,15 +577,10 @@ pub(crate) async fn connect(
         }
         None => None,
     };
-    // A POST the server refused with 404 was never dispatched, so rmcp sends it again after a new
-    // `initialize`: a restarted stateful server is reached again. A POST whose response was lost
-    // (stream broke after dispatch) is failed, never replayed: a side-effecting tool call must not
-    // run twice. vfs/tests/session_recovery.rs proves both.
-    // Pinned definitions belong to one session. Do not let the SDK replay a POST
-    // under a new identity. The next lease reconnects and rechecks the catalog.
-    config.reinit_on_expired_session = !options.pin_session;
+    // A tool verified on this session must never be replayed on a new one.
+    config.reinit_on_expired_session = false;
     let mut client = crate::http::BoundedHttpClient::new(token_source)?.with_ledger(ledger);
-    let expired = options.pin_session.then(|| client.track_expiry());
+    let expired = Some(client.track_expiry());
     let refused = client.refusal();
     let transport = StreamableHttpClientTransport::with_client(client, config);
     // The HTTP worker switches to legacy stream and session handling even when
@@ -1372,6 +1366,17 @@ async fn read_skill_tree(
     Ok(())
 }
 
+pub(crate) fn selected_tool<'a>(entries: &'a [Value], name: &str) -> Result<Option<&'a Value>> {
+    let mut found = None;
+    for entry in entries {
+        if entry["name"].as_str().context("missing tool name")? == name {
+            ensure!(found.is_none(), "duplicate tool in live catalog");
+            found = Some(entry);
+        }
+    }
+    Ok(found)
+}
+
 /// Snapshot enumerable names and optionally include concrete URIs from resource templates.
 pub(crate) async fn catalog(
     source: &Source,
@@ -1417,7 +1422,7 @@ pub(crate) async fn catalog(
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
         if tool_filter.includes(name, &desc) {
-            paths.add_tool(name, &desc, form, tool_filter.read_only)?;
+            paths.add_tool(name, &desc, form, tool_filter)?;
         }
     }
     Tree::build(paths)
@@ -1604,17 +1609,11 @@ fn resource_data(
 
 pub(crate) type WrittenToolOutput<W> = (W, serde_json::Result<ToolStatus>);
 
-/// Perform one tool call and serialize the selected payload for the mount.
-pub(crate) async fn call<W: Write + Send + 'static>(
-    client: &Client,
-    name: &str,
-    args: Map<String, Value>,
-    request_timeout: Duration,
-    cancelled: Option<oneshot::Receiver<()>>,
-    reservation: Option<OwnedSemaphorePermit>,
+/// Serialize the selected tool payload for the mount.
+pub(crate) async fn write_tool_output<W: Write + Send + 'static>(
+    result: Result<CallToolResult, ServiceError>,
     mut writer: W,
 ) -> Result<WrittenToolOutput<W>, tokio::task::JoinError> {
-    let result = call_tool(client, name, args, request_timeout, cancelled, reservation).await;
     if let Err(error) = &result
         && inline_call_error(error)
     {
@@ -1714,6 +1713,15 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufStream, DuplexStream, Lines};
     use tokio::process::{Child, ChildStdout, Command};
 
+    async fn call_bytes(
+        client: &Client,
+        name: &str,
+        deadline: Duration,
+    ) -> WrittenToolOutput<Vec<u8>> {
+        let result = call_tool(client, name, Map::new(), deadline, None, None).await;
+        write_tool_output(result, Vec::new()).await.unwrap()
+    }
+
     fn server_command(mode: &str) -> Vec<OsString> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         vec![
@@ -1792,10 +1800,7 @@ mod tests {
         let client = service.peer();
         let deadline = crate::DEFAULT_REQUEST_TIMEOUT;
         for _ in 0..3 {
-            let (bytes, status) =
-                call(client, "tool", Map::new(), deadline, None, None, Vec::new())
-                    .await
-                    .unwrap();
+            let (bytes, status) = call_bytes(client, "tool", deadline).await;
             assert_eq!(status.unwrap(), ToolStatus::Content);
             assert_eq!(bytes, b"[]");
         }
@@ -1838,10 +1843,7 @@ mod tests {
         let deadline = crate::DEFAULT_REQUEST_TIMEOUT;
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let (bytes, status) =
-                call(client, "tool", Map::new(), deadline, None, None, Vec::new())
-                    .await
-                    .unwrap();
+            let (bytes, status) = call_bytes(client, "tool", deadline).await;
             seen.push((bytes, status.unwrap()));
         }
         for (index, status) in [(0, ToolStatus::Content), (1, ToolStatus::Json)] {
@@ -2493,6 +2495,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_definition_blocks_a_second_call_on_the_same_connection() {
+        for (policy, read_only, change) in [
+            (false, false, "--changed-input"),
+            (false, true, "--writable-lookup"),
+            (true, false, "--changed-input"),
+            (true, false, "--changed-description"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = dir.path().join("calls");
+            let marker = dir.path().join("writable");
+            let mut args: Vec<OsString> = Vec::new();
+            if policy {
+                let allow = crate::helper_process::python_helper(
+                    dir.path(),
+                    "import sys\nsys.stdin.readline()\n",
+                );
+                args.extend(["--policy-command".into(), allow.into()]);
+            }
+            args.extend(["stdio://".into(), "unused-mount".into()]);
+            if read_only {
+                args.push("--read-only-tools".into());
+            }
+            args.push("--".into());
+            args.extend(server_command(change));
+            args.extend([
+                marker.clone().into(),
+                "--call-log".into(),
+                calls.clone().into(),
+            ]);
+            let (_, servers, _, _) = crate::parse_mount(&args).unwrap();
+            let (vfs, sessions) =
+                crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
+                    .await
+                    .unwrap();
+            let view = vfs.view();
+            let tools = vfs.lookup(&view, ROOT, "tools".as_ref()).unwrap().ino;
+            let ino = vfs.lookup(&view, tools, "lookup".as_ref()).unwrap().ino;
+            let fh = vfs.open(&view, ino).await.unwrap().fh;
+            let first = vfs.invoke(&view, ino, fh, Map::new()).await.unwrap();
+            assert_eq!(first.status, ToolStatus::Json);
+            std::fs::write(&marker, "").unwrap();
+            let second = vfs.invoke(&view, ino, fh, Map::new()).await.unwrap();
+            assert_eq!(
+                second.status,
+                ToolStatus::Error,
+                "policy={policy} read_only={read_only}"
+            );
+            let body: Value = serde_json::from_slice(&second.bytes).unwrap();
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("definition changed")
+            );
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "lookup\n");
+            let status = String::from_utf8(vfs.status_bytes()).unwrap();
+            let reason = if change == "--changed-description" {
+                "lookup: tool definition changed (description)."
+            } else {
+                "lookup: tool definition changed."
+            };
+            assert!(status.contains(reason), "{status}");
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn policy_checks_the_supplied_call_and_kills_abandoned_processes() {
         let dir = tempfile::tempdir().unwrap();
         let call_log = dir.path().join("calls");
@@ -2556,11 +2625,16 @@ if mode >= 3:
         assert_eq!(allowed.status, ToolStatus::Json);
         let input: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("input")).unwrap()).unwrap();
+        let digest = vfs
+            .getxattr(&view, ino, "user.mcp.definition_sha256".as_ref())
+            .unwrap();
+        assert_eq!(digest.len(), 64);
         assert_eq!(
             input,
             json!({
                 "version": 1, "event": "tools/call", "server": "fixture",
-                "tool": "do_stuff", "arguments": {"foo": 1}
+                "tool": "do_stuff", "arguments": {"foo": 1},
+                "definition_sha256": std::str::from_utf8(&digest).unwrap()
             })
         );
         let denied = vfs.invoke(&view, ino, fh, arguments(2)).await.unwrap();
@@ -2678,17 +2752,8 @@ if mode >= 3:
             .await
             .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let (bytes, status) = call(
-                service.peer(),
-                "do_stuff",
-                Map::new(),
-                crate::DEFAULT_REQUEST_TIMEOUT,
-                None,
-                None,
-                Vec::new(),
-            )
-            .await
-            .unwrap();
+            let (bytes, status) =
+                call_bytes(service.peer(), "do_stuff", crate::DEFAULT_REQUEST_TIMEOUT).await;
             assert_eq!(status.unwrap(), ToolStatus::Json);
             assert_eq!(bytes, b"{}");
             service.cancel().await.unwrap();
@@ -2992,17 +3057,8 @@ if mode >= 3:
             assert!(matches!(error, ServiceError::Timeout { timeout } if timeout == deadline));
 
             // The fixture is still holding the first POST before its headers.
-            let (bytes, status) = call(
-                client,
-                "lookup",
-                Map::new(),
-                crate::DEFAULT_REQUEST_TIMEOUT,
-                None,
-                None,
-                Vec::new(),
-            )
-            .await
-            .unwrap();
+            let (bytes, status) =
+                call_bytes(client, "lookup", crate::DEFAULT_REQUEST_TIMEOUT).await;
             assert_eq!(status.unwrap(), ToolStatus::Json);
             assert_eq!(bytes, b"{}");
             service.cancel().await.unwrap();
