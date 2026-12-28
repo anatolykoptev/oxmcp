@@ -2,6 +2,18 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.5.1](https://github.com/anatolykoptev/oxmcp/compare/v0.5.0...v0.5.1) (2026-12-28)
+
+
+### Fixed
+
+* **vfs:** recheck tool definitions before mounted and local calls ([#122](https://github.com/anatolykoptev/oxmcp/issues/122)) ([067d906](https://github.com/anatolykoptev/oxmcp/commit/067d906647f242533d1cbfa6caedec936404fcf4))
+
+
+### Documentation
+
+* show OxMCP folder discovery, measured savings and release downloads ([#120](https://github.com/anatolykoptev/oxmcp/issues/120)) ([c279ad0](https://github.com/anatolykoptev/oxmcp/commit/c279ad0c122f29d7d69d3c6f4855fbf926e00780))
+
 ## [0.5.0](https://github.com/anatolykoptev/oxmcp/compare/v0.4.7...v0.5.0) (2026-12-26)
 
 
