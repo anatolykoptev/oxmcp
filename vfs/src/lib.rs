@@ -1184,16 +1184,10 @@ impl Vfs {
         let (lease, budget) = lease;
         // A failed or cancelled invocation may still have changed remote state.
         let _invalidate = InvalidateAfterTool(lease.cache());
-        Ok(mcp::call(
-            lease.client(),
-            &tool.name,
-            arguments,
-            budget,
-            cancelled,
-            reservation,
-            writer,
-        )
-        .await)
+        let result = lease
+            .call_tool(&tool.name, arguments, budget, cancelled, reservation)
+            .await;
+        Ok(mcp::write_tool_output(result, writer).await)
     }
 }
 

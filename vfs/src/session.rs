@@ -1425,6 +1425,37 @@ impl Live {
         bail!("{detail}")
     }
 
+    pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+        deadline: Duration,
+        cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+        reservation: Option<OwnedSemaphorePermit>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::service::ServiceError> {
+        use rmcp::service::ServiceError;
+        let result = mcp::call_tool(
+            &self.client,
+            name,
+            arguments,
+            deadline,
+            cancelled,
+            reservation,
+        )
+        .await;
+        // A lost HTTP reply can leave the worker alive on an expired session.
+        // Retire it for the next lease. Never retry a possibly dispatched call.
+        if let Some(expired) = &self.expired
+            && matches!(
+                &result,
+                Err(ServiceError::TransportClosed | ServiceError::TransportSend(_))
+            )
+        {
+            expired.store(true, Ordering::Release);
+        }
+        result
+    }
+
     pub(crate) fn client(&self) -> &mcp::Client {
         &self.client
     }

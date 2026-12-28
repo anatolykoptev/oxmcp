@@ -1609,17 +1609,11 @@ fn resource_data(
 
 pub(crate) type WrittenToolOutput<W> = (W, serde_json::Result<ToolStatus>);
 
-/// Perform one tool call and serialize the selected payload for the mount.
-pub(crate) async fn call<W: Write + Send + 'static>(
-    client: &Client,
-    name: &str,
-    args: Map<String, Value>,
-    request_timeout: Duration,
-    cancelled: Option<oneshot::Receiver<()>>,
-    reservation: Option<OwnedSemaphorePermit>,
+/// Serialize the selected tool payload for the mount.
+pub(crate) async fn write_tool_output<W: Write + Send + 'static>(
+    result: Result<CallToolResult, ServiceError>,
     mut writer: W,
 ) -> Result<WrittenToolOutput<W>, tokio::task::JoinError> {
-    let result = call_tool(client, name, args, request_timeout, cancelled, reservation).await;
     if let Err(error) = &result
         && inline_call_error(error)
     {
@@ -1719,6 +1713,15 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufStream, DuplexStream, Lines};
     use tokio::process::{Child, ChildStdout, Command};
 
+    async fn call_bytes(
+        client: &Client,
+        name: &str,
+        deadline: Duration,
+    ) -> WrittenToolOutput<Vec<u8>> {
+        let result = call_tool(client, name, Map::new(), deadline, None, None).await;
+        write_tool_output(result, Vec::new()).await.unwrap()
+    }
+
     fn server_command(mode: &str) -> Vec<OsString> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         vec![
@@ -1797,10 +1800,7 @@ mod tests {
         let client = service.peer();
         let deadline = crate::DEFAULT_REQUEST_TIMEOUT;
         for _ in 0..3 {
-            let (bytes, status) =
-                call(client, "tool", Map::new(), deadline, None, None, Vec::new())
-                    .await
-                    .unwrap();
+            let (bytes, status) = call_bytes(client, "tool", deadline).await;
             assert_eq!(status.unwrap(), ToolStatus::Content);
             assert_eq!(bytes, b"[]");
         }
@@ -1843,10 +1843,7 @@ mod tests {
         let deadline = crate::DEFAULT_REQUEST_TIMEOUT;
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let (bytes, status) =
-                call(client, "tool", Map::new(), deadline, None, None, Vec::new())
-                    .await
-                    .unwrap();
+            let (bytes, status) = call_bytes(client, "tool", deadline).await;
             seen.push((bytes, status.unwrap()));
         }
         for (index, status) in [(0, ToolStatus::Content), (1, ToolStatus::Json)] {
@@ -2755,17 +2752,8 @@ if mode >= 3:
             .await
             .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let (bytes, status) = call(
-                service.peer(),
-                "do_stuff",
-                Map::new(),
-                crate::DEFAULT_REQUEST_TIMEOUT,
-                None,
-                None,
-                Vec::new(),
-            )
-            .await
-            .unwrap();
+            let (bytes, status) =
+                call_bytes(service.peer(), "do_stuff", crate::DEFAULT_REQUEST_TIMEOUT).await;
             assert_eq!(status.unwrap(), ToolStatus::Json);
             assert_eq!(bytes, b"{}");
             service.cancel().await.unwrap();
@@ -3069,17 +3057,8 @@ if mode >= 3:
             assert!(matches!(error, ServiceError::Timeout { timeout } if timeout == deadline));
 
             // The fixture is still holding the first POST before its headers.
-            let (bytes, status) = call(
-                client,
-                "lookup",
-                Map::new(),
-                crate::DEFAULT_REQUEST_TIMEOUT,
-                None,
-                None,
-                Vec::new(),
-            )
-            .await
-            .unwrap();
+            let (bytes, status) =
+                call_bytes(client, "lookup", crate::DEFAULT_REQUEST_TIMEOUT).await;
             assert_eq!(status.unwrap(), ToolStatus::Json);
             assert_eq!(bytes, b"{}");
             service.cancel().await.unwrap();
