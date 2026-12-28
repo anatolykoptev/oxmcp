@@ -2820,7 +2820,6 @@ if mode >= 3:
                 allow: allow.iter().map(|pattern| (*pattern).to_owned()).collect(),
                 deny: deny.iter().map(|pattern| (*pattern).to_owned()).collect(),
                 read_only,
-                ..ToolFilter::default()
             };
             let tree = catalog(
                 &Source::live(service.peer().clone()).unwrap(),
