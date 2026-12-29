@@ -2587,10 +2587,13 @@ mod tests {
 
     // The first call waits on the start inside its request timeout and the request gets what
     // is left. Mutation: await the lease outside `tokio::time::timeout` in `Vfs::lease` -> the
-    // outer 30 second limit expires.
+    // outer 30 second limit expires. Reject a caller joining the start after the first waiters
+    // time out -> the late lease completes immediately with an error.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_request_timeout_covers_the_wait_for_a_start() {
+        use futures::FutureExt as _;
+
         let dir = tempfile::tempdir().unwrap();
         let (gate, log) = (dir.path().join("gate"), dir.path().join("log"));
         assert!(
@@ -2623,10 +2626,25 @@ mod tests {
         assert_eq!(opened.err(), Some(FsError::Io));
         assert_eq!(status_fields(&vfs).await[1], "starting");
 
+        // Join the pending start before opening the gate. The next tool call should not
+        // have to fit the interpreter's startup into its own request deadline.
+        let mut waiting = Box::pin(vfs.supervisors[0].lease());
+        assert!(waiting.as_mut().now_or_never().is_none());
         let mut release = open_gate(&gate);
+        let lease = tokio::time::timeout(Duration::from_secs(30), async {
+            assert!(release.wait().await.unwrap().success());
+            waiting.await.expect("the late caller must join the start")
+        })
+        .await
+        .expect("the start must outlive the timed-out requests");
+        let status = status_fields(&vfs).await;
+        assert_eq!(status[1], "ready", "{status:?}");
+        assert!(!logged(&log).iter().any(|m| m == "tools/call"));
+
         let output = call_do_stuff(&vfs).await;
+        drop(lease);
         assert_ne!(output.status, ToolStatus::Error);
-        assert!(release.wait().await.unwrap().success());
+        assert_eq!(output.bytes, b"{}");
         assert_eq!(handshakes(&log), handshake);
         assert_eq!(status_fields(&vfs).await[1], "ready");
         sessions.shutdown().await.unwrap();
