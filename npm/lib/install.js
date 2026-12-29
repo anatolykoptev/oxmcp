@@ -18,16 +18,8 @@ const VENDOR = path.join(ROOT, 'vendor');
 
 // The release workflow packs both binaries into every archive.
 const REQUIRED = ['oxmcp', 'oxmcp-tool'];
-// The Linux release binaries are built on Ubuntu 22.04 (glibc 2.35); see release-build.yml.
-const GLIBC_FLOOR = [2, 35];
+const { glibcFloor: GLIBC_FLOOR, targets: TARGETS } = require('./platforms.json');
 const DOWNLOAD_TIMEOUT_MS = 120000;
-
-const TARGETS = {
-  'darwin-arm64': 'aarch64-apple-darwin',
-  'darwin-x64': 'x86_64-apple-darwin',
-  'linux-arm64': 'aarch64-unknown-linux-gnu',
-  'linux-x64': 'x86_64-unknown-linux-gnu',
-};
 
 // Pure: the reason this Linux libc cannot run the release binaries, or null.
 function libcProblem(header) {
@@ -62,7 +54,7 @@ function target() {
     const problem = libcProblem(process.report && process.report.getReport().header);
     if (problem) throw new Error(problem);
   }
-  return t;
+  return t.target;
 }
 
 // Per-user, versioned: used when the package directory is not writable (a system-wide
