@@ -47,7 +47,7 @@ We agree to restrict the following behaviors in our community. Instances, threat
 
 Tensions can occur between community members even when they are trying their best to collaborate. Not every conflict represents a code of conduct violation, and this Code of Conduct reinforces encouraged behaviors and norms that can help avoid conflicts and minimize harm.
 
-When an incident does occur, it is important to report it promptly. Report it by opening an issue on this repository that asks a maintainer to contact you privately. Do not describe the incident in the issue; say only that you want to report a conduct concern. Private security advisories are for vulnerability reports only.
+To report a conduct concern privately, email the maintainer using the address in the [OxFoundry contact section](https://oxfound.com/#contact). Include only the details you are comfortable sharing and a safe way to reach you. Keep the report out of public issues and pull requests. For a security vulnerability, follow the [security reporting instructions](SECURITY.md).
 
 Community Moderators take reports of violations seriously and will make every effort to respond in a timely manner. They will investigate all reports of code of conduct violations, reviewing messages, logs, and recordings, or interviewing witnesses and other participants. Community Moderators will keep investigation and enforcement actions as transparent as possible while prioritizing safety and confidentiality. In order to honor these values, enforcement actions are carried out in private with the involved parties, but communicating to the whole community may be part of a mutually agreed upon resolution.
 
