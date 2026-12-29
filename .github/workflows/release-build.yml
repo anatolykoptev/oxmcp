@@ -9,8 +9,28 @@ on:
 
 permissions: {}
 
+env:
+  TAG: ${{ github.ref_name }}
+
 jobs:
+  prepare:
+    name: Resolve the release version
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Derive the version from the tag
+        id: tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a release tag in the form vX.Y.Z" >&2
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -31,15 +51,9 @@ jobs:
           - target: x86_64-apple-darwin
             os: macos-26-intel
     env:
-      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
       TARGET: ${{ matrix.target }}
     steps:
-      - name: Derive the version from the tag
-        run: |
-          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-            || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
-          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-
       - name: Checkout the tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,7 +129,7 @@ jobs:
   # npmjs.com names this workflow file (release-build.yml) and the `release` environment.
   publish-registries:
     name: Publish to crates.io and npm
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     environment: release
@@ -126,14 +140,8 @@ jobs:
       group: publish-registries
       cancel-in-progress: false
     env:
-      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - name: Derive the version from the tag
-        run: |
-          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-            || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
-          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-
       - name: Checkout the tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -272,7 +280,7 @@ jobs:
   # build job succeeded, so the tap never names a release with a missing tarball.
   bump-formula:
     name: Bump the Homebrew formula
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -281,14 +289,8 @@ jobs:
       group: bump-formula
       cancel-in-progress: false
     env:
-      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - name: Derive the version from the tag
-        run: |
-          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-            || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
-          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-
       # Scoped to the tap repo and to contents:write, nothing else.
       - name: Mint a token for the tap
         id: tap-token
