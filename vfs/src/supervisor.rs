@@ -33,6 +33,11 @@ pub(crate) trait Link: Send + Sync + 'static {
         None
     }
 
+    /// A notice about the mount that still applies after an idle stop.
+    fn cold_note(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Why the link must not be stopped for being idle, if it must not.
     fn idle_hold(&self) -> Option<String> {
         None
@@ -238,6 +243,7 @@ struct State<L: Link> {
     // When an idle check last found the link held, which counts as use.
     held_at: Instant,
     hold: Option<String>,
+    cold_note: Option<&'static str>,
     // Set while the reaper stops an idle link; holds how the stop ended once it has.
     stopping: Option<watch::Receiver<Option<Result<(), String>>>>,
 }
@@ -334,6 +340,7 @@ impl<L: Link> State<L> {
         self.generation = Generation::new(idle);
         self.held_at = Instant::now();
         self.hold = None;
+        self.cold_note = None;
         self.link = Some(link);
         self.phase = Phase::Running;
         self.since = SystemTime::now();
@@ -432,6 +439,7 @@ impl<L: Link> Supervisor<L> {
             generation: Generation::new(idle.clone()),
             held_at: Instant::now(),
             hold: None,
+            cold_note: None,
             stopping: None,
         }));
         let reaper = idle.as_ref().map(|idle| {
@@ -514,6 +522,7 @@ impl<L: Link> Supervisor<L> {
         finished: watch::Sender<Option<Result<(), String>>>,
     ) {
         let stopped = link.stop().await;
+        let cold_note = link.cold_note();
         if let Err(error) = &stopped {
             crate::report(format_args!("stopping an idle server: {error}"));
         }
@@ -524,6 +533,7 @@ impl<L: Link> Supervisor<L> {
                 state.phase = Phase::Stopped;
                 state.since = SystemTime::now();
                 state.failure = stopped.clone().err();
+                state.cold_note = cold_note;
             }
         }
         finished.send_replace(Some(stopped));
@@ -642,11 +652,11 @@ impl<L: Link> Supervisor<L> {
             phase: state.phase,
             since: state.since,
             failure: state.failure.clone(),
-            note: state
-                .link
-                .as_ref()
-                .filter(|_| state.phase == Phase::Running)
-                .and_then(|link| link.note()),
+            note: match state.phase {
+                Phase::Running => state.link.as_ref().and_then(|link| link.note()),
+                Phase::Stopped if state.failure.is_none() => state.cold_note.map(str::to_owned),
+                _ => None,
+            },
             retry: state.retry,
             hold: state.hold.clone().filter(|_| state.phase == Phase::Running),
         }

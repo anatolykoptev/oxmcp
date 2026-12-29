@@ -1511,6 +1511,8 @@ impl Drop for Live {
     }
 }
 
+const REMOUNT_NOTE: &str = "catalog changed: remount to apply";
+
 impl Link for Live {
     fn is_closed(&self) -> bool {
         self.client.is_transport_closed()
@@ -1582,13 +1584,17 @@ impl Link for Live {
         let background = match &*self.catalog.borrow() {
             CatalogState::Unchecked | CatalogState::Current => None,
             CatalogState::Revalidating => Some("revalidating catalog".to_owned()),
-            CatalogState::Changed => Some("catalog changed: remount to apply".to_owned()),
+            CatalogState::Changed => Some(REMOUNT_NOTE.to_owned()),
             CatalogState::Failed(error) => Some(format!("catalog revalidation failed: {error}")),
         };
         match (change, background) {
             (Some(detail), Some(note)) => Some(format!("{detail} - {note}")),
             (detail, note) => detail.or(note),
         }
+    }
+
+    fn cold_note(&self) -> Option<&'static str> {
+        matches!(*self.catalog.borrow(), CatalogState::Changed).then_some(REMOUNT_NOTE)
     }
 
     fn idle_hold(&self) -> Option<String> {
@@ -2401,7 +2407,7 @@ pub(crate) fn render_status<'a>(
                     None => detail,
                 },
             ),
-            (Phase::Stopped, None) => ("cold", String::new()),
+            (Phase::Stopped, None) => ("cold", snapshot.note.unwrap_or_default()),
         };
         let detail = detail.replace(['\t', '\n'], " ");
         out.push_str(&format!(

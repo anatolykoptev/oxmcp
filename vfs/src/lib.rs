@@ -3081,6 +3081,34 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_stop_keeps_the_remount_notice_for_the_mounted_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let extra = format!(" --request-log {}", log.display());
+        let recorded = idle_args(dir.path(), &extra);
+        let serving = idle_args(dir.path(), &format!("{extra} --tools-only"));
+        populate(&recorded, &log).await;
+        seed(
+            dir.path(),
+            &cache_key("stdio://", &recorded),
+            &cache_key("stdio://", &serving),
+        );
+        let (vfs, sessions) = mount(&serving).await;
+        assert_ne!(call_do_stuff(&vfs).await.status, ToolStatus::Error);
+        idle_decision(&vfs).await;
+        let row = status_fields(&vfs).await;
+        sessions.shutdown().await.unwrap();
+        let expected = "catalog changed: remount to apply";
+        if cfg!(target_os = "macos") && row[1] == "ready" {
+            // An interpreter inside Python.app keeps its process group alive.
+            assert!(row[3].starts_with(&format!("{expected}; idle-blocked: ")));
+        } else {
+            assert_eq!((row[1].as_str(), row[3].as_str()), ("cold", expected));
+        }
+    }
+
     #[tokio::test]
     async fn an_unchanged_catalog_is_fetched_again_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
