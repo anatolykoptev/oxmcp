@@ -726,6 +726,14 @@ fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself
                 "{args:?}: --{name} {} reach the driver as a --fields entry, driver received: {words:?}",
                 if expected_local { "must not" } else { "must" }
             );
+            let forwarded = shell_script(&rendered, &[&["--"][..], args].concat());
+            assert!(forwarded.status.success(), "{args:?} after --");
+            let stdout = std::str::from_utf8(&forwarded.stdout).unwrap();
+            let words: Vec<_> = stdout.split_terminator('\0').collect();
+            assert!(
+                words.ends_with(&["--fields", name, "string", "true"]),
+                "{args:?} after --: {words:?}"
+            );
         }
     }
 }
@@ -821,6 +829,9 @@ fn helper_reads_the_same_options_and_errors_as_the_bash_script() {
         &["--pretty", "--spill=false", "--count", "3", "--size=small"],
         &["--pretty", "false", "--count=1"],
         &["--pretty=yes"],
+        &["--pretty="],
+        &["--help="],
+        &["--spill", "--spill=false"],
         &["--spill=false", "--spill"],
         &["--", "--help", "--pretty"],
         &["--count"],

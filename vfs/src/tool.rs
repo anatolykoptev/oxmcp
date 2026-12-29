@@ -358,7 +358,7 @@ fn script_with_limits(
             .unwrap_or(b"*) value_type='json-only' ;;\n"),
     );
     out.extend_from_slice(b"  esac\n}\n");
-    out.extend_from_slice(include_bytes!("tool.sh"));
+    out.extend_from_slice(TOOL_SCRIPT);
     if let Some(hints) = &hints {
         // The wrapper ends in `exec`, so the trailing comment is never run; it only keeps
         // the read-only hint and schema for the macOS adapter.
@@ -441,8 +441,34 @@ pub fn parse_script(bytes: &[u8]) -> Result<ScriptTool> {
     })
 }
 
-// tool.sh must handle exactly these names before the -- delimiter.
-pub(crate) const RESERVED_LOCAL_OPTIONS: [&str; 3] = ["help", "pretty", "spill"];
+macro_rules! local_options {
+    ($($name:ident => $action:ident),+ $(,)?) => {
+        enum LocalOption { $($action),+ }
+
+        fn local_option(name: &str) -> Option<LocalOption> {
+            match name {
+                $(stringify!($name) => Some(LocalOption::$action),)+
+                _ => None,
+            }
+        }
+
+        #[cfg(test)]
+        const RESERVED_LOCAL_OPTIONS: &[&str] = &[$(stringify!($name)),+];
+
+        pub(crate) const TOOL_SCRIPT: &[u8] = concat!(
+            "set_local_option() {\n  case \"$1\" in\n",
+            $("    '", stringify!($name), "') action=", stringify!($action), " ;;\n",)+
+            "    *) action= ;;\n  esac\n}\n",
+            include_str!("tool.sh")
+        ).as_bytes();
+    };
+}
+
+local_options! {
+    help => Help,
+    pretty => Pretty,
+    spill => Spill,
+}
 
 fn is_option_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['=', '\0'])
@@ -586,30 +612,13 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
 }
 
 #[cfg(test)]
-fn reserved_option_candidates() -> std::collections::BTreeSet<String> {
-    use std::collections::BTreeSet;
-
-    let script = include_str!("tool.sh");
-    // Local options are declared as `$name == <name>`; the only case pattern
-    // dispatched before the delimiter is `--` itself.
-    for line in script.lines().map(str::trim_start) {
-        assert!(
-            !line.starts_with("--") || line.starts_with("--)"),
-            "tool.sh dispatches a local option outside the \"$name == <name>\" format: {line}"
-        );
-    }
-    let mut candidates = BTreeSet::new();
-    const DECLARATION: &str = "$name == ";
-    for (start, _) in script.match_indices(DECLARATION) {
-        let name: String = script[start + DECLARATION.len()..]
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
-            .map(char::from)
-            .collect();
-        candidates.insert(name);
-    }
-    candidates.extend(RESERVED_LOCAL_OPTIONS.iter().map(|name| (*name).to_owned()));
-    candidates
+fn reserved_option_candidates() -> Vec<String> {
+    RESERVED_LOCAL_OPTIONS
+        .iter()
+        .copied()
+        .chain(["compact", "help-text"])
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]

@@ -609,7 +609,7 @@ impl Paths {
                 let available = self
                     .bytes
                     .remaining()
-                    .saturating_sub(include_bytes!("tool.sh").len())
+                    .saturating_sub(crate::tool::TOOL_SCRIPT.len())
                     .saturating_sub(crate::tool::tool_shebang_len(
                         helper,
                         interpreter,
@@ -1743,7 +1743,7 @@ mod tests {
             crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), 32).unwrap();
         let short = Paths {
             bytes: CatalogBudget::with_limit(
-                include_bytes!("tool.sh").len() + helper_bytes + shebang.len() - 1,
+                crate::tool::TOOL_SCRIPT.len() + helper_bytes + shebang.len() - 1,
             ),
             ..Paths::default()
         };
