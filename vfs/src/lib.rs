@@ -61,7 +61,7 @@ pub use mcp::{is_sha256_hex, matches_response_id};
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{
     BearerRefusal, SERVER_FLAG, Server, Sessions, apply_default_cache_dir, bearer_refusal,
-    has_url_credentials, parse_mount, take_token_env,
+    has_url_credentials, parse_mount, parse_mountpoint, take_token_env,
 };
 pub use share::{Caller, ShareUsers, user_name};
 pub use stdio::SHUTDOWN_GRACE;
@@ -2037,7 +2037,6 @@ mod tests {
         assert_eq!(vfs.view().number(), 0);
     }
 
-    #[cfg(unix)]
     fn named_fixture(name: &str) -> Vec<std::ffi::OsString> {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
@@ -3914,23 +3913,20 @@ mod tests {
     #[tokio::test]
     async fn a_deny_pattern_that_matches_nothing_is_reported() {
         let captured = Captured::start();
-        let args = fixture_args(&["--deny-tool", "no_such_tool", "--deny-tool", "lookup"]);
+        let mut args = vec!["/mount".into()];
+        args.extend(named_fixture("docs"));
+        let command = args.iter().position(|arg| arg == "--command").unwrap();
+        args.splice(
+            command..command,
+            ["--deny-tool", "no_such_tool", "--deny-tool", "lookup"].map(Into::into),
+        );
         let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
-        let lines = captured.lines();
         assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.contains("no_such_tool"))
-                .count(),
-            1,
-            "{lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("lookup")),
-            "{lines:?}"
+            captured.lines(),
+            [r#"docs: --deny-tool "no_such_tool" matches no tool"#]
         );
         sessions.shutdown().await.unwrap();
     }

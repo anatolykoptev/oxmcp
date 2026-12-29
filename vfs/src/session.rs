@@ -214,6 +214,10 @@ pub struct Server {
 }
 
 impl Server {
+    fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or("MCP server")
+    }
+
     fn parse(
         name: Option<String>,
         uri: &OsStr,
@@ -456,7 +460,7 @@ impl Server {
         if self.uri == "stdio://" || !(static_token || self.token_source_count() > 0) {
             return Ok(());
         }
-        let label = self.name.as_deref().unwrap_or("MCP server");
+        let label = self.label();
         let Ok(url) = url::Url::parse(&self.uri) else {
             return Ok(());
         };
@@ -477,7 +481,7 @@ impl Server {
     #[cfg(unix)]
     fn check_token_file(&self) -> Result<()> {
         if let Some(file) = &self.token_file {
-            let label = self.name.as_deref().unwrap_or("MCP server");
+            let label = self.label();
             file.read()
                 .map(drop)
                 .with_context(|| format!("bearer token for {label}"))?;
@@ -849,6 +853,12 @@ fn leading_options<'a>(
     ))
 }
 
+/// Check the mount arguments and return the directory without emitting
+/// deprecation warnings. The mount itself reports them once.
+pub fn parse_mountpoint(args: &[OsString]) -> Result<&Path> {
+    Ok(parse_mount_options(args, &mut Deprecated::default())?.0)
+}
+
 /// Parse shared mount arguments, including the mount-wide policy, and return the default
 /// deadline for resource and tool requests. A named server can override the deadline in its
 /// options before `--command`.
@@ -1016,10 +1026,7 @@ struct Connector {
 
 impl Connector {
     fn label(&self) -> String {
-        self.server
-            .name
-            .clone()
-            .unwrap_or_else(|| "MCP server".into())
+        self.server.label().to_owned()
     }
 
     // Held for the whole of a discovery that ends in releasing the server. A cancelled mount
@@ -1215,6 +1222,7 @@ impl Revalidation {
         tokio::time::timeout(
             mcp::TIMEOUT,
             mcp::catalog(
+                server.label(),
                 &source,
                 &server.resources,
                 &server.tool_filter,
@@ -1314,6 +1322,7 @@ impl tree::Reader for Revalidation {
             let (budget, attempt) = (paths.bytes.clone(), paths.reservation());
             let before = budget.remaining();
             let tree = mcp::catalog(
+                server.label(),
                 &source,
                 &server.resources,
                 &server.tool_filter,
@@ -1677,6 +1686,7 @@ async fn prepare_server(
         let replayed = replay.reservation();
         let mounted = recording.digest();
         match mcp::catalog(
+            connector.server.label(),
             &mcp::Source::replay(recording),
             &connector.server.resources,
             &connector.server.tool_filter,
@@ -2031,6 +2041,7 @@ async fn connect_server(
         tokio::time::timeout(
             mcp::TIMEOUT,
             mcp::catalog(
+                server.label(),
                 &source,
                 &server.resources,
                 &server.tool_filter,
@@ -3065,6 +3076,7 @@ mod tests {
             .chain(named)
             .map(OsString::from)
             .collect::<Vec<_>>();
+        assert_eq!(parse_mountpoint(&progressive).unwrap(), Path::new("/mnt"));
         let (_, servers, _, _) = parse_mount(&progressive).unwrap();
         assert!(Server::any_progressive_start(&servers));
         let single = [
@@ -3440,6 +3452,7 @@ mod tests {
                 .chain(["--server", "local", "stdio://", "--command", "program"])
                 .map(OsString::from)
                 .collect();
+            assert_eq!(parse_mountpoint(&args).unwrap(), Path::new("/mount"));
             let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
             assert_eq!(mount, Path::new("/mount"));
             assert_eq!(timeout, Duration::from_secs(30));
@@ -4477,6 +4490,7 @@ mod tests {
         let full = budget.remaining();
         let source = mcp::Source::live(session.peer().clone()).unwrap();
         let tree = mcp::catalog(
+            server.label(),
             &source,
             &server.resources,
             &server.tool_filter,
@@ -4532,6 +4546,7 @@ mod tests {
         let before = budget.remaining();
         let server = &probe.connector.server;
         let tree = mcp::catalog(
+            server.label(),
             &mcp::Source::replay(recording),
             &server.resources,
             &server.tool_filter,

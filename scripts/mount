@@ -2,44 +2,9 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
 # Modified in OxMCP.
 set -euo pipefail
-usage() {
-  echo 'usage: mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]'
-  echo '       mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--request-timeout SECONDS] [OPTIONS...] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]'
-  echo 'Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]'
-}
-if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
-  usage
-  exit 0
-fi
-
-# Print the mountpoint the way parse_mount in vfs/src/session.rs reads the arguments,
-# followed by x so that command substitution keeps trailing newlines in the path.
-timeout_flag() { [[ ${1-} == --request-timeout || ${1-} == --tool-timeout ]]; }
-
-mountpoint() {
-  while [[ ${2-} != --server ]] && ! { timeout_flag "${2-}" && [[ ${4-} == --server ]]; } &&
-        { timeout_flag "${1-}" || [[ ${1-} == --policy-command || ${1-} == --policy-timeout ]]; }; do
-    (( $# >= 2 )) || return 1
-    shift 2
-  done
-  (( $# >= 2 )) || return 1
-  local first=$1
-  shift
-  if timeout_flag "$1" && [[ ${2-} != -- && ${2-} != --resource &&
-        ${2-} != --bearer-token-command && ${3-} == --server ]]; then
-    shift 2
-  fi
-  if [[ $1 == --server ]]; then
-    printf '%sx' "$first"
-  else
-    printf '%sx' "$1"
-  fi
-}
-if ! dir=$(mountpoint "$@"); then
-  usage >&2
-  exit 2
-fi
-dir=${dir%x}
-mkdir -p -- "$dir"
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-exec cargo run --manifest-path "$root/Cargo.toml" --locked -p oxmcp -- mount "$@"
+run=(cargo run --manifest-path "$root/Cargo.toml" --locked)
+if ! { (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; }; then
+  "${run[@]}" --quiet -p oxmcp-vfs --example prepare_mount -- "$@"
+fi
+exec "${run[@]}" -p oxmcp -- mount "$@"
