@@ -2623,10 +2623,24 @@ mod tests {
         assert_eq!(opened.err(), Some(FsError::Io));
         assert_eq!(status_fields(&vfs).await[1], "starting");
 
+        // Opening the gate lets Python start. Wait for that same start to finish without
+        // sending another request or charging interpreter startup to the next call.
         let mut release = open_gate(&gate);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            assert!(release.wait().await.unwrap().success());
+            while vfs.supervisors[0].snapshot().phase == supervisor::Phase::Starting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the start must outlive the timed-out requests");
+        let status = status_fields(&vfs).await;
+        assert_eq!(status[1], "ready", "{status:?}");
+        assert!(!logged(&log).iter().any(|m| m == "tools/call"));
+
         let output = call_do_stuff(&vfs).await;
         assert_ne!(output.status, ToolStatus::Error);
-        assert!(release.wait().await.unwrap().success());
+        assert_eq!(output.bytes, b"{}");
         assert_eq!(handshakes(&log), handshake);
         assert_eq!(status_fields(&vfs).await[1], "ready");
         sessions.shutdown().await.unwrap();
