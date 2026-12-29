@@ -3,7 +3,7 @@ name: Triage
 
 on:
   pull_request:
-    types: [opened, edited, reopened, ready_for_review]
+    types: [opened, edited, reopened, ready_for_review, synchronize]
   schedule:
     - cron: "0 19 * * *"
   workflow_dispatch:
