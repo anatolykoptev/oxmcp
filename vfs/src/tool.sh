@@ -64,6 +64,8 @@ while (( $# )); do
         shift
         continue
         ;;
+      '') ;;
+      *) usage_error "Unsupported local option --$name." ;;
     esac
   fi
 

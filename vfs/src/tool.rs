@@ -442,22 +442,22 @@ pub fn parse_script(bytes: &[u8]) -> Result<ScriptTool> {
 }
 
 macro_rules! local_options {
-    ($($name:literal => $action:ident),+ $(,)?) => {
+    ($($name:ident => $action:ident),+ $(,)?) => {
         enum LocalOption { $($action),+ }
 
         fn local_option(name: &str) -> Option<LocalOption> {
             match name {
-                $($name => Some(LocalOption::$action),)+
+                $(stringify!($name) => Some(LocalOption::$action),)+
                 _ => None,
             }
         }
 
         #[cfg(test)]
-        const RESERVED_LOCAL_OPTIONS: &[&str] = &[$($name),+];
+        const RESERVED_LOCAL_OPTIONS: &[&str] = &[$(stringify!($name)),+];
 
         pub(crate) const TOOL_SCRIPT: &[u8] = concat!(
             "set_local_option() {\n  case \"$1\" in\n",
-            $("    '", $name, "') action=", stringify!($action), " ;;\n",)+
+            $("    '", stringify!($name), "') action=", stringify!($action), " ;;\n",)+
             "    *) action= ;;\n  esac\n}\n",
             include_str!("tool.sh")
         ).as_bytes();
@@ -465,9 +465,9 @@ macro_rules! local_options {
 }
 
 local_options! {
-    "help" => Help,
-    "pretty" => Pretty,
-    "spill" => Spill,
+    help => Help,
+    pretty => Pretty,
+    spill => Spill,
 }
 
 fn is_option_name(name: &str) -> bool {
