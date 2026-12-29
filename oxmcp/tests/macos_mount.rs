@@ -1187,11 +1187,33 @@ sys.exit(child.wait(timeout=10))"#,
                     json!({"foo": 19})
                 );
                 let held = File::open(&mount.root)?;
+                // A LaunchAgent that opens its own NFS volume can block on a privacy prompt.
+                // Our open directory is a positive control for the volume lookup.
+                let files = run_command(
+                    Command::new("/usr/sbin/lsof")
+                        .args(["-nP", "-Fp", "+f", "--"])
+                        .arg(&mount.root),
+                )?;
+                let pids = stdout(&files)?;
+                assert!(
+                    pids.lines()
+                        .any(|line| line == format!("p{}", std::process::id()))
+                );
+                assert!(
+                    !pids
+                        .lines()
+                        .any(|line| line == format!("p{}", mount.child.id())),
+                    "the owner opened its own network volume before shutdown"
+                );
                 stdout(&run_command(
                     Command::new(ADAPTER)
                         .env_remove("TMPDIR")
                         .args(["unmount", &mount.child.id().to_string()]),
                 )?)?;
+                assert!(
+                    !is_mounted(&mount.root)?,
+                    "unmount returned with a live volume"
+                );
                 mount.wait_clean()?;
                 drop(held);
                 continue;

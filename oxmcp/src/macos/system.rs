@@ -8,7 +8,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -22,6 +21,7 @@ use tokio::time::timeout;
 
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
 const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const MOUNT_POLL: Duration = Duration::from_millis(250);
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_SOCKET_PATH: usize = 103;
 const MOUNT_OPTIONS: &str = "vers=3,proto=ticotsord,ro,nobrowse,nofollow,locallocks,rdirplus,soft,intr,timeo=10,retrans=5,deadtimeout=10,retrycnt=0,actimeo=1,mutejukebox";
@@ -148,7 +148,14 @@ pub async fn receive_stop(listener: &UnixListener) -> io::Result<()> {
                 .await
                 .is_ok_and(|byte| matches!(byte, Ok(b'S')))
         {
-            let _ = timeout(CONTROL_TIMEOUT, client.write_all(b"K")).await;
+            if timeout(CONTROL_TIMEOUT, client.write_all(b"K"))
+                .await
+                .is_ok_and(|result| result.is_ok())
+            {
+                // The caller keeps the stream open while it detaches the volume.
+                // Older clients close it as soon as they receive the acknowledgement.
+                let _ = timeout(UNMOUNT_TIMEOUT, client.read_u8()).await;
+            }
             return Ok(());
         }
     }
@@ -202,22 +209,28 @@ pub async fn unmount_pid(pid: u32) -> Result<()> {
             continue;
         }
         let attempt = async {
-            let mut stream = UnixStream::connect(path.join(CONTROL_SOCKET)).await?;
+            let directory = path.canonicalize()?;
+            let mut stream = UnixStream::connect(directory.join(CONTROL_SOCKET)).await?;
             let peer = stream.peer_cred()?;
             ensure!(
                 peer.uid() == uid() && peer.pid() == Some(pid as i32),
                 "unexpected mount process"
             );
+            let source = MountSource::new(&directory.join(NFS_SOCKET), false)?;
+            let mounted = source.mounted()?;
             stream.write_all(b"S").await?;
             ensure!(stream.read_u8().await? == b'K', "mount refused to stop");
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>((stream, mounted))
         };
-        if timeout(CONTROL_TIMEOUT, attempt)
-            .await
-            .is_ok_and(|result| result.is_ok())
-        {
-            return Ok(());
-        }
+        let Ok(Ok((_control, mounted))) = timeout(CONTROL_TIMEOUT, attempt).await else {
+            continue;
+        };
+        // A LaunchAgent may need permission to open its own network volume.
+        // The caller uses its own access, after the owner accepts the request.
+        return match mounted {
+            Some(mut volume) => volume.unmount(None).await,
+            None => Ok(()), // The owner accepted a stop during startup.
+        };
     }
     bail!("no oxmcp listening for PID {pid}");
 }
@@ -559,7 +572,7 @@ pub struct MountSource {
 
 impl MountSource {
     pub fn new(path: &Path, progressive: bool) -> Result<Self> {
-        let path = path.to_str().expect("checked Unix socket path");
+        let path = path.to_str().context("Unix socket path must be UTF-8")?;
         Ok(Self {
             name: format!("<{path}>:/"),
             options: mount_options(path, progressive),
@@ -568,32 +581,28 @@ impl MountSource {
         })
     }
 
-    pub fn mounted(&self, point: &Mountpoint) -> Result<Option<Mounted>> {
-        mount_table()
+    pub fn mounted(&self) -> Result<Option<Mounted>> {
+        let mut matching = mount_table()
             .context("reading the mount table")?
             .into_iter()
-            .find(|entry| entry.kind == b"nfs" && entry.source == self.name.as_bytes())
-            .map(|entry| {
-                let root = open_mount_root(&entry, &point.dir)
-                    .with_context(|| format!("opening NFS root {}", entry.path.display()))?;
-                Ok(Mounted {
-                    entry,
-                    root: Arc::new(root),
-                    funmount: self.funmount,
-                    unmounting: None,
-                    ordinary_unmount_error: None,
-                })
-            })
-            .transpose()
+            .filter(|entry| entry.kind == b"nfs" && entry.source == self.name.as_bytes());
+        let entry = matching.next();
+        ensure!(
+            matching.next().is_none(),
+            "multiple mounts for the NFS socket"
+        );
+        Ok(entry.map(|entry| Mounted {
+            entry,
+            funmount: self.funmount,
+            unmounting: None,
+        }))
     }
 }
 
 pub struct Mounted {
     entry: MountEntry,
-    root: Arc<File>,
     funmount: Funmount,
-    unmounting: Option<JoinHandle<io::Result<()>>>,
-    ordinary_unmount_error: Option<anyhow::Error>,
+    unmounting: Option<JoinHandle<Result<()>>>,
 }
 
 impl Mounted {
@@ -602,55 +611,80 @@ impl Mounted {
     }
 
     pub fn present(&self) -> io::Result<bool> {
-        Ok(self.current()?.is_some())
+        Ok(self.entry.current()?.is_some())
     }
 
+    pub async fn unmount(&mut self, point: Option<&Mountpoint>) -> Result<()> {
+        let Some(entry) = self
+            .entry
+            .current()
+            .context("reading the mount table before unmounting")?
+        else {
+            return Ok(());
+        };
+        let worker = match &mut self.unmounting {
+            Some(worker) => worker,
+            None => {
+                let mountpoint = point.map(|point| point.dir.try_clone()).transpose()?;
+                let funmount = self.funmount;
+                // Opening the NFS root can wait on a system permission dialog.
+                // Keep one worker across timeouts so external unmounts are observed.
+                self.unmounting.insert(tokio::task::spawn_blocking(move || {
+                    entry.detach(funmount, mountpoint.as_ref())
+                }))
+            }
+        };
+        // An external unmount can be waiting for this process to release an
+        // in-progress root open. Once the kernel removes the volume, let the
+        // owner exit without waiting for that open to return.
+        let mut poll = tokio::time::interval(MOUNT_POLL);
+        let wait = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    joined = &mut *worker => return Some(joined),
+                    _ = poll.tick(), if point.is_some() => {
+                        if matches!(self.entry.current(), Ok(None)) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        };
+        let Some(joined) = timeout(UNMOUNT_TIMEOUT, wait)
+            .await
+            .context("unmount timed out")?
+        else {
+            return Ok(());
+        };
+        self.unmounting = None;
+        joined.context("unmount worker")?
+    }
+}
+
+impl MountEntry {
     fn current(&self) -> io::Result<Option<MountEntry>> {
         Ok(mount_table()?.into_iter().find(|entry| {
-            entry.fsid == self.entry.fsid
-                && entry.kind == self.entry.kind
-                && entry.source == self.entry.source
+            entry.fsid == self.fsid && entry.kind == self.kind && entry.source == self.source
         }))
     }
 
-    pub async fn unmount(&mut self) -> Result<()> {
-        loop {
-            if !self
-                .present()
-                .context("reading the mount table before unmounting")?
-            {
-                return Ok(());
-            }
-            let worker = self.unmounting.get_or_insert_with(|| {
-                let funmount = self.funmount;
-                let root = self.root.clone();
-                let force = self.ordinary_unmount_error.is_some();
-                tokio::task::spawn_blocking(move || unmount_fd(funmount, &root, force))
-            });
-            let joined = timeout(UNMOUNT_TIMEOUT, worker)
-                .await
-                .context("unmount timed out")?;
-            self.unmounting = None;
-            let result = joined
-                .context("unmount worker")
-                .and_then(|result| result.context("unmounting by descriptor"));
-            let Err(error) = result else {
-                return Ok(());
-            };
-            if let Some(ordinary) = self.ordinary_unmount_error.take() {
-                let Some(current) = self
-                    .current()
-                    .context("reading the mount table after unmounting")?
-                else {
-                    return Ok(());
-                };
-                bail!(
-                    "{} is still mounted after umount ({ordinary:#}) and forced umount ({error:#})",
-                    current.path.display()
-                );
-            }
-            self.ordinary_unmount_error = Some(error);
+    fn detach(&self, funmount: Funmount, mountpoint: Option<&File>) -> Result<()> {
+        let root = open_mount_root(self, mountpoint)
+            .with_context(|| format!("opening NFS root {}", self.path.display()))?;
+        let Err(ordinary) = unmount_fd(funmount, &root, false) else {
+            return Ok(());
+        };
+        if self.current()?.is_some()
+            && let Err(error) = unmount_fd(funmount, &root, true)
+            && let Some(current) = self.current()?
+        {
+            bail!(
+                "{} is still mounted after umount ({ordinary}) and forced umount ({error})",
+                current.path.display()
+            );
         }
+        Ok(())
     }
 }
 
@@ -665,16 +699,19 @@ fn descriptor_unmount() -> Option<Funmount> {
     Some(unsafe { std::mem::transmute::<*mut libc::c_void, Funmount>(symbol) })
 }
 
-fn open_mount_root(entry: &MountEntry, mountpoint: &File) -> Result<File> {
+fn open_mount_root(entry: &MountEntry, mountpoint: Option<&File>) -> Result<File> {
     const FLAGS: libc::c_int = libc::O_EVTONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
     let direct = File::options()
         .read(true)
         .custom_flags(FLAGS)
         .open(&entry.path)
-        .and_then(|root| check_mount_root(root, entry.fsid));
+        .and_then(|root| check_mount_root(root, entry));
     match direct {
         Ok(root) => Ok(root),
         Err(direct_error) => {
+            let Some(mountpoint) = mountpoint else {
+                return Err(direct_error.into());
+            };
             // SAFETY: mountpoint is open; lookup of "." crosses into the mounted root.
             let fd = unsafe {
                 libc::openat(
@@ -687,7 +724,7 @@ fn open_mount_root(entry: &MountEntry, mountpoint: &File) -> Result<File> {
                 Err(io::Error::last_os_error())
             } else {
                 // SAFETY: openat returned a new descriptor owned by this caller.
-                check_mount_root(unsafe { File::from_raw_fd(fd) }, entry.fsid)
+                check_mount_root(unsafe { File::from_raw_fd(fd) }, entry)
             };
             root.with_context(|| {
                 format!(
@@ -698,14 +735,18 @@ fn open_mount_root(entry: &MountEntry, mountpoint: &File) -> Result<File> {
     }
 }
 
-fn check_mount_root(root: File, fsid: Fsid) -> io::Result<File> {
+fn check_mount_root(root: File, entry: &MountEntry) -> io::Result<File> {
     let fd = root.as_raw_fd();
     let mut stats = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: stats is writable and root keeps fd open.
     if unsafe { libc::fstatfs(fd, stats.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { stats.assume_init().f_fsid } != fsid {
+    // SAFETY: the successful fstatfs call initialized the output buffer.
+    let stats = unsafe { stats.assume_init() };
+    // SAFETY: successful fstatfs returns a terminated mount source.
+    let source = unsafe { CStr::from_ptr(stats.f_mntfromname.as_ptr()) };
+    if stats.f_fsid != entry.fsid || source.to_bytes() != entry.source || stats.f_owner != uid() {
         return Err(io::Error::other("mount identity changed"));
     }
     Ok(root)

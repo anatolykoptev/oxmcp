@@ -81,8 +81,7 @@ pub fn run() -> Result<()> {
         tokio::runtime::Builder::new_multi_thread()
     };
     if background {
-        // Opening the mounted root blocks the launcher until the NFS task responds.
-        // Keep its worker separate without creating a thread for every CPU.
+        // Serve NFS independently of the launcher without a thread for every CPU.
         builder.worker_threads(1);
     }
     let runtime = builder.enable_all().build()?;
@@ -199,9 +198,18 @@ async fn mount(args: &[OsString], background: bool) -> Result<()> {
             _ = signals.wait() => Ok(()),
             result = system::receive_stop(&control) => result.context("receiving a stop request"),
         };
+        let mut listening = result.is_ok();
         let _ = control_result.send(result);
         request_stop.send_replace(true);
-        signals.wait().await;
+        // A signal can arrive before an interactive unmount. Keep accepting
+        // the authenticated caller while macOS waits for a permission decision.
+        loop {
+            tokio::select! {
+                biased;
+                _ = signals.wait() => break,
+                result = system::receive_stop(&control), if listening => listening = result.is_ok(),
+            }
+        }
         force.notify_one();
     });
     let outcome = async {
@@ -262,7 +270,7 @@ async fn serve(
         }
         let entry = mounted.insert(
             source
-                .mounted(point)?
+                .mounted()?
                 .context("NFS mount did not appear in the mount table")?,
         );
         point.verify_mounted_at(entry.path())?;
@@ -276,7 +284,7 @@ async fn serve(
                 std::process::id()
             ));
         }
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(system::MOUNT_POLL);
         let active = async {
             let mut reported = false;
             loop {
@@ -320,10 +328,10 @@ async fn serve(
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 if mounted.is_none() {
-                    mounted = source.mounted(point)?;
+                    mounted = source.mounted()?;
                 }
                 match &mut mounted {
-                    Some(entry) => entry.unmount().await,
+                    Some(entry) => entry.unmount(Some(point)).await,
                     None => Ok(()),
                 }
             };
