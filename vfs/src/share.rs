@@ -1,9 +1,11 @@
 // Modified in OxMCP.
 use std::collections::BTreeSet;
 
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 #[cfg(not(unix))]
 use anyhow::bail;
-use anyhow::{Context, Result};
 
 /// The local users and groups a mount shares with, resolved at startup from
 /// `--share-user` and `--share-group`. They add to the mounting user and root,
