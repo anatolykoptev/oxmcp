@@ -2,6 +2,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
+use super::{LocalOption, local_option};
+
 /// Arguments of a mounted tool, parsed as the generated script parses them.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ToolArgs {
@@ -53,17 +55,9 @@ pub fn parse_tool_args(
     let mut local_options = true;
     while let Some((arg, rest)) = args.split_first() {
         args = rest;
-        if local_options {
-            if arg == "--help" {
-                return Ok(ToolArgs::Help);
-            }
-            if arg.as_encoded_bytes().starts_with(b"--help=") {
-                return Err("--help takes no value.".into());
-            }
-            if arg == "--" {
-                local_options = false;
-                continue;
-            }
+        if local_options && arg == "--" {
+            local_options = false;
+            continue;
         }
         if !arg.as_encoded_bytes().starts_with(b"--") {
             if !fields.is_empty() {
@@ -82,15 +76,18 @@ pub fn parse_tool_args(
         if name.is_empty() {
             return Err("Expected a name after --.".into());
         }
-        if local_options && (name == "pretty" || name == "spill") {
-            let seen = if name == "pretty" { pretty } else { spill };
-            let (parsed, rest) = local_boolean(args, value, name, seen.is_some())?;
+        if local_options && let Some(action) = local_option(name) {
+            let flag = match action {
+                LocalOption::Help if value.is_some() => {
+                    return Err(format!("--{name} takes no value."));
+                }
+                LocalOption::Help => return Ok(ToolArgs::Help),
+                LocalOption::Pretty => &mut pretty,
+                LocalOption::Spill => &mut spill,
+            };
+            let (parsed, rest) = local_boolean(args, value, name, flag.is_some())?;
             args = rest;
-            if name == "pretty" {
-                pretty = Some(parsed);
-            } else {
-                spill = Some(parsed);
-            }
+            *flag = Some(parsed);
             continue;
         }
 

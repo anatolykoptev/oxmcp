@@ -410,7 +410,7 @@ fn schema(
         let named = flags && option_type != "json-only" && super::is_option_name(name);
         let prefix = if !named {
             ""
-        } else if super::RESERVED_LOCAL_OPTIONS.contains(name) {
+        } else if super::local_option(name).is_some() {
             "-- --"
         } else {
             "--"

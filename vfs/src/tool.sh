@@ -1,4 +1,4 @@
-# The generator supplies driver, default_stdin and set_value_type.
+# The generator supplies driver, default_stdin, set_local_option and set_value_type.
 show_help() {
   local line
   {
@@ -40,36 +40,31 @@ while (( $# )); do
   option=${1#--}
   name=${option%%=*}
   [[ -n $name ]] || usage_error 'Expected a name after --.'
-  if [[ $local_options == true && $name == help ]]; then
-    [[ $option != *=* ]] || usage_error '--help takes no value.'
-    show_help
-    exit
-  fi
-  if [[ $local_options == true && $name == pretty ]]; then
-    [[ -z $pretty ]] || usage_error 'Duplicate option --pretty.'
-    pretty=true
-    if [[ $option == *=* ]]; then
-      pretty=${option#*=}
-    elif [[ ${2-} == true || ${2-} == false ]]; then
-      shift
-      pretty=$1
-    fi
-    [[ $pretty == true || $pretty == false ]] || usage_error '--pretty expects true or false.'
-    shift
-    continue
-  fi
-  if [[ $local_options == true && $name == spill ]]; then
-    [[ -z $spill ]] || usage_error 'Duplicate option --spill.'
-    spill=true
-    if [[ $option == *=* ]]; then
-      spill=${option#*=}
-    elif [[ ${2-} == true || ${2-} == false ]]; then
-      shift
-      spill=$1
-    fi
-    [[ $spill == true || $spill == false ]] || usage_error '--spill expects true or false.'
-    shift
-    continue
+  if [[ $local_options == true ]]; then
+    set_local_option "$name"
+    case $action in
+      Help)
+        [[ $option != *=* ]] || usage_error "--$name takes no value."
+        show_help
+        exit
+        ;;
+      Pretty|Spill)
+        if [[ ( $action == Pretty && -n $pretty ) || ( $action == Spill && -n $spill ) ]]; then
+          usage_error "Duplicate option --$name."
+        fi
+        value=true
+        if [[ $option == *=* ]]; then
+          value=${option#*=}
+        elif [[ ${2-} == true || ${2-} == false ]]; then
+          shift
+          value=$1
+        fi
+        [[ $value == true || $value == false ]] || usage_error "--$name expects true or false."
+        if [[ $action == Pretty ]]; then pretty=$value; else spill=$value; fi
+        shift
+        continue
+        ;;
+    esac
   fi
 
   (( ${#raw[@]} == 0 )) || usage_error 'Pass one JSON object, or use --name VALUE options.'
