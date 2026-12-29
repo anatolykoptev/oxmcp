@@ -5,7 +5,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: oxred-${{ github.event.pull_request.number }}
+  # A rerun keeps its original commit. It must never cancel a newer push.
+  group: oxred-${{ github.event.pull_request.number }}-${{ github.run_attempt > 1 && github.run_id || 'head' }}
   cancel-in-progress: true
 
 permissions:
@@ -27,6 +28,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          # Update this pin with the other Rust workflows, including preflight.yml.
           toolchain: 1.100.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
