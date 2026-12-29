@@ -143,6 +143,8 @@ The shim opens the published path with `GENERIC_READ` and `FILE_FLAG_OPEN_REPARS
 
 A successful tool result with no content or structured value prints `[]`. This includes replies with only `_meta`.
 
+For large results, OxMCP saves the output in a temporary file and prints a preview. It creates the file with a protected access list that grants full access only to the current user. This also applies to image and audio files. If the volume cannot store access lists, OxMCP stops before writing the result. Choose a temporary directory on a volume that supports Windows file permissions. For text and JSON, `--spill=false` keeps the full result on standard output.
+
 With the test server, use `.\tools\do_stuff.exe '{"foo":17}'` in PowerShell 7.3 or later with default settings, or `.\tools\do_stuff.exe '{\"foo\":17}'` in Windows PowerShell 5.1, PowerShell 7.0 to 7.2 with default settings, and with `$PSNativeCommandArgumentPassing = 'Legacy'`.
 
 ## Build and test

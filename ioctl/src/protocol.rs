@@ -573,10 +573,16 @@ impl<'a> SpillFiles<'a> {
     /// result never search from the start again; only a run of taken names fails.
     fn create(&mut self, extension: &str, next: &mut u32) -> Result<(PathBuf, std::fs::File)> {
         const TAKEN_LIMIT: u32 = 64;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
+        #[cfg(windows)]
+        let options = crate::windows::security::SpillOptions::new()?;
+        #[cfg(not(windows))]
+        let options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            options
+        };
         let pid = std::process::id();
         for _ in 0..TAKEN_LIMIT {
             let path = self
@@ -589,6 +595,10 @@ impl<'a> SpillFiles<'a> {
                 result => {
                     let file = result.with_context(|| format!("creating {}", path.display()))?;
                     self.created.0.push(path.clone());
+                    // Register the empty file for cleanup before checking the
+                    // actual volume, which may ignore security descriptors.
+                    #[cfg(windows)]
+                    crate::windows::security::require_persistent_acls(&file)?;
                     return Ok((path, file));
                 }
             }
@@ -1007,6 +1017,9 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    use crate::windows::security::assert_owner_only;
+
     #[test]
     fn large_success_results_spill_to_a_file() {
         let big = "x".repeat(64 * 1024);
@@ -1022,7 +1035,7 @@ mod tests {
         assert_eq!(size, big.len());
         assert_eq!(head, &big.as_bytes()[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), big.as_bytes());
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_owner_only(&path);
 
         // A JSON result spills to a .json file holding exactly the printed bytes.
@@ -1033,7 +1046,7 @@ mod tests {
         assert_eq!(size, expected.len());
         assert_eq!(head, &expected[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), expected);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_owner_only(&path);
 
         // The indented format spills the same JSON value.
@@ -1167,7 +1180,7 @@ mod tests {
         assert_eq!(printed[1]["bytes"], 2000);
         assert_eq!(printed[1]["path"].as_str(), Some(path.to_str().unwrap()));
         assert_eq!(std::fs::read(&path).unwrap(), data);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_owner_only(&path);
 
         // The indented format spills the same way, under the next free name.
