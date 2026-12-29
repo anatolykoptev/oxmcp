@@ -5,7 +5,7 @@ On macOS oxmcp uses the NFS client built into the system. `oxmcp` serves a read-
 
 ## Install and quick start
 
-OxMCP mounts through the NFS client built into macOS, so it needs no kernel extension, macFUSE or administrator rights. It needs macOS 26 or later and was tested on macOS 27 on Apple silicon. Install it as described in the [README](../README.md#install). Keep `oxmcp` and `oxmcp-tool` in the same directory. macOS refuses to run binaries from an archive downloaded with a browser until you run `xattr -d com.apple.quarantine oxmcp oxmcp-tool`; `curl -LO` avoids it. The commands below use the paths of a source build.
+OxMCP needs macOS 26 or later. It uses the built-in NFS client and needs no kernel extension, macFUSE or administrator rights. See the [installation options](../README.md#install) or [install without Homebrew](#installing-without-homebrew). The commands below use the paths of a source build.
 
 To build from source, install the Xcode command line tools and stable Rust.
 
@@ -425,6 +425,32 @@ For a client that filters large replies locally, run `oxmcp-tool session TOOL_PA
 
 The 64 MiB budget covers buffered arguments and results. Over stdio, parsed arguments count until the write completes or is skipped. The serialized JSON-RPC buffer is outside the budget. A write to a stdio server that stops reading keeps its reservation and memory until the server reads it or the mount stops. Such servers can use up the budget. Over HTTP, the MCP client library also keeps a copy of the arguments and the serialized request body while the POST is in flight, outside the budget. Decoded MCP responses are counted once written into the result buffer.
 
+## Installing without Homebrew
+
+If Homebrew stalls after the download and checksum, stop the install before trying another method. You can run the release binaries directly. Leave the Homebrew sandbox and macOS security settings in place.
+
+Sign in to the [GitHub CLI](https://cli.github.com/) and run this in an empty directory. The verification step checks the release tag, repository and build workflow before extraction.
+
+```sh
+repo=anatolykoptev/oxmcp
+tag=$(gh release view --repo "$repo" --json tagName --jq .tagName)
+case $(uname -m) in
+  arm64) target=aarch64-apple-darwin ;;
+  x86_64) target=x86_64-apple-darwin ;;
+  *) target= ;;
+esac
+dir="oxmcp-${tag#v}-$target"
+test -n "$tag" && test -n "$target" &&
+  gh release download "$tag" --repo "$repo" --pattern "$dir.tar.gz" &&
+  gh attestation verify "$dir.tar.gz" --repo "$repo" \
+    --source-ref "refs/tags/$tag" --deny-self-hosted-runners \
+    --signer-workflow "$repo/.github/workflows/release-build.yml" &&
+  tar -xzf "$dir.tar.gz" &&
+  "./$dir/oxmcp" --version
+```
+
+If verification fails, stop. Once the command prints the version, keep `oxmcp` and `oxmcp-tool` together. To use this copy in the current shell, run `export PATH="$PWD/$dir:$PATH"` and check `command -v oxmcp`. Existing mounts keep their running version until you remount them.
+
 ## Build and test
 
 The build needs Rust stable and the Xcode command line tools. Mounting needs Python 3 only for the test server.
@@ -444,4 +470,4 @@ The vendored NFS server is outside the workspace and has no lock file of its own
 
 `scripts/release-macos VERSION COMMIT OUTDIR` builds the macOS zip on a Mac from a git checkout. It exports the commit, vendors every Rust dependency, writes `THIRD-PARTY-NOTICES.txt` for the macOS target and builds both executables offline for `aarch64-apple-darwin`. The zip contains `oxmcp`, `oxmcp-tool`, `LICENSE`, `NOTICE`, `README.md`, this note, `THIRD-PARTY-NOTICES.txt`, and the license and change list of nfs3_server under `third_party/nfs3_server/`, with a SHA-256 file next to it. The script publishes both files without replacing existing ones. The source zip of a release comes from `scripts/release-windows` and is the same for both platforms.
 
-The executables are signed ad hoc and are not notarized. A zip downloaded with a browser is quarantined, and macOS then refuses to run the binaries. Download it with `curl -LO`, or run `xattr -d com.apple.quarantine oxmcp oxmcp-tool` after unpacking.
+GitHub releases use [`.tar.gz` archives](#installing-without-homebrew) for both Apple silicon and Intel. The macOS binaries are signed ad hoc and have no Apple notarization. If macOS blocks a binary, keep the security checks enabled and [build from source](#build-and-test).
