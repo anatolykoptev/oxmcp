@@ -1,5 +1,6 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -226,6 +227,7 @@ impl Call {
 }
 
 // Peel the leading output flags off the helper arguments a generated script passes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn split_output_flags(mut args: &[OsString]) -> (bool, bool, &[OsString]) {
     let mut pretty = false;
     let mut spill = true;
