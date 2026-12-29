@@ -670,8 +670,15 @@ impl MountEntry {
     }
 
     fn detach(&self, funmount: Funmount, mountpoint: Option<&File>) -> Result<()> {
-        let root = open_mount_root(self, mountpoint)
-            .with_context(|| format!("opening NFS root {}", self.path.display()))?;
+        let root = match open_mount_root(self, mountpoint) {
+            Ok(root) => root,
+            // Older owners start detaching immediately after acknowledging the request.
+            Err(_) if self.current()?.is_none() => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("opening NFS root {}", self.path.display()));
+            }
+        };
         let Err(ordinary) = unmount_fd(funmount, &root, false) else {
             return Ok(());
         };
