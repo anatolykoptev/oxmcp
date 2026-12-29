@@ -3,7 +3,7 @@
   <a href="https://oxfound.com/products/oxmcp">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/images/oxmcp-header-dark.png">
-      <img src="docs/images/oxmcp-header-light.png" width="310" alt="OxFoundry / OxMCP">
+      <img src="docs/images/oxmcp-header-light.png" width="310" alt="OxMCP">
     </picture>
   </a>
 </p>
