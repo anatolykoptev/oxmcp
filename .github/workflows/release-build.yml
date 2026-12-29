@@ -1,20 +1,20 @@
 name: release-build
 
-# Starts on the tag release-please creates with the App token (a GITHUB_TOKEN tag would not
-# trigger it). Triggering on the tag makes github.sha the tagged commit, so the provenance
-# attestation names exactly the commit that was built.
+# The published event carries the tagged commit SHA and ref for provenance.
+# A tag alone has no release to receive the archives.
 on:
-  push:
-    tags: ['v*']
+  release:
+    types: [published]
 
 permissions: {}
 
 env:
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ github.event.release.tag_name }}
 
 jobs:
   prepare:
     name: Resolve the release version
+    if: startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     outputs:
@@ -109,17 +109,11 @@ jobs:
         with:
           subject-path: dist/oxmcp-${{ env.VERSION }}-${{ matrix.target }}.tar.gz
 
-      # release-please creates the tag and the release together, but the tag push can reach
-      # this job a moment first; wait for the release before uploading.
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           name="oxmcp-${VERSION}-${TARGET}"
-          for _ in $(seq 1 30); do
-            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
-            sleep 10
-          done
           gh release upload "$TAG" "dist/${name}.tar.gz" "dist/${name}.tar.gz.sha256" \
             --repo "$GITHUB_REPOSITORY" --clobber
 

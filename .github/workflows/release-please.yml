@@ -23,9 +23,8 @@ jobs:
       prs_created: ${{ steps.release.outputs.prs_created }}
       pr_branch: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
     steps:
-      # An App token, not GITHUB_TOKEN: PRs and tags made with GITHUB_TOKEN do not start
-      # workflow runs, so the release PR would get no checks and the tag would not start
-      # release-build.yml. Scoped to what release-please writes: tag + release, PR, labels.
+      # The App token lets release PRs start their checks and a published
+      # release start release-build.yml. Grant only release-please's writes.
       - name: Mint the release bot token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: bot-token
