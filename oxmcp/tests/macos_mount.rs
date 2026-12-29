@@ -1108,22 +1108,26 @@ END"#,
                 assert_eq!(replies[2], json!({"ok":true,"result":{"foo":19}}));
                 let alias = dir.join("tool-alias");
                 symlink(mount.root.join("tools/do_stuff"), &alias)?;
-                // The pipe drains after the script metadata is read. Hold EOF
-                // until the alias is gone so the call must use the open file.
+                // A full pipe blocks the next atomic write until the helper
+                // reads stdin. Remove the alias before sending EOF.
                 let pinned = run_command(
                     Command::new("python3")
                         .args([
                             "-I",
                             "-c",
-                            r#"import os, select, subprocess, sys, time
+                            r#"import os, subprocess, sys
 helper, alias = sys.argv[1:]
 reader, writer = os.pipe()
-os.write(writer, b'{"foo":17}')
+chunk = os.fpathconf(writer, "PC_PIPE_BUF")
+os.set_blocking(writer, False)
+try:
+    while os.write(writer, b" " * chunk):
+        pass
+except BlockingIOError:
+    os.set_blocking(writer, True)
 child = subprocess.Popen([helper, "script", alias, "-"], stdin=reader)
-while select.select([reader], [], [], 0)[0]:
-    if child.poll() is not None:
-        sys.exit("helper exited before reading the arguments")
-    time.sleep(0.01)
+os.close(reader)
+os.write(writer, b'{"foo":17}'.ljust(chunk))
 os.unlink(alias)
 os.close(writer)
 sys.exit(child.wait(timeout=10))"#,
