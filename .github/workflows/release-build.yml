@@ -119,7 +119,7 @@ jobs:
         run: make test-live
 
       - name: Build
-        run: cargo build --locked --release -p oxmcp -p oxmcp-tool
+        run: make build-release
 
       - name: Check the binary reports the tag's version
         run: test "$(./target/release/oxmcp --version)" = "$VERSION"
