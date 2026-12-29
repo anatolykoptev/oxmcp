@@ -1393,6 +1393,7 @@ pub(crate) fn selected_tool<'a>(entries: &'a [Value], name: &str) -> Result<Opti
 
 /// Snapshot enumerable names and optionally include concrete URIs from resource templates.
 pub(crate) async fn catalog(
+    label: &str,
     source: &Source,
     extra: &[String],
     tool_filter: &ToolFilter,
@@ -1431,7 +1432,9 @@ pub(crate) async fn catalog(
         .filter_map(|desc| desc["name"].as_str())
         .collect();
     for pattern in tool_filter.unmatched_deny(&names) {
-        crate::report(format_args!("--deny-tool {pattern:?} matches no tool"));
+        crate::report(format_args!(
+            "{label}: --deny-tool {pattern:?} matches no tool"
+        ));
     }
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
@@ -2820,6 +2823,7 @@ if mode >= 3:
                 .session;
             let source = Source::live(service.peer().clone()).unwrap();
             let tree = catalog(
+                "fixture",
                 &source,
                 &[],
                 &ToolFilter::default(),
@@ -2846,6 +2850,7 @@ if mode >= 3:
             .session;
         let source = Source::live(service.peer().clone()).unwrap();
         let tree = catalog(
+            "fixture",
             &source,
             &[],
             &ToolFilter::default(),
@@ -2887,6 +2892,7 @@ if mode >= 3:
                 read_only,
             };
             let tree = catalog(
+                "fixture",
                 &Source::live(service.peer().clone()).unwrap(),
                 &[],
                 &filter,
@@ -2938,6 +2944,7 @@ if mode >= 3:
     async fn check_extension_discovery(service: Session) {
         let source = Source::live(service.peer().clone()).unwrap();
         let tree = catalog(
+            "fixture",
             &source,
             &[],
             &ToolFilter::default(),
@@ -3009,6 +3016,7 @@ if mode >= 3:
         let source = Source::live(service.peer().clone()).unwrap();
         let form = crate::ToolForm::bash("oxmcp-tool");
         let live = catalog(
+            "fixture",
             &source,
             &[],
             &ToolFilter::default(),
@@ -3026,6 +3034,7 @@ if mode >= 3:
         let json = serde_json::to_value(finished).unwrap();
         let recording: Recording = serde_json::from_value(json).unwrap();
         let replay = catalog(
+            "fixture",
             &Source::replay(recording),
             &[],
             &ToolFilter::default(),
@@ -3076,6 +3085,7 @@ if mode >= 3:
             .session;
         let source = Source::live(service.peer().clone()).unwrap();
         catalog(
+            "fixture",
             &source,
             &[],
             &ToolFilter::default(),
@@ -3089,6 +3099,7 @@ if mode >= 3:
             .pages
             .retain(|page| page.directory.as_deref() != Some("skill://live"));
         let error = catalog(
+            "fixture",
             &Source::replay(recording),
             &[],
             &ToolFilter::default(),
@@ -3643,6 +3654,7 @@ if mode >= 3:
                 .unwrap()
                 .session;
                 let tree = catalog(
+                    "fixture",
                     &Source::live(service.peer().clone()).unwrap(),
                     &extra,
                     &ToolFilter::default(),
@@ -3830,6 +3842,7 @@ if mode >= 3:
                     .unwrap()
                     .session;
                 let tree = catalog(
+                    "fixture",
                     &Source::live(service.peer().clone()).unwrap(),
                     &[],
                     &ToolFilter::default(),
