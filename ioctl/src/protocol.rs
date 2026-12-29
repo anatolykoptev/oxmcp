@@ -428,9 +428,7 @@ fn spill_media_blocks(files: &mut SpillFiles, result: &mut Value) -> Result<bool
     }
     let mut next = files.start;
     for (index, extension, bytes) in &decoded {
-        let (path, mut file) = files.create(extension, &mut next)?;
-        file.write_all(bytes)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let path = files.save(extension, &mut next, bytes)?;
         let block = items[*index]
             .as_object_mut()
             .expect("an image or audio block is an object");
@@ -573,7 +571,7 @@ impl<'a> SpillFiles<'a> {
     /// name taken; the next free suffix is used instead of failing the call. `next`
     /// is the first suffix to try and moves past the one used, so the files of one
     /// result never search from the start again; only a run of taken names fails.
-    fn create(&mut self, extension: &str, next: &mut u32) -> Result<(PathBuf, std::fs::File)> {
+    fn save(&mut self, extension: &str, next: &mut u32, bytes: &[u8]) -> Result<PathBuf> {
         const TAKEN_LIMIT: u32 = 64;
         #[cfg(windows)]
         let options = crate::windows::security::SpillOptions::new()?;
@@ -595,13 +593,16 @@ impl<'a> SpillFiles<'a> {
             match options.open(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 result => {
-                    let file = result.with_context(|| format!("creating {}", path.display()))?;
+                    let mut file =
+                        result.with_context(|| format!("creating {}", path.display()))?;
                     self.created.0.push(path.clone());
                     // Register the empty file for cleanup before checking the
                     // actual volume, which may ignore security descriptors.
                     #[cfg(windows)]
                     crate::windows::security::require_persistent_acls(&file)?;
-                    return Ok((path, file));
+                    file.write_all(bytes)
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    return Ok(path);
                 }
             }
         }
@@ -734,9 +735,7 @@ fn print_or_spill(
         return Ok(true);
     }
     let mut next = files.start;
-    let (path, mut file) = files.create(extension, &mut next)?;
-    file.write_all(rendered)
-        .with_context(|| format!("writing {}", path.display()))?;
+    let path = files.save(extension, &mut next, rendered)?;
     if let Some((label, found)) = preview {
         writeln!(
             out,
@@ -1024,19 +1023,49 @@ mod tests {
 
     #[test]
     fn large_success_results_spill_to_a_file() {
+        #[derive(Default)]
+        struct Reader {
+            notice: Vec<u8>,
+            contents: Vec<u8>,
+        }
+
+        impl Write for Reader {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.notice.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                // A caller can read the path before the helper exits.
+                self.contents = std::fs::read(spill_parts(&self.notice).0)?;
+                Ok(())
+            }
+        }
+
         let big = "x".repeat(64 * 1024);
         let text_bytes = serde_json::to_vec(&big).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path();
 
         // A RUN_TEXT result spills to a .txt file and prints the notice and head.
-        let out = run(dir, &text_bytes, false, true, RUN_TEXT);
-        assert!(out.starts_with(b"result saved to "));
-        let (path, size, head) = spill_parts(&out);
+        let mut reader = Reader::default();
+        assert!(
+            write_result_in(
+                SpillFiles::new(dir, &AtomicU32::new(0)),
+                &text_bytes,
+                false,
+                true,
+                RUN_TEXT,
+                &mut reader,
+                io::sink(),
+            )
+            .unwrap()
+        );
+        assert!(reader.notice.starts_with(b"result saved to "));
+        let (path, size, head) = spill_parts(&reader.notice);
         assert_eq!(path, named(dir, "0.txt"));
         assert_eq!(size, big.len());
         assert_eq!(head, &big.as_bytes()[..1024]);
-        assert_eq!(std::fs::read(&path).unwrap(), big.as_bytes());
+        assert_eq!(reader.contents, big.as_bytes());
         #[cfg(any(unix, windows))]
         assert_owner_only(&path);
 
