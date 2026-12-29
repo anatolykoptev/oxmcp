@@ -5,6 +5,6 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 run=(cargo run --manifest-path "$root/Cargo.toml" --locked)
 if ! { (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; }; then
-  "${run[@]}" --quiet -p oxmcp-vfs --example prepare_mount -- "$@"
+  "${run[@]}" --quiet -p oxmcp --example prepare_mount -- "$@"
 fi
 exec "${run[@]}" -p oxmcp -- mount "$@"

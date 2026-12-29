@@ -420,7 +420,7 @@ impl Server {
                 Err(error) => {
                     report(format_args!(
                         "catalog cache: no cache for {}: {error:#}",
-                        self.name.as_deref().unwrap_or("MCP server")
+                        self.label()
                     ));
                     return None;
                 }
@@ -853,8 +853,8 @@ fn leading_options<'a>(
     ))
 }
 
-/// Check the mount arguments and return the directory without emitting
-/// deprecation warnings. The mount itself reports them once.
+/// Check arguments for `scripts/mount` without emitting deprecation warnings.
+/// The mount itself reports them once.
 pub fn parse_mountpoint(args: &[OsString]) -> Result<&Path> {
     Ok(parse_mount_options(args, &mut Deprecated::default())?.0)
 }
