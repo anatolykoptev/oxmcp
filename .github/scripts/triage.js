@@ -10,6 +10,7 @@ const LARGE_PR_LINES = 1000;
 // The large PR rule applies to PRs opened after the policy announcement.
 const LARGE_PR_SINCE = Date.parse('2026-12-10T00:00:00Z');
 const LARGE_PR_MARKER = '<!-- oxmcp-triage:large-pr -->';
+const byActions = (user) => user?.type === 'Bot' && user.login === 'github-actions[bot]';
 const DRAFT_IDLE_DAYS = 30;
 const CONFLICT_IDLE_DAYS = 30;
 const PR_IDLE_DAYS = 60;
@@ -53,18 +54,20 @@ const CHECKLIST_BOXES = [
   ['I understand every change', '"I understand every change in this PR and can explain it in review"'],
 ];
 
+const PR_FIELDS = `
+  id number isDraft mergeable authorAssociation createdAt additions deletions
+  author { __typename login }
+  labels(first: 20) { nodes { name } }
+  commits(last: 1) { nodes { commit { committedDate } } }
+  closingIssuesReferences(first: 20) { nodes { number state labels(first: 20) { nodes { name } } } }
+`;
+
 const OPEN_PRS_QUERY = `
 query($owner: String!, $repo: String!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequests(states: OPEN, first: 50, after: $cursor) {
       pageInfo { hasNextPage endCursor }
-      nodes {
-        id number isDraft mergeable authorAssociation createdAt additions deletions
-        author { __typename login }
-        labels(first: 20) { nodes { name } }
-        commits(last: 1) { nodes { commit { committedDate } } }
-        closingIssuesReferences(first: 20) { nodes { number state labels(first: 20) { nodes { name } } } }
-      }
+      nodes { ${PR_FIELDS} }
     }
   }
 }`;
@@ -91,11 +94,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
 const PR_QUERY = `
 query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      id number state isDraft body createdAt authorAssociation
-      author { __typename login }
-      labels(first: 20) { nodes { name } }
-    }
+    pullRequest(number: $number) { ${PR_FIELDS} state body }
   }
 }`;
 
@@ -122,7 +121,8 @@ function tldrMissing(body) {
 
 module.exports = async ({ github, context, core }) => {
   const { owner, repo } = context.repo;
-  const live = process.env.TRIAGE_LIVE === 'true';
+  const preview = context.eventName === 'pull_request';
+  const live = !preview && process.env.TRIAGE_LIVE === 'true';
   const counts = {};
   const count = (key) => (counts[key] = (counts[key] || 0) + 1);
 
@@ -174,7 +174,7 @@ module.exports = async ({ github, context, core }) => {
     if (pr.isDraft || pr.author?.__typename === 'Bot' || TRUSTED_ASSOCIATIONS.has(pr.authorAssociation)) return;
     if (Date.parse(pr.createdAt) < LARGE_PR_SINCE || pr.additions + pr.deletions <= LARGE_PR_LINES) return;
     const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr.number, per_page: 100 });
-    if (comments.some((c) => c.user?.type === 'Bot' && c.body?.includes(LARGE_PR_MARKER))) return;
+    if (comments.some((c) => byActions(c.user) && c.body?.includes(LARGE_PR_MARKER))) return;
     const lines = pr.additions + pr.deletions;
     await scheduledWrite('draft large PR', `move PR #${pr.number} to draft (${lines} lines, ${pr.authorAssociation})`, async () => {
       await github.graphql(DRAFT_MUTATION, { id: pr.id });
@@ -187,31 +187,32 @@ module.exports = async ({ github, context, core }) => {
     pr.authorAssociation === 'OWNER' ||
     labelNames(pr).some((l) => PR_EXEMPT_LABELS.includes(l));
 
-  async function onPullRequest() {
-    const { number } = context.payload.pull_request;
+  async function onPullRequest(number) {
     const fetchPr = async () => (await github.graphql(PR_QUERY, { owner, repo, number })).repository.pullRequest;
     const skipped = (pr) => pr.state === 'MERGED' || prExempt(pr) || Date.parse(pr.createdAt) < TLDR_SINCE;
 
     let pr = await fetchPr();
     const wait = Date.parse(pr.createdAt) + TLDR_GRACE_MS - Date.now();
-    if (wait > 0 && !skipped(pr)) {
+    if (live && wait > 0 && !skipped(pr)) {
       core.info(`PR #${number} was just opened, checking it in ${Math.ceil(wait / 1000)} s`);
       await sleep(wait);
       pr = await fetchPr();
     }
-    if (skipped(pr)) return;
+    if (skipped(pr)) return pr;
     const body = pr.body.replace(/\r\n/g, '\n');
 
     const missing = tldrMissing(body);
     if (missing.length) {
-      if (pr.state !== 'OPEN') return;
+      if (pr.state !== 'OPEN') return pr;
       await scheduledWrite('close PR (TL;DR)', `close PR #${pr.number}: missing ${missing.join(', ')}`, async () => {
         const list = missing.map((item) => `- ${item}`).join('\n');
         await comment(pr.number, `Closing this PR because its description is missing:\n\n${list}\n\n${TLDR_CLOSE_TAIL}`);
+        // Re-adding an existing label emits no event. Each close needs its own marker.
+        if (labelNames(pr).includes(TLDR_LABEL)) await removeLabel(pr.number, TLDR_LABEL);
         await addLabel(pr.number, TLDR_LABEL);
         await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'closed' });
       });
-      return;
+      return { ...pr, state: 'CLOSED' };
     }
 
     if (labelNames(pr).includes(TLDR_LABEL)) {
@@ -220,19 +221,32 @@ module.exports = async ({ github, context, core }) => {
       let closedByTriage = false;
       if (pr.state === 'CLOSED') {
         const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: pr.number, per_page: 100 });
-        const lastClose = events.filter((e) => e.event === 'closed').pop();
-        closedByTriage = lastClose?.actor?.type === 'Bot';
+        // Triage adds its own label immediately before closing. A later close,
+        // reopen or label change breaks that sequence, even for another Actions job.
+        const [label, close] = events.filter((e) =>
+          e.event === 'closed' || e.event === 'reopened' ||
+          (e.label?.name === TLDR_LABEL && ['labeled', 'unlabeled'].includes(e.event)),
+        ).slice(-2);
+        closedByTriage = label?.event === 'labeled' && byActions(label.actor) &&
+          close?.event === 'closed' && byActions(close.actor);
       }
       await scheduledWrite('reopen PR (TL;DR)', `${closedByTriage ? 'reopen' : 'clear needs-tldr from'} PR #${pr.number}`, async () => {
-        if (closedByTriage) await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'open' });
+        if (closedByTriage) {
+          try {
+            await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'open' });
+          } catch (error) {
+            if (error.status !== 422) throw error;
+            core.warning(`GitHub refused to reopen PR #${pr.number} (422). Leaving the label for review.`);
+            closedByTriage = false;
+            return;
+          }
+        }
         await removeLabel(pr.number, TLDR_LABEL);
       });
-      if (pr.state === 'CLOSED' && !closedByTriage) return;
-    } else if (pr.state === 'CLOSED') {
-      return;
+      if (closedByTriage) pr = { ...pr, state: 'OPEN' };
     }
 
-    if (pr.isDraft) return;
+    if (pr.state !== 'OPEN' || pr.isDraft) return pr;
     const boxes = CHECKLIST_BOXES.filter(([phrase]) => !ticked(body, phrase)).map(([, name]) => name);
     if (boxes.length) {
       await scheduledWrite('draft PR (checklist)', `move PR #${pr.number} to draft (checklist)`, async () => {
@@ -243,8 +257,9 @@ module.exports = async ({ github, context, core }) => {
             'not ticked in the checklist. Tick the missing boxes yourself, then mark the PR ready for review.',
         );
       });
-      return;
+      return { ...pr, isDraft: true };
     }
+    return pr;
   }
 
   function prIdleDays(pr, now) {
@@ -307,7 +322,23 @@ module.exports = async ({ github, context, core }) => {
   async function daily() {
     const now = Date.now();
 
-    const prs = await fetchAll(OPEN_PRS_QUERY, 'pullRequests');
+    // PR events can only preview the policy. The trusted sweep reads current
+    // metadata, including descriptions edited while a PR was closed.
+    const open = await fetchAll(OPEN_PRS_QUERY, 'pullRequests');
+    const closed = await github.paginate(github.rest.issues.listForRepo, {
+      owner, repo, labels: TLDR_LABEL, state: 'closed', per_page: 100,
+    });
+    const candidates = new Set(open.filter((pr) => !prExempt(pr)).map((pr) => pr.number));
+    for (const issue of closed) {
+      if (issue.pull_request) candidates.add(issue.number);
+    }
+    // Use the same post-check state for the age, size and issue-link rules in
+    // both modes. A proposed close must also remove the PR from the dry run.
+    const prs = open.filter(prExempt);
+    for (const number of candidates) {
+      const checked = await onPullRequest(number);
+      if (checked.state === 'OPEN') prs.push(checked);
+    }
     await resolveMergeable(prs, now);
 
     const openPrs = [];
@@ -380,6 +411,6 @@ module.exports = async ({ github, context, core }) => {
       .write();
   }
 
-  if (context.eventName === 'pull_request_target') return onPullRequest();
+  if (preview) return onPullRequest(context.payload.pull_request.number);
   return daily();
 };
