@@ -755,7 +755,7 @@ mod tests {
     use rmcp::transport::{StreamableHttpClientTransport, Transport};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -768,7 +768,7 @@ mod tests {
         .expect("timed out waiting for the HTTP fixture and client")
     }
 
-    async fn serve_response(listener: &TcpListener, response: &str) -> String {
+    async fn receive_request(listener: &TcpListener) -> (BufReader<TcpStream>, String) {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
         let mut headers = String::new();
@@ -779,8 +779,7 @@ mod tests {
                 break;
             }
         }
-        // Each fixture socket serves one request. Consume the body before closing
-        // and prevent the client from pooling a socket we are about to drop.
+        // Consume the body before closing so the peer gets the full response.
         if let Some(length) = headers
             .lines()
             .filter_map(|line| line.split_once(':'))
@@ -794,8 +793,18 @@ mod tests {
                 .await
                 .unwrap();
         }
+        (socket, headers)
+    }
+
+    async fn reply_once(mut socket: BufReader<TcpStream>, response: &str) {
+        // These fixtures accept the next request on a new connection.
         let response = response.replacen("\r\n", "\r\nConnection: close\r\n", 1);
         socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn serve_response(listener: &TcpListener, response: &str) -> String {
+        let (socket, headers) = receive_request(listener).await;
+        reply_once(socket, response).await;
         headers
     }
 
@@ -1286,6 +1295,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn authorization(headers: &str) -> &str {
+        let mut values = headers.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim())
+        });
+        let value = values.next().expect("missing Authorization header");
+        assert!(values.next().is_none(), "duplicate Authorization header");
+        value
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn bearer_token_file_is_read_per_request_so_rotation_needs_no_remount() {
         use std::os::unix::fs::PermissionsExt;
@@ -1302,34 +1323,9 @@ mod tests {
         let serve = async {
             let mut seen = Vec::new();
             for _ in 0..2 {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let mut auth = None;
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    socket.read_line(&mut line).await.unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(value) = lower.strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                    if lower.starts_with("authorization:") {
-                        assert!(auth.is_none(), "duplicate Authorization header");
-                        auth = Some(line.split_once(':').unwrap().1.trim().to_owned());
-                    }
-                }
-                let mut body = vec![0; length];
-                tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
-                    .await
-                    .unwrap();
-                socket
-                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                    .unwrap();
-                seen.push(auth);
+                let response = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+                let headers = serve_response(&listener, response).await;
+                seen.push(authorization(&headers).to_owned());
             }
             seen
         };
@@ -1360,13 +1356,7 @@ mod tests {
                 .unwrap();
         };
         let (seen, ()) = exchange(serve, send).await;
-        assert_eq!(
-            seen,
-            [
-                Some("Bearer first-token".to_owned()),
-                Some("Bearer rotated-token".to_owned())
-            ]
-        );
+        assert_eq!(seen, ["Bearer first-token", "Bearer rotated-token"]);
     }
 
     #[cfg(unix)]
@@ -1695,27 +1685,8 @@ mod tests {
         // Each reply echoes the Authorization header it received.
         let serve = async {
             for index in 0..9 {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let (mut auth, mut length) = (String::new(), 0);
-                loop {
-                    let mut line = String::new();
-                    socket.read_line(&mut line).await.unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(value) = lower.strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                    if lower.starts_with("authorization:") {
-                        auth = line.split_once(':').unwrap().1.trim().to_owned();
-                    }
-                }
-                let mut body = vec![0; length];
-                tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
-                    .await
-                    .unwrap();
+                let (socket, headers) = receive_request(&listener).await;
+                let auth = authorization(&headers);
                 let reply = match index {
                     0 | 7 | 8 => {
                         let mut body = format!(r#"{{"detail":"rejected header {auth}"}}"#);
@@ -1743,7 +1714,7 @@ mod tests {
                             "jsonrpc": "2.0", "id": 1,
                             "error": {
                                 "code": -32000, "message": format!("bad {auth}"),
-                                "data": [{"nested": {(auth.as_str()): "value"}}],
+                                "data": [{"nested": {(auth): "value"}}],
                             },
                         })
                         .to_string();
@@ -1764,7 +1735,7 @@ mod tests {
                         )
                     }
                 };
-                socket.write_all(reply.as_bytes()).await.unwrap();
+                reply_once(socket, &reply).await;
             }
         };
         let send = async {
