@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.5.5](https://github.com/anatolykoptev/oxmcp/compare/v0.5.4...v0.5.5) (2026-12-29)
+
+
+### Documentation
+
+* **macos:** verify release archives before running OxMCP ([#157](https://github.com/anatolykoptev/oxmcp/issues/157)) ([850c9e3](https://github.com/anatolykoptev/oxmcp/commit/850c9e36f5db99ffd75ba4699971b4657d7104d2))
+
 ## [0.5.4](https://github.com/anatolykoptev/oxmcp/compare/v0.5.3...v0.5.4) (2026-12-29)
 
 
