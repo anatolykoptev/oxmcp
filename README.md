@@ -92,7 +92,20 @@ Memory is the sum of resident sizes for the tool processes after the calls, incl
 
 </details>
 
-[See the charts for 10, 50 and 100 servers](https://oxfound.com/blog/oxmcp-100-servers) · [Compare folder discovery with deferred tool search](https://github.com/anatolykoptev/oxmcp/issues/35)
+### Finding and calling two tools
+
+On December 29, 2026 we ran the same two tasks on one local server with six tools, then with eighteen. With eighteen tools, OxMCP used 403 discovery tokens versus 836 for the full list. Both deferred discovery and mcp2cli used fewer tokens and finished faster. The timing includes a new mount for each two-task trial.
+
+| Client | Discovery tokens, 6 / 18 tools | Result tokens | List requests | Tool calls | Matching values | Median ms, 6 / 18 tools |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All schemas | 544 / 836 | 62 | 2 | 2 | 2/2 | 105 / 103 |
+| Deferred search proxy | 224 / 260 | 62 | 2 | 2 | 2/2 | 105 / 105 |
+| OxMCP 0.5.1 | 403 / 403 | 10 | 6 | 2 | 2/2 | 1,023 / 1,019 |
+| mcp2cli 4.6.0 | 170 / 170 | 86 | 4 | 2 | 2/2 | 530 / 531 |
+
+We used Python 3.14.8 and tiktoken 0.14.0 (`o200k_base`) on Intel macOS 26.6.2. Result tokens count the compact JSON each client returned. The two values alone took 10 tokens in all four cases. The deferred proxy counts a list of names and two selected schemas. These figures cover discovery and results only.
+
+[Reproduce the comparison](https://github.com/anatolykoptev/oxmcp/blob/main/docs/comparison.md) · [See the charts for 10, 50 and 100 servers](https://oxfound.com/blog/oxmcp-100-servers)
 
 <a id="why-files-not-schemas"></a>
 
