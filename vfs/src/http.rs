@@ -12,7 +12,9 @@ use reqwest::header::{
     WWW_AUTHENTICATE,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage,
+};
 use rmcp::transport::common::client_side_sse::{BoxedSseResponse, ExponentialBackoff};
 use rmcp::transport::common::http_header::{
     EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
@@ -48,9 +50,10 @@ fn redact<'a>(text: &'a str, secret: &Secret) -> Cow<'a, str> {
     }
 }
 
-/// Redact the token from the text of a JSON-RPC error: its `message` and the strings inside
-/// `data`. The envelope (`id`, `code`) and every non-error message pass through untouched.
-fn scrub_error(mut message: ServerJsonRpcMessage, secret: &Secret) -> ServerJsonRpcMessage {
+/// Scrub errors where HTTP replies enter the SDK. Use the credential that
+/// opened this response, even if the token source has rotated since then.
+/// Leave successful results and the routing envelope untouched.
+fn scrub_error<Q, R, N>(message: &mut JsonRpcMessage<Q, R, N>, secret: &Secret) -> bool {
     fn scrub_value(value: &mut serde_json::Value, secret: &Secret) {
         match value {
             serde_json::Value::String(text) => {
@@ -62,22 +65,31 @@ fn scrub_error(mut message: ServerJsonRpcMessage, secret: &Secret) -> ServerJson
                 items.iter_mut().for_each(|item| scrub_value(item, secret));
             }
             serde_json::Value::Object(fields) => {
-                fields
-                    .values_mut()
-                    .for_each(|field| scrub_value(field, secret));
+                for (key, mut value) in std::mem::take(fields) {
+                    let key = match redact(&key, secret) {
+                        Cow::Owned(clean) => clean,
+                        Cow::Borrowed(_) => key,
+                    };
+                    scrub_value(&mut value, secret);
+                    fields.insert(key, value);
+                }
             }
             _ => {}
         }
     }
-    if let ServerJsonRpcMessage::Error(error) = &mut message {
-        if let Cow::Owned(clean) = redact(&error.error.message, secret) {
-            error.error.message = clean.into();
-        }
-        if let Some(data) = &mut error.error.data {
-            scrub_value(data, secret);
-        }
+    let JsonRpcMessage::Error(error) = message else {
+        return false;
+    };
+    if secret.is_none() {
+        return false;
     }
-    message
+    if let Cow::Owned(clean) = redact(&error.error.message, secret) {
+        error.error.message = clean.into();
+    }
+    if let Some(data) = &mut error.error.data {
+        scrub_value(data, secret);
+    }
+    true
 }
 
 /// The SDK's reqwest backend buffers entire non-SSE POST responses before decoding.
@@ -229,15 +241,17 @@ impl BoundedHttpClient {
         Ok((response, Some(Zeroizing::new(token.to_string()))))
     }
 
-    fn decode(&self, body: &[u8]) -> serde_json::Result<ServerJsonRpcMessage> {
-        if self.catalog.pending() {
-            self.catalog.decode(serde_json::from_slice(body)?)
+    fn decode(&self, body: &[u8], secret: &Secret) -> serde_json::Result<ServerJsonRpcMessage> {
+        let mut message = if self.catalog.pending() {
+            self.catalog.decode(serde_json::from_slice(body)?)?
         } else {
-            serde_json::from_slice(body)
-        }
+            serde_json::from_slice(body)?
+        };
+        scrub_error(&mut message, secret);
+        Ok(message)
     }
 
-    fn prepare_sse(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+    fn prepare_sse(&self, stream: BoxedSseResponse, secret: Secret) -> BoxedSseResponse {
         const MIN_RETRY_MS: u64 = ExponentialBackoff::DEFAULT_DURATION.as_millis() as u64;
         let catalog = self.catalog.clone();
         stream
@@ -245,13 +259,20 @@ impl BoundedHttpClient {
                 event.map(|mut event| {
                     // The SDK keeps the last server retry interval across reconnects.
                     event.retry = event.retry.map(|retry| retry.max(MIN_RETRY_MS));
-                    if matches!(event.event.as_deref(), None | Some("") | Some("message"))
-                        && catalog.pending()
-                        && let Some(data) = &mut event.data
+                    let tracked = catalog.pending()
+                        && matches!(event.event.as_deref(), None | Some("") | Some("message"));
+                    // JSON escapes can hide even an ASCII token. Avoid parsing
+                    // the common unescaped, non-reflecting result a second time.
+                    if let Some(data) = &mut event.data
+                        && (tracked
+                            || secret.as_ref().is_some_and(|token| {
+                                data.contains('\\') || data.contains(token.as_str())
+                            }))
                         && let Ok(mut message) = serde_json::from_str::<RawMessage>(data)
-                        && catalog.preserve(&mut message)
+                        && ((tracked && catalog.preserve(&mut message))
+                            || scrub_error(&mut message, &secret))
                     {
-                        *data = serde_json::to_string(&message).expect("serializing a JSON result");
+                        *data = serde_json::to_string(&message).expect("serializing a JSON reply");
                     }
                     event
                 })
@@ -336,7 +357,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             ));
         }
         let stream = bounded_sse(response, max_event_size);
-        Ok(self.prepare_sse(stream))
+        Ok(self.prepare_sse(stream, secret))
     }
 
     async fn delete_session(
@@ -467,9 +488,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                 .map_err(|error| {
                     HttpError::UnexpectedServerResponse(format!("HTTP {status}: {error}").into())
                 })?;
-            let parsed = self
-                .decode(&body)
-                .map(|message| scrub_error(message, &secret));
+            let parsed = self.decode(&body, &secret);
             let diagnostic = || preview(&body, &secret);
             if let Some(id) = discovery_id {
                 let error = match parsed {
@@ -497,19 +516,28 @@ impl StreamableHttpClient for BoundedHttpClient {
 
         if is_json {
             let body = bounded_body(response, json_limit).await?;
-            return match self.decode(&body) {
-                Ok(message) => Ok(PostResponse::Json(
-                    scrub_error(message, &secret),
-                    response_session,
-                )),
+            return match self.decode(&body, &secret) {
+                Ok(message) => Ok(PostResponse::Json(message, response_session)),
                 Err(_) if !expects_reply => Ok(PostResponse::Accepted),
-                Err(error) => Err(HttpError::UnexpectedServerResponse(
-                    format!(
-                        "invalid JSON-RPC response: {error}: {}",
-                        preview(&body, &secret)
-                    )
-                    .into(),
-                )),
+                Err(error) => {
+                    let reason = if secret.is_some() {
+                        format!(
+                            "{:?} at line {} column {}",
+                            error.classify(),
+                            error.line(),
+                            error.column()
+                        )
+                    } else {
+                        error.to_string()
+                    };
+                    Err(HttpError::UnexpectedServerResponse(
+                        format!(
+                            "invalid JSON-RPC response: {reason}: {}",
+                            preview(&body, &secret)
+                        )
+                        .into(),
+                    ))
+                }
             };
         }
         if content_type
@@ -517,10 +545,10 @@ impl StreamableHttpClient for BoundedHttpClient {
             .is_some_and(|ty| has_media_type(ty, EVENT_STREAM_MIME_TYPE))
         {
             return Ok(PostResponse::Sse(
-                self.prepare_sse(bounded_sse(
-                    response,
-                    limits.max_sse_event_size.min(MAX_BODY),
-                )),
+                self.prepare_sse(
+                    bounded_sse(response, limits.max_sse_event_size.min(MAX_BODY)),
+                    secret,
+                ),
                 response_session,
             ));
         }
@@ -606,12 +634,15 @@ fn required_scope(challenge: &str) -> Option<String> {
 }
 
 fn preview<'a>(body: &'a [u8], secret: &Secret) -> Cow<'a, str> {
+    // An invalid document can reflect the credential in an escaped form.
+    // Literal replacement cannot make a raw body safe to print.
+    if secret.is_some() {
+        return Cow::Borrowed(REDACTED);
+    }
     if body.is_empty() {
         return "<empty>".into();
     }
-    // Redact before cutting, so a token that straddles the cut is not shown in part.
     let text = String::from_utf8_lossy(body);
-    let text = redact(&text, secret);
     let mut end = text.len().min(256);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -1664,7 +1695,7 @@ mod tests {
         let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
         // Each reply echoes the Authorization header it received.
         let serve = async {
-            for index in 0..4 {
+            for index in 0..9 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let (mut auth, mut length) = (String::new(), 0);
@@ -1687,19 +1718,41 @@ mod tests {
                     .await
                     .unwrap();
                 let reply = match index {
-                    0 => {
-                        let body = format!(r#"{{"detail":"rejected header {auth}"}}"#);
+                    0 | 7 | 8 => {
+                        let mut body = format!(r#"{{"detail":"rejected header {auth}"}}"#);
+                        if index != 0 {
+                            body = body.replace("reflect", r"\u0072eflect");
+                        }
+                        let status = if index == 8 {
+                            "200 OK"
+                        } else {
+                            "400 Bad Request"
+                        };
                         format!(
-                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
                         )
                     }
                     1 => format!(
                         "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{auth}\"\r\nContent-Length: 0\r\n\r\n"
                     ),
-                    3 => format!(
+                    3 | 6 => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; x={auth}\r\nContent-Length: 0\r\n\r\n"
                     ),
+                    4 | 5 => {
+                        let mut data = json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "error": {
+                                "code": -32000, "message": format!("bad {auth}"),
+                                "data": [{"nested": {(auth.as_str()): "value"}}],
+                            },
+                        })
+                        .to_string();
+                        if index == 5 {
+                            data = data.replace("reflect", r"\u0072eflect");
+                        }
+                        sse_response(&format!("data: {data}\n\n"))
+                    }
                     _ => {
                         let body = format!(
                             r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,"message":"bad {auth}","data":{{"seen":"{auth}"}}}}}}"#
@@ -1721,12 +1774,25 @@ mod tests {
                 )
             };
             let mut outcomes = Vec::new();
-            for _ in 0..4 {
+            for index in 0..9 {
+                if matches!(index, 5 | 6) {
+                    let stream = client
+                        .get_stream(url.clone(), None, None, None, HashMap::new())
+                        .await;
+                    outcomes.push(match stream {
+                        Ok(mut stream) => stream.next().await.unwrap().unwrap().data.unwrap(),
+                        Err(error) => format!("{error} | {error:?}"),
+                    });
+                    continue;
+                }
                 let outcome = client
                     .post_message(url.clone(), ping(), None, None, HashMap::new())
                     .await;
                 outcomes.push(match outcome {
                     Ok(PostResponse::Json(message, _)) => serde_json::to_string(&message).unwrap(),
+                    Ok(PostResponse::Sse(mut stream, _)) => {
+                        stream.next().await.unwrap().unwrap().data.unwrap()
+                    }
                     Ok(_) => panic!("unexpected response"),
                     Err(error) => format!("{error} | {error:?}"),
                 });
@@ -1734,9 +1800,22 @@ mod tests {
             outcomes
         };
         let ((), outcomes) = exchange(serve, send).await;
+        for outcome in &outcomes[4..=5] {
+            let reply: serde_json::Value = serde_json::from_str(outcome).unwrap();
+            assert_eq!(reply["error"]["message"], "bad Bearer [redacted]");
+            assert_eq!(
+                reply["error"]["data"],
+                json!([{"nested": {"Bearer [redacted]": "value"}}])
+            );
+        }
         for outcome in &outcomes {
-            assert!(!outcome.contains("reflect-secret-1234"), "{outcome}");
+            assert!(!outcome.contains("secret-1234"), "{outcome}");
             assert!(outcome.contains("[redacted]"), "{outcome}");
+        }
+        assert!(outcomes[7].contains("HTTP 400"));
+        assert!(outcomes[8].contains("invalid JSON-RPC response"));
+        for index in [0, 7, 8] {
+            assert!(!outcomes[index].contains("rejected header"));
         }
     }
 
@@ -1747,18 +1826,23 @@ mod tests {
         let body = format!("{}{}tail", "x".repeat(252), "cut-secret-9876");
         let shown = preview(body.as_bytes(), &secret);
         assert!(!shown.contains("cut-"), "{shown}");
-        assert!(shown.ends_with("[red"), "{shown}");
+        assert_eq!(shown, REDACTED);
+        assert_eq!(preview(body.as_bytes(), &None), &body[..256]);
+        let escaped = br#"{"detail":"cut-\u0073ecret-9876"}"#;
+        assert_eq!(preview(escaped, &secret), REDACTED);
+        assert_eq!(preview(escaped, &None).as_bytes(), escaped);
     }
 
     #[test]
     fn scrub_error_redacts_text_and_keeps_the_envelope() {
         // A numeric token that also equals the id and the code.
         let secret: Secret = Some(Zeroizing::new("4242".to_owned()));
-        let message: ServerJsonRpcMessage = serde_json::from_str(
-            r#"{"jsonrpc":"2.0","id":4242,"error":{"code":4242,"message":"bad 4242","data":{"seen":["x 4242"],"count":4242}}}"#,
+        let mut message: ServerJsonRpcMessage = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":4242,"error":{"code":4242,"message":"bad 4242","data":{"seen 4242":["x 4242"],"count":4242}}}"#,
         )
         .unwrap();
-        let ServerJsonRpcMessage::Error(error) = scrub_error(message, &secret) else {
+        assert!(scrub_error(&mut message, &secret));
+        let ServerJsonRpcMessage::Error(error) = message else {
             panic!("an error stays an error");
         };
         assert_eq!(error.id, Some(RequestId::Number(4242)));
@@ -1766,7 +1850,7 @@ mod tests {
         assert_eq!(error.error.message, "bad [redacted]");
         assert_eq!(
             error.error.data,
-            Some(json!({"seen": ["x [redacted]"], "count": 4242}))
+            Some(json!({"seen [redacted]": ["x [redacted]"], "count": 4242}))
         );
     }
 
