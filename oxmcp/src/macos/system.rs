@@ -140,7 +140,21 @@ impl Drop for RuntimeDir {
     }
 }
 
-pub async fn receive_stop(listener: &UnixListener) -> io::Result<()> {
+pub struct StopRequest(UnixStream);
+
+impl StopRequest {
+    pub async fn acknowledge(&mut self) {
+        let _ = timeout(CONTROL_TIMEOUT, self.0.write_all(b"K")).await;
+    }
+
+    pub async fn wait_for_detach(mut self) {
+        // The caller keeps the stream open while it detaches the volume.
+        // Older clients close it as soon as they receive the acknowledgement.
+        let _ = timeout(UNMOUNT_TIMEOUT, self.0.read_u8()).await;
+    }
+}
+
+pub async fn receive_stop(listener: &UnixListener) -> io::Result<StopRequest> {
     loop {
         let (mut client, _) = listener.accept().await?;
         if client.peer_cred().is_ok_and(|cred| cred.uid() == uid())
@@ -148,15 +162,7 @@ pub async fn receive_stop(listener: &UnixListener) -> io::Result<()> {
                 .await
                 .is_ok_and(|byte| matches!(byte, Ok(b'S')))
         {
-            if timeout(CONTROL_TIMEOUT, client.write_all(b"K"))
-                .await
-                .is_ok_and(|result| result.is_ok())
-            {
-                // The caller keeps the stream open while it detaches the volume.
-                // Older clients close it as soon as they receive the acknowledgement.
-                let _ = timeout(UNMOUNT_TIMEOUT, client.read_u8()).await;
-            }
-            return Ok(());
+            return Ok(StopRequest(client));
         }
     }
 }
@@ -773,21 +779,19 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn stop_acknowledges_before_the_caller_finishes_detaching() -> Result<()> {
+    async fn receiving_a_stop_does_not_authorize_detach_before_shutdown() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let socket = temp.path().join("stop");
         let control = UnixListener::bind(&socket)?;
         let mut caller = UnixStream::connect(&socket).await?;
         caller.write_all(b"S").await?;
-        let stop = receive_stop(&control);
-        tokio::pin!(stop);
-        tokio::select! {
-            biased;
-            result = &mut stop => panic!("owner started cleanup before caller detached: {result:?}"),
-            reply = caller.read_u8() => assert_eq!(reply?, b'K'),
-        }
-        drop(caller);
-        timeout(CONTROL_TIMEOUT, stop).await??;
+        let _pending = timeout(CONTROL_TIMEOUT, receive_stop(&control)).await??;
+        assert_eq!(
+            std::io::Read::read(&mut caller.into_std()?, &mut [0])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         Ok(())
     }
 

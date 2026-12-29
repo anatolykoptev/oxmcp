@@ -56,15 +56,16 @@ Stop the owner with `target/release/oxmcp unmount "$pid"` and wait for the folde
 
 Run `oxmcp unmount PID` as the user who started the mount. The owner checks the
 mount table and its original directory at startup without opening its own NFS
-volume. Once the owner accepts a stop request, the command uses the caller's
-access to open the mounted directory for unmounting. It checks the filesystem
-ID, NFS source and owner before detaching by file descriptor.
+volume. Before acknowledging a stop on a live mount, the owner refuses new
+MCP calls and cancels pending work. The command then uses the caller's access
+to open the mounted directory. It checks the filesystem ID, NFS source and
+owner before detaching by file descriptor.
 
 If the command arrives before the volume exists, success means the owner
 accepted the stop request. Wait for the owner to exit before restarting it.
 If you stop a LaunchAgent with a signal, macOS may ask the agent for Network
 Volumes access. You can still run `oxmcp unmount PID` from a terminal with
-access to that volume while the decision is pending.
+access to that volume while the agent or an earlier caller waits for a decision.
 
 ## Manage stateless local servers
 
