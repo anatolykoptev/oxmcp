@@ -215,6 +215,36 @@ async fn expired_session_is_reinitialised_and_the_call_runs_once() {
     assert_eq!(count(&requests, "tools/list"), 2, "{requests:?}");
 }
 
+#[tokio::test]
+async fn recovery_refuses_an_unknown_version_before_acknowledging_or_calling() {
+    let dir = tempfile::tempdir().unwrap();
+    let requests = path(dir.path(), "requests");
+    let port = free_port();
+    let first = Fixture::start(port, &["--session", "per-process"]).await;
+    let (vfs, _sessions, tool) = mount(port).await;
+    assert!(call(&vfs, tool).await);
+    first.stop().await;
+
+    let _second = Fixture::start(
+        port,
+        &[
+            "--session",
+            "per-process",
+            "--protocol-ceiling",
+            "2024-01-01",
+            "--request-log",
+            requests.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(!call(&vfs, tool).await, "the old session expired");
+    assert!(!call(&vfs, tool).await, "the new version is unknown");
+    let log = lines(&requests);
+    assert_eq!(count(&log, "initialize"), 1, "{log:?}");
+    assert_eq!(count(&log, "notifications/initialized"), 0, "{log:?}");
+    assert_eq!(count(&log, "tools/call"), 0, "{log:?}");
+}
+
 async fn broken_stream_runs_once(drop_mode: &str) {
     let dir = tempfile::tempdir().unwrap();
     let calls = path(dir.path(), "calls");
@@ -290,6 +320,7 @@ async fn a_call_whose_resume_get_was_refused_runs_once() {
     assert_eq!(lines(&calls), ["do_stuff"]);
     let log = lines(&requests);
     assert_eq!(count(&log, "GET Last-Event-ID 404"), 1, "{log:?}");
+    assert_eq!(count(&log, "initialize"), 1, "{log:?}");
 
     assert!(call(&vfs, tool).await, "the next call must succeed");
     assert_eq!(
