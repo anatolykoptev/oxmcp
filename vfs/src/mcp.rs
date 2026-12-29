@@ -623,38 +623,6 @@ async fn connect_with_shutdown<T: Transport<RoleClient> + 'static>(
     allow_discover_retry: bool,
     shutdown: CancellationToken,
 ) -> Result<Session> {
-    let session = negotiate(transport, allow_discover_retry, shutdown).await?;
-    // The client takes the version the server answers when it supports that version, and
-    // refuses the server otherwise.
-    let answered = session
-        .peer()
-        .peer_info()
-        .map(|info| info.protocol_version.clone());
-    let Some(answered) =
-        answered.filter(|version| !ProtocolVersion::KNOWN_VERSIONS.contains(version))
-    else {
-        return Ok(session);
-    };
-    let supported: Vec<_> = ProtocolVersion::KNOWN_VERSIONS
-        .iter()
-        .map(ProtocolVersion::as_str)
-        .collect();
-    let refusal = format!(
-        "the server answered protocol version {}, which this client does not support (supported: {})",
-        answered.as_str(),
-        supported.join(", ")
-    );
-    if let Err(error) = session.cancel().await {
-        report(format_args!("closing a refused session: {error:#}"));
-    }
-    bail!(refusal)
-}
-
-async fn negotiate<T: Transport<RoleClient> + 'static>(
-    transport: T,
-    allow_discover_retry: bool,
-    shutdown: CancellationToken,
-) -> Result<Session> {
     let deadline = Instant::now() + TIMEOUT;
     let preferred_versions = vec![ProtocolVersion::V_2026_07_28];
     let mode = ClientLifecycleMode::Auto {
@@ -677,11 +645,31 @@ async fn negotiate<T: Transport<RoleClient> + 'static>(
     let Some((transport, replies)) = returned else {
         return Err(error);
     };
-    // A server that lists only older versions in its discover reply is spoken to with
-    // `initialize`, offering the newest of them that this client knows.
-    if let Some(ClientInitializeError::NoCompatibleProtocolVersion {
-        server_supported, ..
-    }) = error.downcast_ref::<ClientInitializeError>()
+    let rejection = error
+        .downcast_ref::<ClientInitializeError>()
+        .map(|error| match error {
+            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => fallback,
+            error => error,
+        });
+    // If Auto already offered the latest legacy version, only try again
+    // when the late reply calls for a different, older version. Let rmcp
+    // validate any reply that also advertises a preferred modern version.
+    let listed = match rejection {
+        Some(ClientInitializeError::NoCompatibleProtocolVersion {
+            server_supported, ..
+        }) => Some(server_supported),
+        Some(ClientInitializeError::JsonRpcError(_)) if allow_discover_retry => replies
+            .late_discover
+            .as_ref()
+            .and_then(|reply| reply.as_ref().ok())
+            .map(|reply| &reply.supported_versions)
+            .filter(|versions| {
+                !versions.contains(&ProtocolVersion::LATEST_WITH_INITIALIZE)
+                    && !preferred_versions.iter().any(|v| versions.contains(v))
+            }),
+        _ => None,
+    };
+    if let Some(server_supported) = listed
         && let Some(offer) = ProtocolVersion::KNOWN_VERSIONS
             .iter()
             .rev()
@@ -702,12 +690,6 @@ async fn negotiate<T: Transport<RoleClient> + 'static>(
         }
         return session.context("initialize after discovery listed only older protocol versions");
     }
-    let rejection = error
-        .downcast_ref::<ClientInitializeError>()
-        .map(|error| match error {
-            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => fallback,
-            error => error,
-        });
     if allow_discover_retry
         && let Some(ClientInitializeError::JsonRpcError(rejection)) = rejection
         && let Some(Ok(discover)) = replies.late_discover
@@ -777,11 +759,27 @@ async fn startup_attempt<T: Transport<RoleClient> + 'static>(
         Ok(result) => result.map_err(Into::into),
         Err(error) => Err(error.into()),
     };
-    (session, returned.try_recv().ok())
+    let returned = returned.try_recv().ok();
+    if let Some((_, replies)) = &returned
+        && let Some(answered) = &replies.unsupported_version
+    {
+        let supported: Vec<_> = ProtocolVersion::KNOWN_VERSIONS
+            .iter()
+            .map(ProtocolVersion::as_str)
+            .collect();
+        let refusal = anyhow::anyhow!(
+            "the server answered protocol version {}, which this client does not support (supported: {})",
+            answered.as_str(),
+            supported.join(", ")
+        );
+        return (Err(refusal), returned);
+    }
+    (session, returned)
 }
 
 #[derive(Default)]
 struct StartupReplies {
+    unsupported_version: Option<ProtocolVersion>,
     late_discover: Option<Result<DiscoverResult, ErrorData>>,
     initialize_error: Option<(Instant, JsonRpcError)>,
 }
@@ -916,6 +914,19 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for StartupTransport<T> {
                         return Some(ServerJsonRpcMessage::Error(rejection));
                     }
                     continue;
+                }
+            }
+            // rmcp acknowledges initialize as soon as receive returns its reply.
+            // Reject an unknown version before that notification can be sent.
+            if let ServerJsonRpcMessage::Response(response) = &message
+                && let Some(id) = &self.initialize_id
+                && matches_request_id(id, &response.id)
+                && let ServerResult::InitializeResult(info) = &response.result
+            {
+                self.initialize_id = None;
+                if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
+                    self.replies.unsupported_version = Some(info.protocol_version.clone());
+                    return None;
                 }
             }
             // Concurrent servers can reject initialize before finishing discovery.
@@ -2068,16 +2079,36 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn discovery_listing_only_older_versions_falls_back_to_initialize() {
+        for initialize_first in [None, Some(false), Some(true)] {
+            check_older_versions(initialize_first).await;
+        }
+    }
+
+    async fn check_older_versions(initialize_first: Option<bool>) {
         let (client, mut server) = startup_pair();
         let server = tokio::spawn(async move {
-            let discover = expect_request(&mut server, "server/discover").await;
             let mut older = discover_reply();
             older["result"]["supportedVersions"] = json!(["2025-06-18"]);
-            reply(&mut server, discover, older).await;
-            let init = expect_request(&mut server, "initialize").await;
+            if let Some(first) = initialize_first {
+                reply_after_initialize(
+                    &mut server,
+                    older,
+                    rpc_error(-32022, "unsupported version"),
+                    first,
+                )
+                .await;
+            } else {
+                let discover = expect_request(&mut server, "server/discover").await;
+                reply(&mut server, discover, older).await;
+            }
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            let init: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["params"]["protocolVersion"], "2025-06-18");
             reply(
                 &mut server,
-                init,
+                init["id"].clone(),
                 json!({"result": {
                     "protocolVersion": "2025-06-18", "capabilities": {},
                     "serverInfo": {"name": "fixture", "version": "1"},
@@ -2146,7 +2177,6 @@ mod tests {
                 }}),
             )
             .await;
-            expect_request(&mut server, "notifications/initialized").await;
             expect_disconnect(&mut server).await;
         });
         let error = connect_with_lifecycle(client, true).await.err().unwrap();
