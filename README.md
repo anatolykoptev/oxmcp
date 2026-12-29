@@ -96,7 +96,7 @@ Memory is the sum of resident sizes for the tool processes after the calls, incl
 
 On December 29, 2026 we ran the same two tasks on one local server with six tools, then with eighteen. With eighteen tools, OxMCP used 403 discovery tokens versus 836 for the full list. Both deferred discovery and mcp2cli used fewer tokens and finished faster. The timing includes a new mount for each two-task trial.
 
-| Client | Discovery tokens, 6 / 18 tools | Result tokens | List requests | Tool calls | Correct | Median ms, 6 / 18 tools |
+| Client | Discovery tokens, 6 / 18 tools | Result tokens | List requests | Tool calls | Matching values | Median ms, 6 / 18 tools |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | All schemas | 544 / 836 | 62 | 2 | 2 | 2/2 | 105 / 103 |
 | Deferred search proxy | 224 / 260 | 62 | 2 | 2 | 2/2 | 105 / 105 |

@@ -25,7 +25,9 @@ This command downloads the [Python runner](https://github.com/anatolykoptev/oxmc
 
 ## What the rows measure
 
-One stdio server runs `tests/mcp_server.py --tools-only`. Adding `--route-options --session-options` expands the catalog from six tools to eighteen. The runner looks up `lookup` and calls it with `{"foo":19}`, then searches for `stuff` and calls `do_stuff` with `{"foo":7}`. It checks both objects and counts actual requests from the server log. Each catalog has two pages.
+One stdio server runs `tests/mcp_server.py --tools-only`. Adding `--route-options --session-options` expands the catalog from six tools to eighteen. The runner looks up `lookup` and calls it with `{"foo":19}`, then searches for `stuff` and calls `do_stuff` with `{"foo":7}`. Each catalog has two pages.
+
+The runner's `Correct` column counts the returned values that match the two expected objects. Both tools echo their arguments. The server log counts requests by method and omits tool names, so the values alone cannot tell which tool ran. The runner specifies the tool names in advance.
 
 - **All schemas** uses a Python JSON-RPC client. It counts every tool definition from the paginated list once.
 - **Deferred search proxy** runs the same client and counts the list of names plus the two selected definitions. It assumes the caller knows which definitions to load. It does not measure the cost of an actual search service.
@@ -34,4 +36,4 @@ One stdio server runs `tests/mcp_server.py --tools-only`. Adding `--route-option
 
 Discovery tokens count compact JSON for direct discovery and the text of search and help for the command-line clients. Result tokens count compact, sorted JSON for each returned payload. The direct client gets the MCP result object, OxMCP prints the selected value and mcp2cli returns its JSON response. The runner also prints the cost of just the two values in the `Values` column. Clients that extract those values before forwarding them pay the same result cost in this example.
 
-Each time is the median of five trials with a fresh home and cache, rotated through the four methods. The clock starts before launching the server or client and stops after parsing the second reply. It includes discovery, startup and both calls, excluding teardown, tokenizer setup and token counting. A long-lived mount can spread the startup cost over more calls.
+Each time is the median of five trials with a fresh home and cache, rotated through the four methods. The clock starts before launching the server or client and stops after parsing the second reply. It includes discovery and both calls. For OxMCP and mcp2cli, it includes each search, help and call command from launch through exit. Shutting down the direct server and unmounting OxMCP happen after the clock stops. Tokenizer setup and token counting are also outside the timed interval. A long-lived mount can spread the startup cost over more calls.
