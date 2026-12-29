@@ -44,7 +44,12 @@ jobs:
       - name: Load the npm binary targets for the build and tap
         id: platforms
         run: |
-          matrix=$(jq -ce '{include: [.targets[]]}' npm/lib/platforms.json)
+          matrix=$(jq -ce --slurpfile npm npm/package.json '
+            ([$npm[0].os[] as $os | $npm[0].cpu[] | $os + "-" + .] | sort) as $supported
+            | if $supported == (.targets | keys) then {include: [.targets[]]}
+              else error("npm os/cpu support differs from the binary targets")
+              end
+          ' npm/lib/platforms.json)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       # The tag is the single source of the version; both manifests must already carry it
