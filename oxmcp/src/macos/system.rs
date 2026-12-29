@@ -767,10 +767,10 @@ mod tests {
 
     #[tokio::test]
     async fn stop_acknowledges_before_the_caller_finishes_detaching() -> Result<()> {
-        let temp = tempfile::tempdir_in("/tmp")?;
-        let runtime = RuntimeDir::create_in(temp.path())?;
-        let control = runtime.bind_control()?;
-        let mut caller = UnixStream::connect(runtime.0.join(CONTROL_SOCKET)).await?;
+        let temp = tempfile::tempdir()?;
+        let socket = temp.path().join("stop");
+        let control = UnixListener::bind(&socket)?;
+        let mut caller = UnixStream::connect(&socket).await?;
         caller.write_all(b"S").await?;
         let stop = receive_stop(&control);
         tokio::pin!(stop);
