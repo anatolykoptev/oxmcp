@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 
 #[cfg(not(unix))]
 use anyhow::bail;
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 
 /// The local users and groups a mount shares with, resolved at startup from
 /// `--share-user` and `--share-group`. They add to the mounting user and root,
