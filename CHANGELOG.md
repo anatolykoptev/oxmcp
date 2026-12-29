@@ -2,6 +2,43 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.5.2](https://github.com/anatolykoptev/oxmcp/compare/v0.5.1...v0.5.2) (2026-12-29)
+
+
+### Fixed
+
+* **ci:** preview PR triage with read-only access ([#127](https://github.com/anatolykoptev/oxmcp/issues/127)) ([eb80c02](https://github.com/anatolykoptev/oxmcp/commit/eb80c02053c042fd11beaaec80d44c94b473a686))
+* **ci:** refresh PR exemptions after the description grace period ([#129](https://github.com/anatolykoptev/oxmcp/issues/129)) ([2bfa39c](https://github.com/anatolykoptev/oxmcp/commit/2bfa39c23fa445876a03a70afab2e103a616e610))
+* **http:** redact reflected credentials in streamed errors and data keys ([#132](https://github.com/anatolykoptev/oxmcp/issues/132)) ([b796971](https://github.com/anatolykoptev/oxmcp/commit/b7969715fdcf3ac252850da0e827005dd8f68be5))
+* **macos:** invoke a mounted command through its open script ([#145](https://github.com/anatolykoptev/oxmcp/issues/145)) ([83de9a0](https://github.com/anatolykoptev/oxmcp/commit/83de9a0349857b61e253090767a4df00acaa4f53))
+* **mount:** share argument parsing and label unmatched filters ([#142](https://github.com/anatolykoptev/oxmcp/issues/142)) ([afdc8ed](https://github.com/anatolykoptev/oxmcp/commit/afdc8ed43490487e59cc9bc85556bb0d3aad7523))
+* **npm:** preserve repaired installs and enforce one redirect deadline ([#141](https://github.com/anatolykoptev/oxmcp/issues/141)) ([286fb72](https://github.com/anatolykoptev/oxmcp/commit/286fb72894fae36fb2dccdf2fef72acad9010d04))
+* **package:** include the search CLI test and replace yanked versions ([#146](https://github.com/anatolykoptev/oxmcp/issues/146)) ([ac2c096](https://github.com/anatolykoptev/oxmcp/commit/ac2c09600ffe152e063e79e45c29262f5e4c24fb))
+* **release:** compare fork contents with the published crate ([#138](https://github.com/anatolykoptev/oxmcp/issues/138)) ([2542412](https://github.com/anatolykoptev/oxmcp/commit/25424125057e40fb32e31ab5f04d4b02ba23b85b))
+* **release:** identify the source commit in standalone macOS notices ([#133](https://github.com/anatolykoptev/oxmcp/issues/133)) ([d8c1d83](https://github.com/anatolykoptev/oxmcp/commit/d8c1d833c16df990f2a86c8fbaa5af6cb70e1314))
+* **release:** preserve published assets and verify Linux compatibility ([#140](https://github.com/anatolykoptev/oxmcp/issues/140)) ([50ec8c8](https://github.com/anatolykoptev/oxmcp/commit/50ec8c866eb7e73ddf82346e86db587fa12ab250))
+* **release:** start builds only for published releases ([#137](https://github.com/anatolykoptev/oxmcp/issues/137)) ([e6f385a](https://github.com/anatolykoptev/oxmcp/commit/e6f385ac1b9f3b7fd194924b829aab83b8837493))
+* **tool:** generate reserved option dispatch from one declaration ([#143](https://github.com/anatolykoptev/oxmcp/issues/143)) ([be3d335](https://github.com/anatolykoptev/oxmcp/commit/be3d3358a4eed1abd0933b7dfa7e81b5eaba0470))
+* **vfs:** keep only complete catalog listings on refresh ([#136](https://github.com/anatolykoptev/oxmcp/issues/136)) ([462bb4a](https://github.com/anatolykoptev/oxmcp/commit/462bb4a976841edbc6a194e4cc94fc73dea359c1))
+* **vfs:** keep the stale catalog notice after idle stop ([#147](https://github.com/anatolykoptev/oxmcp/issues/147)) ([882e88a](https://github.com/anatolykoptev/oxmcp/commit/882e88a6159f3a29ba5f747ed43483d57b806cb8))
+* **vfs:** resolve Windows token aliases against the startup snapshot ([#135](https://github.com/anatolykoptev/oxmcp/issues/135)) ([4173b92](https://github.com/anatolykoptev/oxmcp/commit/4173b929ba8817694bfafaecddd5e58f9d58bbb4))
+* **vfs:** validate the negotiated version before acknowledging a session ([#131](https://github.com/anatolykoptev/oxmcp/issues/131)) ([4010081](https://github.com/anatolykoptev/oxmcp/commit/401008187ed6b23a5b58f1e91314a8487ca9bf75))
+* **windows:** restrict saved tool results to the current user ([#144](https://github.com/anatolykoptev/oxmcp/issues/144)) ([ac55e0c](https://github.com/anatolykoptev/oxmcp/commit/ac55e0c1efcf09bfd6b4a4e93ec158cf08b2a942))
+
+
+### Performance
+
+* **http:** avoid parsing ordinary escaped SSE results twice ([#134](https://github.com/anatolykoptev/oxmcp/issues/134)) ([cfec270](https://github.com/anatolykoptev/oxmcp/commit/cfec27059ca06fa5eaccf5710f61e0df8cf214a2))
+* **macos:** reduce helper startup for mounted commands ([#148](https://github.com/anatolykoptev/oxmcp/issues/148)) ([f41eb86](https://github.com/anatolykoptev/oxmcp/commit/f41eb861a8717d2d0dd51b761fd4f6ab71278a69))
+
+
+### Documentation
+
+* apply the OxMCP wordmark and palette to the README ([#125](https://github.com/anatolykoptev/oxmcp/issues/125)) ([c5f3f0e](https://github.com/anatolykoptev/oxmcp/commit/c5f3f0ea32b09a25629d9da6da6247f9ebe4e512))
+* compare tool discovery, response sizes and cold latency ([#149](https://github.com/anatolykoptev/oxmcp/issues/149)) ([0e83e23](https://github.com/anatolykoptev/oxmcp/commit/0e83e2325c9de21286fa20b400147dc15c1148ec))
+* give conduct reports a private first contact ([#130](https://github.com/anatolykoptev/oxmcp/issues/130)) ([48b4945](https://github.com/anatolykoptev/oxmcp/commit/48b4945510b06161154f33b2bcd38af2ddc8b616))
+* show the mounted docs search in a terminal demo ([#123](https://github.com/anatolykoptev/oxmcp/issues/123)) ([637090a](https://github.com/anatolykoptev/oxmcp/commit/637090af1843155dad0a6739de03701031326e8b))
+
 ## [0.5.1](https://github.com/anatolykoptev/oxmcp/compare/v0.5.0...v0.5.1) (2026-12-28)
 
 
