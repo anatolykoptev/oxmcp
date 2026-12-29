@@ -139,23 +139,31 @@ Check `cat ~/mcp/status` for the last affected tool on a live connection. A desc
 brew install anatolykoptev/ox/oxmcp
 ```
 
+If Homebrew stalls after downloading OxMCP on macOS, you can [verify and run the release binaries directly](docs/macos.md#installing-without-homebrew).
+
 If Homebrew asks you to trust the tap, review the [formula](https://github.com/anatolykoptev/homebrew-ox/blob/main/Formula/oxmcp.rb) first. To trust just this formula, run the following command.
 
 ```sh
 brew trust --formula anatolykoptev/ox/oxmcp
 ```
 
-**[Release archives](https://github.com/anatolykoptev/oxmcp/releases/latest)** include both binaries for macOS and Linux. The example uses Apple silicon. For another target, set `t` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
+**[Release archives](https://github.com/anatolykoptev/oxmcp/releases/latest)** include both binaries for macOS and Linux. Run this in an empty directory. The example uses Apple silicon. For another target, set `t` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
 
 ```sh
-v=$(curl -fsSL https://api.github.com/repos/anatolykoptev/oxmcp/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
+v=$(curl -fsSL https://api.github.com/repos/anatolykoptev/oxmcp/releases/latest | sed -n 's/.*"tag_name": *"v\([0-9.]*\)".*/\1/p')
 t=aarch64-apple-darwin
-curl -fsSLO https://github.com/anatolykoptev/oxmcp/releases/download/v$v/oxmcp-$v-$t.tar.gz
-tar -xzf oxmcp-$v-$t.tar.gz
-./oxmcp-$v-$t/oxmcp --version
+archive="oxmcp-$v-$t.tar.gz"
+url="https://github.com/anatolykoptev/oxmcp/releases/download/v$v/$archive"
+test -n "$v" &&
+  curl -fsSLO "$url" &&
+  curl -fsSLO "$url.sha256" &&
+  shasum -a 256 "$archive" > "$archive.actual" &&
+  cmp "$archive.actual" "$archive.sha256" &&
+  tar -xzf "$archive" &&
+  "./oxmcp-$v-$t/oxmcp" --version
 ```
 
-Keep `oxmcp` and `oxmcp-tool` in the same directory. `curl` leaves no quarantine flag on the macOS archive; a browser download needs `xattr -d com.apple.quarantine oxmcp oxmcp-tool` first. The [Releases](https://github.com/anatolykoptev/oxmcp/releases) page has every archive with its `.sha256` file.
+Keep `oxmcp` and `oxmcp-tool` in the same directory. The checksum detects an incomplete or damaged download. To verify which workflow built the archive before unpacking it, use the [GitHub CLI example](docs/macos.md#installing-without-homebrew).
 
 **npm** (downloads the matching release archive and verifies its SHA-256): `npm i -g oxmcp`.
 
