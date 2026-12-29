@@ -519,14 +519,25 @@ impl StreamableHttpClient for BoundedHttpClient {
             return match self.decode(&body, &secret) {
                 Ok(message) => Ok(PostResponse::Json(message, response_session)),
                 Err(_) if !expects_reply => Ok(PostResponse::Accepted),
-                Err(error) => Err(HttpError::UnexpectedServerResponse(
-                    format!(
-                        "invalid JSON-RPC response: {}: {}",
-                        redact(&error.to_string(), &secret),
-                        preview(&body, &secret)
-                    )
-                    .into(),
-                )),
+                Err(error) => {
+                    let reason = if secret.is_some() {
+                        format!(
+                            "{:?} at line {} column {}",
+                            error.classify(),
+                            error.line(),
+                            error.column()
+                        )
+                    } else {
+                        error.to_string()
+                    };
+                    Err(HttpError::UnexpectedServerResponse(
+                        format!(
+                            "invalid JSON-RPC response: {reason}: {}",
+                            preview(&body, &secret)
+                        )
+                        .into(),
+                    ))
+                }
             };
         }
         if content_type
@@ -623,12 +634,15 @@ fn required_scope(challenge: &str) -> Option<String> {
 }
 
 fn preview<'a>(body: &'a [u8], secret: &Secret) -> Cow<'a, str> {
+    // An invalid document can reflect the credential in an escaped form.
+    // Literal replacement cannot make a raw body safe to print.
+    if secret.is_some() {
+        return Cow::Borrowed(REDACTED);
+    }
     if body.is_empty() {
         return "<empty>".into();
     }
-    // Redact before cutting, so a token that straddles the cut is not shown in part.
     let text = String::from_utf8_lossy(body);
-    let text = redact(&text, secret);
     let mut end = text.len().min(256);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -1681,7 +1695,7 @@ mod tests {
         let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
         // Each reply echoes the Authorization header it received.
         let serve = async {
-            for index in 0..7 {
+            for index in 0..9 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let (mut auth, mut length) = (String::new(), 0);
@@ -1704,10 +1718,18 @@ mod tests {
                     .await
                     .unwrap();
                 let reply = match index {
-                    0 => {
-                        let body = format!(r#"{{"detail":"rejected header {auth}"}}"#);
+                    0 | 7 | 8 => {
+                        let mut body = format!(r#"{{"detail":"rejected header {auth}"}}"#);
+                        if index != 0 {
+                            body = body.replace("reflect", r"\u0072eflect");
+                        }
+                        let status = if index == 8 {
+                            "200 OK"
+                        } else {
+                            "400 Bad Request"
+                        };
                         format!(
-                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
                         )
                     }
@@ -1752,8 +1774,8 @@ mod tests {
                 )
             };
             let mut outcomes = Vec::new();
-            for index in 0..7 {
-                if index >= 5 {
+            for index in 0..9 {
+                if matches!(index, 5 | 6) {
                     let stream = client
                         .get_stream(url.clone(), None, None, None, HashMap::new())
                         .await;
@@ -1787,8 +1809,13 @@ mod tests {
             );
         }
         for outcome in &outcomes {
-            assert!(!outcome.contains("reflect-secret-1234"), "{outcome}");
+            assert!(!outcome.contains("secret-1234"), "{outcome}");
             assert!(outcome.contains("[redacted]"), "{outcome}");
+        }
+        assert!(outcomes[7].contains("HTTP 400"));
+        assert!(outcomes[8].contains("invalid JSON-RPC response"));
+        for index in [0, 7, 8] {
+            assert!(!outcomes[index].contains("rejected header"));
         }
     }
 
@@ -1799,7 +1826,11 @@ mod tests {
         let body = format!("{}{}tail", "x".repeat(252), "cut-secret-9876");
         let shown = preview(body.as_bytes(), &secret);
         assert!(!shown.contains("cut-"), "{shown}");
-        assert!(shown.ends_with("[red"), "{shown}");
+        assert_eq!(shown, REDACTED);
+        assert_eq!(preview(body.as_bytes(), &None), &body[..256]);
+        let escaped = br#"{"detail":"cut-\u0073ecret-9876"}"#;
+        assert_eq!(preview(escaped, &secret), REDACTED);
+        assert_eq!(preview(escaped, &None).as_bytes(), escaped);
     }
 
     #[test]

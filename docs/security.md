@@ -33,6 +33,8 @@ Prefer the file or the command. An environment variable is inherited by child pr
 
 OxMCP refuses to send a token over plain `http://` unless the host is loopback, and refuses a token together with credentials embedded in the server URL. Both checks run before any connection; a refused server is listed as failed in `status` and is never dialled. Use `https://` for every other server.
 
+Send a bearer token only to a server you trust. For authenticated requests, OxMCP omits raw response bodies from error previews and removes the request token from JSON-RPC error messages, nested string values and object keys. This applies to JSON and event streams. Successful tool results pass through without credential filtering.
+
 ### Token file
 
 `--bearer-token-file PATH` must name a regular file owned by the running user with no group or world access (for example mode `0600` or `0400`) and at most 16 KiB. It holds one non-empty line of non-space printable ASCII, with an optional trailing newline. A space or control character is refused. The mount checks the file at startup. If it is unusable, that server never connects and is listed as failed in the `status` file with an error that names the path, never the contents. The checks run on the opened file, so replacing the path after the check cannot swap in another file; the file's contents are read again on every request.
