@@ -14,8 +14,8 @@ if (( $# != 3 )); then
   exit 2
 fi
 version=$1
-commit=$2
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+commit=$(git -C "$repo" rev-parse --verify --end-of-options "${2}^{commit}")
 mkdir -p -- "$3"
 out=$(cd -- "$3" && pwd)
 name=oxmcp-$version
@@ -42,7 +42,7 @@ if [[ ! -f $src/docs/macos.md ]]; then
 fi
 mkdir -p "$src/.cargo"
 (cd "$src" && cargo vendor --locked --versioned-dirs vendor >.cargo/config.toml)
-/usr/bin/python3 -I "$src/scripts/third_party_notices.py" --target "$target" \
+/usr/bin/python3 -I "$repo/scripts/third_party_notices.py" --target "$target" --commit "$commit" \
   "$src" "$src/THIRD-PARTY-NOTICES.txt"
 
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"

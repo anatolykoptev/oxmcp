@@ -1,7 +1,7 @@
 # Modified in OxMCP.
 """Write the notices for the Rust crates used to build the release executables.
 
-Usage: third_party_notices.py [--target TRIPLE] SOURCE_DIR OUTPUT_FILE
+Usage: third_party_notices.py [--target TRIPLE] [--commit SHA] SOURCE_DIR OUTPUT_FILE
 """
 
 import argparse
@@ -38,9 +38,8 @@ license and the license files shipped in its package. Neither executable links
 GPL code. oxmcp's own code is under the Apache License 2.0 in LICENSE, with
 the attribution in NOTICE.
 
-The source of each release is the matching tag on
-https://github.com/anatolykoptev/oxmcp; the Rust dependencies are pinned by its
-Cargo.lock.
+This build uses {source} of OxMCP (https://github.com/anatolykoptev/oxmcp).
+Cargo.lock in that source tree pins the Rust dependencies.
 """
 WINFSP = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp"
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)", re.I)
@@ -54,7 +53,7 @@ def linked_crates(src, target):
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     members = set(meta["workspace_members"])
     # One definition of the release packages: the file the release scripts build from.
-    names = set((pathlib.Path(__file__).with_name("release-packages")).read_text().split())
+    names = set((pathlib.Path(src) / "scripts/release-packages").read_text().split())
     roots = [i for i in members if packages[i]["name"] in names]
     assert len(roots) == len(names), (names, roots)
     seen, stack = set(), roots
@@ -67,10 +66,11 @@ def linked_crates(src, target):
     return sorted((packages[i] for i in seen - members), key=lambda p: (p["name"], p["version"]))
 
 
-def main(src, out, target):
+def main(src, out, target, commit=None):
     crates = linked_crates(src, target)
     texts = {}
-    lines = [WINDOWS_HEADER if target == WINDOWS else MACOS_HEADER]
+    source = f"commit {commit}" if commit else "the matching release tag"
+    lines = [WINDOWS_HEADER if target == WINDOWS else MACOS_HEADER.format(source=source)]
     for p in crates:
         root = os.path.dirname(p["manifest_path"])
         files = sorted(f for f in os.listdir(root)
@@ -114,7 +114,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target", default=WINDOWS, metavar="TRIPLE",
                         help="release target (default: %(default)s)")
+    parser.add_argument("--commit", metavar="SHA", help="source commit for a standalone macOS build")
     parser.add_argument("source_dir", metavar="SOURCE_DIR")
     parser.add_argument("output_file", metavar="OUTPUT_FILE")
     args = parser.parse_args()
-    main(args.source_dir, args.output_file, args.target)
+    main(args.source_dir, args.output_file, args.target, args.commit)
