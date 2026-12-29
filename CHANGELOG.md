@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.5.4](https://github.com/anatolykoptev/oxmcp/compare/v0.5.3...v0.5.4) (2026-12-29)
+
+
+### Fixed
+
+* **macos:** keep LaunchAgent mounts responsive during startup and unmount ([#154](https://github.com/anatolykoptev/oxmcp/issues/154)) ([98b56c0](https://github.com/anatolykoptev/oxmcp/commit/98b56c08a71dde48ef863bc40eecd02bc1aa4663))
+
 ## [0.5.3](https://github.com/anatolykoptev/oxmcp/compare/v0.5.2...v0.5.3) (2026-12-29)
 
 
