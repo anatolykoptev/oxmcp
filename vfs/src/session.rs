@@ -309,6 +309,13 @@ impl Server {
                         !env.is_empty() && !env.contains(['=', '\0']),
                         "invalid bearer token environment variable name"
                     );
+                    // Windows ignores case when reading and removing environment
+                    // variables. Use the same key as the startup snapshot.
+                    #[cfg(windows)]
+                    let env = HIDDEN_TOKEN_ENVS
+                        .into_iter()
+                        .find(|key| key.eq_ignore_ascii_case(env))
+                        .unwrap_or(env);
                     server.token_env = Some(env.into());
                     options = tail;
                 }
@@ -3596,12 +3603,18 @@ mod tests {
 
     #[test]
     fn explicit_bearer_token_env_naming_a_default_variable_resolves_from_the_snapshot() {
-        // After take_token_env the live environment no longer holds these names.
-        let snapshot = |name: &str| {
-            (name == "OXMCP_BEARER_TOKEN" || name == "MCPFS_BEARER_TOKEN")
-                .then(|| format!("token-of-{name}"))
-        };
-        for name in ["OXMCP_BEARER_TOKEN", "MCPFS_BEARER_TOKEN"] {
+        // After take_token_env the default names exist only in the snapshot.
+        for (name, expected) in [
+            ("OXMCP_BEARER_TOKEN", "new"),
+            ("MCPFS_BEARER_TOKEN", "old"),
+            ("My_Service_Token", "custom"),
+            #[cfg(windows)]
+            ("oxmcp_bearer_token", "new"),
+            #[cfg(windows)]
+            ("Mcpfs_Bearer_Token", "old"),
+            #[cfg(not(windows))]
+            ("oxmcp_bearer_token", "distinct"),
+        ] {
             let args = [
                 "/mnt",
                 "--server",
@@ -3612,11 +3625,16 @@ mod tests {
             ]
             .map(OsString::from);
             let (_, servers, _, _) = parse_mount(&args).unwrap();
-            let token = servers[0].bearer_token_with(snapshot).unwrap();
-            assert_eq!(
-                token.as_ref().map(|token| token.as_str()),
-                Some(format!("token-of-{name}").as_str())
-            );
+            let token = servers[0]
+                .bearer_token_with(|key| match key {
+                    "OXMCP_BEARER_TOKEN" => Some("new".into()),
+                    "MCPFS_BEARER_TOKEN" => Some("old".into()),
+                    "My_Service_Token" => Some("custom".into()),
+                    "oxmcp_bearer_token" => Some("distinct".into()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(token.as_deref().map(String::as_str), Some(expected));
         }
     }
 
@@ -3690,6 +3708,12 @@ mod tests {
 
     #[test]
     fn legacy_fork_argv_parses() {
+        check_legacy_fork_argv("--bearer-token-env", "FIRST_TOKEN", "SECOND_TOKEN");
+        #[cfg(unix)]
+        check_legacy_fork_argv("--bearer-token-file", "/t1", "/t2");
+    }
+
+    fn check_legacy_fork_argv(flag: &str, first: &str, second: &str) {
         let args: Vec<OsString> = [
             "/m",
             "--tool-timeout",
@@ -3697,15 +3721,15 @@ mod tests {
             "--server",
             "alpha",
             "https://a.invalid/alpha/mcp",
-            "--bearer-token-file",
-            "/t1",
+            flag,
+            first,
             "--server",
             "beta",
             "https://a.invalid/beta/mcp",
             "--exclude-tool",
             "write_thing",
-            "--bearer-token-file",
-            "/t2",
+            flag,
+            second,
         ]
         .map(OsString::from)
         .into();
@@ -3717,8 +3741,12 @@ mod tests {
         }
         assert!(servers[0].tool_filter.deny.is_empty());
         assert_eq!(servers[1].tool_filter.deny, ["write_thing"]);
-        #[cfg(unix)]
-        assert!(servers.iter().all(Server::has_token_file));
+        if flag == "--bearer-token-env" {
+            assert_eq!(servers[0].token_env.as_deref(), Some(first));
+            assert_eq!(servers[1].token_env.as_deref(), Some(second));
+        } else {
+            assert!(servers.iter().all(Server::has_token_file));
+        }
     }
 
     #[test]
