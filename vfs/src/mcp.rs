@@ -187,7 +187,7 @@ impl Source {
             .iter_mut()
             .find(|page| page.method == method && page.directory.as_deref() == directory)
         {
-            Some(page) => page.answers.extend(answers),
+            Some(page) => page.answers = answers,
             None => recording.pages.push(Page {
                 method: method.to_owned(),
                 directory: directory.map(str::to_owned),
@@ -993,6 +993,7 @@ pub(crate) async fn list(
         return replay_list(source, method, field, directory, budget);
     };
     let mut entries = Vec::new();
+    let mut answers = Vec::new();
     let mut cursor = None;
     let mut seen = HashSet::new();
     loop {
@@ -1060,9 +1061,11 @@ pub(crate) async fn list(
         if let Some(next) = &next {
             admitted.insert("nextCursor".to_owned(), Value::String(next.clone()));
         }
-        source.record(method, directory, vec![Value::Object(admitted)]);
+        answers.push(Value::Object(admitted));
         entries.append(&mut batch);
         let Some(next) = next else {
+            // A failed refresh must leave the last complete listing intact.
+            source.record(method, directory, answers);
             return Ok(entries);
         };
         ensure!(
@@ -1095,18 +1098,18 @@ fn replay_list(
         page.answers.clone()
     };
     let mut entries = Vec::new();
-    for answer in &answers {
-        let Some(Value::Array(batch)) = answer.get(field) else {
+    for mut answer in answers {
+        let Some(Value::Array(batch)) = answer.get_mut(field).map(Value::take) else {
             bail!("{method} omitted {field}");
         };
         admit_page(
             budget,
             method,
             entries.len(),
-            batch,
+            &batch,
             answer.get("nextCursor"),
         )?;
-        entries.extend(batch.iter().cloned());
+        entries.extend(batch);
     }
     Ok(entries)
 }
@@ -2220,6 +2223,50 @@ mod tests {
             "skills/list returned a non-string nextCursor"
         );
         service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_recording_replays_only_the_last_complete_listing() {
+        async fn read(source: &Source) -> Result<Vec<Value>> {
+            list(
+                source,
+                "tools/list",
+                "tools",
+                None,
+                &CatalogBudget::default(),
+            )
+            .await
+        }
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            reply(&mut server, id, discover_reply()).await;
+            let tool = |name| json!({"name": name, "inputSchema": {"type": "object"}});
+            for response in [
+                json!({"result": {"tools": [tool("old")]}}),
+                json!({"result": {"tools": [tool("first")], "nextCursor": "next"}}),
+                json!({"result": {"tools": [tool("second")]}}),
+                json!({"result": {"tools": [tool("partial")], "nextCursor": "more"}}),
+                rpc_error(-32603, "listing interrupted"),
+            ] {
+                let id = expect_request(&mut server, "tools/list").await;
+                reply(&mut server, id, response).await;
+            }
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        let source = Source::live(service.peer().clone()).unwrap();
+        assert_eq!(read(&source).await.unwrap()[0]["name"], "old");
+        let complete = read(&source).await.unwrap();
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete[0]["name"], "first");
+        assert_eq!(complete[1]["name"], "second");
+        let error = read(&source).await.unwrap_err();
+        assert!(error.to_string().contains("listing interrupted"));
+        let replay = Source::replay(source.into_recording());
+        assert_eq!(read(&replay).await.unwrap(), complete);
+        service.cancel().await.unwrap();
+        server.await.unwrap();
     }
 
     // Mutation: delete the non-string arm of admit_page and this test goes red
