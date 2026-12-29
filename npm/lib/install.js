@@ -80,25 +80,30 @@ function isComplete(dir) {
   });
 }
 
-// The installed oxmcp binary, wherever it landed, or null.
+// A partial legacy directory can coexist with a complete repair. No installer
+// can safely remove a directory another launcher may already be using.
+function installDirs(dest) {
+  return [dest, path.join(dest, 'ready')];
+}
+
 function installedBin(dirs = candidates()) {
-  const dir = dirs.find(isComplete);
+  const dir = dirs.flatMap(installDirs).find(isComplete);
   return dir ? path.join(dir, 'oxmcp') : null;
 }
 
 // GET with one deadline for the whole exchange, redirects included.
-function get(url, { timeoutMs = DOWNLOAD_TIMEOUT_MS, client = https, redirects = 5 } = {}) {
+function get(url, { timeoutMs = DOWNLOAD_TIMEOUT_MS, client = https, redirects = 5, clock = globalThis } = {}) {
   return new Promise((resolve, reject) => {
     let req;
     let done = false;
     const finish = (fn, value) => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      clock.clearTimeout(timer);
       if (fn === reject && req) req.destroy();
       fn(value);
     };
-    const timer = setTimeout(
+    const timer = clock.setTimeout(
       () => finish(reject, new Error(`timed out after ${timeoutMs} ms fetching ${url}`)),
       timeoutMs,
     );
@@ -106,10 +111,15 @@ function get(url, { timeoutMs = DOWNLOAD_TIMEOUT_MS, client = https, redirects =
       // client.get throws on a redirect to a scheme the client does not speak (https to http).
       try {
         req = client.get(u, { headers: { 'user-agent': `oxmcp-npm/${pkg.version}` } }, (res) => {
+          if (done) return res.resume();
           if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
             res.resume();
             if (left === 0) return finish(reject, new Error(`too many redirects fetching ${url}`));
-            return step(new URL(res.headers.location, u).href, left - 1);
+            try {
+              return step(new URL(res.headers.location, u).href, left - 1);
+            } catch (err) {
+              return finish(reject, err);
+            }
           }
           if (res.statusCode !== 200) {
             res.resume();
@@ -132,9 +142,6 @@ function get(url, { timeoutMs = DOWNLOAD_TIMEOUT_MS, client = https, redirects =
   });
 }
 
-// Unpacks `archive` into a private sibling of `dest`, checks both binaries are there, then
-// renames it into place, so `dest` is either absent or complete. Throws when the directory
-// cannot be written or the archive is bad.
 function placeInto(dest, archive) {
   const parent = path.dirname(dest);
   fs.mkdirSync(parent, { recursive: true });
@@ -157,15 +164,14 @@ function placeInto(dest, archive) {
       throw new Error(`the release archive lacks ${REQUIRED.join(' or ')}`);
     }
     for (const f of REQUIRED) fs.chmodSync(path.join(staging, f), 0o755);
-    for (let attempt = 0; ; attempt++) {
+    for (const dir of installDirs(dest)) {
       try {
-        fs.renameSync(staging, dest);
-        return;
+        fs.renameSync(staging, dir);
+        return dir;
       } catch (e) {
         if (e.code !== 'ENOTEMPTY' && e.code !== 'EEXIST') throw e;
-        if (isComplete(dest)) return; // another installer won the race; reuse its copy
-        if (attempt > 0) throw e;
-        fs.rmSync(dest, { recursive: true, force: true }); // an interrupted older install
+        if (isComplete(dir)) return dir;
+        if (dir !== dest) throw e;
       }
     }
   } finally {
@@ -178,8 +184,7 @@ function place(archive, dirs = candidates()) {
   let last;
   for (const dest of dirs) {
     try {
-      placeInto(dest, archive);
-      return dest;
+      return placeInto(dest, archive);
     } catch (e) {
       if (!['EACCES', 'EPERM', 'EROFS', 'ENOENT'].includes(e.code)) throw e;
       last = e;
