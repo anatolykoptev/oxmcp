@@ -13,6 +13,7 @@
 | [Linux](linux.md) | FUSE and virtio-fs mounts, file layout and names, tool arguments, invocation ABI |
 | [macOS](macos.md) | The NFS mount: install, design, limits and tool calls |
 | [Windows](windows.md) | The WinFsp mount: status, install, naming and limits |
+| [Discovery comparison](comparison.md) | Reproduce the four-client measurement of tokens, requests and time |
 | [Import preview](import.md) | `oxmcp import claude-code`: previews Claude Code server definitions as OxMCP arguments, changing nothing |
 | [Security](security.md) | What read-only means, token sources, tool filters, the call policy, what is not confined |
 | [Changes from upstream](changes-from-upstream.md) | What OxMCP changes in openai/mcpfs through mcpmount |
