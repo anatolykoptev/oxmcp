@@ -52,7 +52,7 @@ keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
 description = "Common command helpers for MCP filesystems"
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
+include = ["src/**", "tests/search_cli.rs", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
 
 [lints]
 workspace = true
