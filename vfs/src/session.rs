@@ -4215,6 +4215,7 @@ mod tests {
         check_shared_recording(false).await;
     }
 
+    // Mutation: a deferred reader that reserves zero bytes misses the search script.
     #[tokio::test]
     async fn first_discovery_charges_only_the_unpaid_projection_of_its_own_reader() {
         check_shared_recording(true).await;
@@ -4268,6 +4269,8 @@ mod tests {
         retries[0]
             .first
             .store(deferred, std::sync::atomic::Ordering::Relaxed);
+        let pool = &retries[0].paths.bytes;
+        let before = pool.remaining();
         let attempt = rediscover(
             &retries[0],
             0,
@@ -4288,14 +4291,25 @@ mod tests {
             .paths
             .taken()
             .expect("the other reader's full share");
+        sessions.shutdown().await.unwrap();
+        drop(vfs);
         if deferred {
+            // Dropping the mounted view refunds the scoped search script. The
+            // pool now reflects just the permanent cost of installing the tools.
+            let paid = before - pool.remaining();
+            let stored = catalog_cache::load(&first.cache.dir, &first.cache.key).unwrap();
+            let paths = tree::Paths::for_mount(2, true).unwrap().remove(0);
+            let (full, scoped) = measure_replay(first, stored.recording, paths).await;
+            assert_eq!(sibling, full);
+            let unpaid = full.0 - paid;
+            assert!(scoped > 0 && unpaid >= scoped);
+            assert_eq!(share.0, unpaid);
             assert!(share.0 < sibling.0);
             assert_eq!(share.1, 0);
             assert!(sibling.1 > 0);
         } else {
             assert_eq!(sibling, share);
         }
-        sessions.shutdown().await.unwrap();
     }
 
     // Mutation: drop the `replayed.release()` call in `start_server` -> this goes RED.
@@ -4480,18 +4494,12 @@ mod tests {
         _dirs: Vec<tempfile::TempDir>,
     }
 
-    async fn pair(shared: bool, leave: impl FnOnce(usize, usize) -> (usize, usize)) -> Pair {
-        let dirs: Vec<_> = (0..if shared { 1 } else { 2 })
-            .map(|_| tempfile::tempdir().unwrap())
-            .collect();
-        let dir = |index: usize| dirs[index.min(dirs.len() - 1)].path();
-        let probe = fixture_revalidation(dir(0), one_server());
-        let session = probe.connector.open(None).await.unwrap().session;
-        let recording = probe.fetch(session.peer()).await.unwrap();
-
-        // Measured on a mount of its own, so that the real one starts untouched.
-        let measuring = tree::Paths::for_mount(2, false).unwrap();
-        let paths = measuring[0].restarted().unwrap();
+    // Measure the full replay and how much of it is released with the search script.
+    async fn measure_replay(
+        probe: &Revalidation,
+        recording: mcp::Recording,
+        paths: tree::Paths,
+    ) -> ((usize, usize), usize) {
         let (budget, attempt) = (paths.bytes.clone(), paths.reservation());
         let before = budget.remaining();
         let server = &probe.connector.server;
@@ -4505,8 +4513,23 @@ mod tests {
         .await
         .unwrap();
         let mounted = finalize(vec![(server.name.clone(), tree)], &probe.tools).unwrap();
-        let cost = (before - budget.remaining(), attempt.nodes());
+        let remaining = budget.remaining();
         drop(mounted);
+        let scoped = budget.remaining() - remaining;
+        ((before - remaining, attempt.nodes()), scoped)
+    }
+
+    async fn pair(shared: bool, leave: impl FnOnce(usize, usize) -> (usize, usize)) -> Pair {
+        let dirs: Vec<_> = (0..if shared { 1 } else { 2 })
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect();
+        let dir = |index: usize| dirs[index.min(dirs.len() - 1)].path();
+        let probe = fixture_revalidation(dir(0), one_server());
+        let session = probe.connector.open(None).await.unwrap().session;
+        let recording = probe.fetch(session.peer()).await.unwrap();
+
+        let paths = tree::Paths::for_mount(2, false).unwrap().remove(0);
+        let (cost, _) = measure_replay(&probe, recording, paths).await;
         assert!(cost.1 >= 2);
 
         let mount = tree::Paths::for_mount(2, false).unwrap();
