@@ -765,6 +765,25 @@ fn unmount_fd(unmount: Funmount, root: &File, force: bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stop_acknowledges_before_the_caller_finishes_detaching() -> Result<()> {
+        let temp = tempfile::tempdir_in("/tmp")?;
+        let runtime = RuntimeDir::create_in(temp.path())?;
+        let control = runtime.bind_control()?;
+        let mut caller = UnixStream::connect(runtime.0.join(CONTROL_SOCKET)).await?;
+        caller.write_all(b"S").await?;
+        let stop = receive_stop(&control);
+        tokio::pin!(stop);
+        tokio::select! {
+            biased;
+            result = &mut stop => panic!("owner started cleanup before caller detached: {result:?}"),
+            reply = caller.read_u8() => assert_eq!(reply?, b'K'),
+        }
+        drop(caller);
+        timeout(CONTROL_TIMEOUT, stop).await??;
+        Ok(())
+    }
+
     #[test]
     fn runtime_directory_only_falls_back_for_a_long_socket_path() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
