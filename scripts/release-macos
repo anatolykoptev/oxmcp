@@ -47,7 +47,7 @@ mkdir -p "$src/.cargo"
 
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"
 export CARGO_TARGET_DIR="$work/target"
-(cd "$src" && cargo build --frozen --release --target "$target" $(sed "s/^/-p /" scripts/release-packages | tr "\n" " "))
+(cd "$src" && make -f "$repo/Makefile" build-release RELEASE_FLAGS="--frozen --target $target")
 
 stage=$work/stage/$name
 mkdir -p "$stage/docs" "$stage/third_party/nfs3_server"

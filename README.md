@@ -148,7 +148,7 @@ Keep `oxmcp` and `oxmcp-tool` in the same directory. `curl` leaves no quarantine
 
 **crates.io**: `cargo install oxmcp oxmcp-tool` (macOS needs both binaries; on Linux `oxmcp` alone is enough).
 
-**From source** with stable Rust: `cargo build --workspace --locked --release`.
+**From source** with stable Rust, run [`make build-release` on macOS](docs/macos.md#release-build) to build the helper with the same startup optimizations as the release archives. On Linux or Windows, run `cargo build --workspace --locked --release`.
 
 Platforms:
 

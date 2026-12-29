@@ -10,7 +10,7 @@ OxMCP mounts through the NFS client built into macOS, so it needs no kernel exte
 To build from source, install the Xcode command line tools and stable Rust.
 
 ```bash
-cargo build --locked --release -p oxmcp -p oxmcp-tool
+make build-release
 target/release/oxmcp mount https://developers.openai.com/mcp ~/openai-docs
 ```
 
@@ -396,7 +396,9 @@ JSONL
 
 Check the tool's options first. A declared `session` option or a boolean fallback keeps its usual meaning and can invoke the tool once. Use `oxmcp-tool session TOOL_PATH` for those tools, for unfamiliar schemas and for Bash wrappers. The wrapper is used with older helpers and some long helper paths or paths containing spaces.
 
-npm puts only `oxmcp` on `PATH`. For a global npm install, use `"$(npm root -g)/oxmcp/vendor/oxmcp-tool" session TOOL_PATH`. For a project install, use `./node_modules/oxmcp/vendor/oxmcp-tool`. If the package directory is read-only, the installer places both binaries in `~/Library/Caches/oxmcp/<version>/`. A mount probes the helper once with `--supports-script` and selects the Bash wrapper for older helpers. Update both binaries to use `session`.
+npm puts only `oxmcp` on `PATH`. For a global npm install, use `"$(npm root -g)/oxmcp/vendor/oxmcp-tool" session TOOL_PATH`. For a project install, use `./node_modules/oxmcp/vendor/oxmcp-tool`. If the package directory is read-only, the installer places both binaries in `~/Library/Caches/oxmcp/<version>/`. When repairing an incomplete installation, it can put the pair in a `ready/` subdirectory of either location. Use the helper next to the working `oxmcp` binary.
+
+A mount probes the helper once with `--supports-script` and selects the Bash wrapper for older helpers. Update both binaries to use `session`.
 
 Send one JSON object per line on stdin. Read one JSON line from stdout per request, in order. The helper flushes each reply before reading the next request. A successful reply has `ok` set to `true` and a `result` value. A failed request has `ok` set to `false` and an `error` string. Check each reply even when the process exits successfully. An invalid request leaves the session available for the next line.
 
@@ -413,7 +415,7 @@ The 64 MiB budget covers buffered arguments and results. Over stdio, parsed argu
 The build needs Rust stable and the Xcode command line tools. Mounting needs Python 3 only for the test server.
 
 ```bash
-cargo build --locked --release -p oxmcp -p oxmcp-tool
+make build-release
 cargo test --workspace --locked
 cargo test --manifest-path third_party/nfs3_server/Cargo.toml        # vendored NFS server
 cargo test --locked -p oxmcp --test macos_mount -- --ignored   # live NFS mount
@@ -422,6 +424,8 @@ cargo test --locked -p oxmcp --test macos_mount -- --ignored   # live NFS mount
 The vendored NFS server is outside the workspace and has no lock file of its own, so its tests run with a separate command. The live test builds `oxmcp-tool`, mounts the bundled test server in a temporary directory, runs tools, reads resources and unmounts. The FUSE and virtio-fs binaries compile to stubs on macOS.
 
 ## Release build
+
+`make build-release` builds the daemon with the normal release profile. It uses ThinLTO and strips unused dynamic libraries when linking `oxmcp-tool`. Each standalone call starts a helper, so loading fewer frameworks reduces startup time. A [session](#repeated-calls-to-one-tool) shares one helper across calls.
 
 `scripts/release-macos VERSION COMMIT OUTDIR` builds the macOS zip on a Mac from a git checkout. It exports the commit, vendors every Rust dependency, writes `THIRD-PARTY-NOTICES.txt` for the macOS target and builds both executables offline for `aarch64-apple-darwin`. The zip contains `oxmcp`, `oxmcp-tool`, `LICENSE`, `NOTICE`, `README.md`, this note, `THIRD-PARTY-NOTICES.txt`, and the license and change list of nfs3_server under `third_party/nfs3_server/`, with a SHA-256 file next to it. The script publishes both files without replacing existing ones. The source zip of a release comes from `scripts/release-windows` and is the same for both platforms.
 
