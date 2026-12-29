@@ -261,13 +261,12 @@ impl BoundedHttpClient {
                     event.retry = event.retry.map(|retry| retry.max(MIN_RETRY_MS));
                     let tracked = catalog.pending()
                         && matches!(event.event.as_deref(), None | Some("") | Some("message"));
-                    // JSON escapes can hide even an ASCII token. Avoid parsing
-                    // the common unescaped, non-reflecting result a second time.
+                    // A JSON-RPC error needs an "error" key. Only Unicode
+                    // escapes can hide those letters in a JSON member name.
                     if let Some(data) = &mut event.data
                         && (tracked
-                            || secret.as_ref().is_some_and(|token| {
-                                data.contains('\\') || data.contains(token.as_str())
-                            }))
+                            || (secret.is_some()
+                                && (data.contains(r#""error""#) || data.contains(r"\u"))))
                         && let Ok(mut message) = serde_json::from_str::<RawMessage>(data)
                         && ((tracked && catalog.preserve(&mut message))
                             || scrub_error(&mut message, &secret))
@@ -1749,7 +1748,9 @@ mod tests {
                         })
                         .to_string();
                         if index == 5 {
-                            data = data.replace("reflect", r"\u0072eflect");
+                            data = data
+                                .replace("reflect", r"\u0072eflect")
+                                .replace(r#""error""#, r#""\u0065rror""#);
                         }
                         sse_response(&format!("data: {data}\n\n"))
                     }
