@@ -59,17 +59,19 @@ def contents(path, root):
 
 def compare_fork(manifest, name, version, checksum, work):
     root = f"{name}-{version}"
+    if not manifest.with_name("Cargo.lock").is_file():
+        sys.exit(f"Missing Cargo.lock next to {manifest}")
+    subprocess.run(["cargo", "package", "--locked", "--no-verify",
+                    "--manifest-path", manifest, "--target-dir", work], check=True, stdout=sys.stderr)
+    local = contents(work / "package" / f"{root}.crate", root)
+    if checksum is None:
+        return
     published = work / "published.crate"
     subprocess.run([*CURL, "--fail", "--retry", "4", "-o", published,
                     f"https://static.crates.io/crates/{name}/{root}.crate"], check=True)
     if hashlib.sha256(published.read_bytes()).hexdigest() != checksum:
         sys.exit(f"Checksum mismatch for {root}.crate")
-    if not manifest.with_name("Cargo.lock").is_file():
-        sys.exit(f"Missing Cargo.lock next to {manifest}")
-    subprocess.run(["cargo", "package", "--locked", "--no-verify",
-                    "--manifest-path", manifest, "--target-dir", work], check=True, stdout=sys.stderr)
     remote = contents(published, root)
-    local = contents(work / "package" / f"{root}.crate", root)
     changed = sorted(key for key in remote.keys() | local.keys()
                      if remote.get(key) != local.get(key))
     if changed:
@@ -90,12 +92,9 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         checksum = lookup(name, version, work / "version.json")
-        if checksum is None:
-            print("absent")
-            return
         if args.fork:
             compare_fork(args.fork, name, version, checksum, work)
-        print("published")
+        print("absent" if checksum is None else "published")
 
 
 if __name__ == "__main__":
