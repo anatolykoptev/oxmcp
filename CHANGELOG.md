@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.5.3](https://github.com/anatolykoptev/oxmcp/compare/v0.5.2...v0.5.3) (2026-12-29)
+
+
+### Fixed
+
+* **vfs:** report closed connections without claiming the server exited ([#151](https://github.com/anatolykoptev/oxmcp/issues/151)) ([efecaf9](https://github.com/anatolykoptev/oxmcp/commit/efecaf91e9ed33721280193e34a8263b4de11621))
+
 ## [0.5.2](https://github.com/anatolykoptev/oxmcp/compare/v0.5.1...v0.5.2) (2026-12-29)
 
 
