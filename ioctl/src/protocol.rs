@@ -552,6 +552,8 @@ struct SpillFiles<'a> {
     start: u32,
     used: u32,
     query: Option<Search>,
+    #[cfg(windows)]
+    volume_flags: fn(&std::fs::File) -> io::Result<u32>,
 }
 
 impl<'a> SpillFiles<'a> {
@@ -564,6 +566,8 @@ impl<'a> SpillFiles<'a> {
             start,
             used: start,
             query: None,
+            #[cfg(windows)]
+            volume_flags: crate::windows::security::volume_flags,
         }
     }
 
@@ -599,7 +603,7 @@ impl<'a> SpillFiles<'a> {
                     // Register the empty file for cleanup before checking the
                     // actual volume, which may ignore security descriptors.
                     #[cfg(windows)]
-                    crate::windows::security::require_persistent_acls(&file)?;
+                    crate::windows::security::require_persistent_acls((self.volume_flags)(&file)?)?;
                     file.write_all(bytes)
                         .with_context(|| format!("writing {}", path.display()))?;
                     return Ok(path);
@@ -1020,6 +1024,43 @@ mod tests {
 
     #[cfg(windows)]
     use crate::windows::security::assert_owner_only;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_volume_without_persistent_acls_gets_no_result() {
+        let scratch = tempfile::tempdir().unwrap();
+        let counter = AtomicU32::new(0);
+        let mut files = SpillFiles::new(scratch.path(), &counter);
+        files.volume_flags = |file| {
+            assert_eq!(file.metadata()?.len(), 0);
+            Ok(windows_sys::Win32::System::SystemServices::FILE_CASE_PRESERVED_NAMES)
+        };
+        let text = serde_json::to_vec(&"x".repeat(SPILL_BYTES + 1)).unwrap();
+        let mut notice = Vec::new();
+        let error = write_result_in(files, &text, false, true, RUN_TEXT, &mut notice, io::sink())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(notice.is_empty());
+        assert_eq!(file_count(scratch.path()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_temporary_path_preserves_the_result_and_its_acl() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("a".repeat(130)).join("b".repeat(130));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "x".repeat(SPILL_BYTES + 1);
+        let input = serde_json::to_vec(&text).unwrap();
+        let notice = run(&dir, &input, false, true, RUN_TEXT);
+        let (path, _, _) = spill_parts(&notice);
+        assert_eq!(path, named(&dir, "0.txt"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_owner_only(&path);
+    }
 
     #[test]
     fn large_success_results_spill_to_a_file() {

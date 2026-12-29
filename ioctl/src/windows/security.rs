@@ -6,7 +6,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree, MAX_PATH};
 use windows_sys::Win32::Globalization::lstrlenW;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -109,6 +109,20 @@ impl SpillOptions {
         if wide.contains(&0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        // The result does not exist yet. Canonicalize its parent to get
+        // extended-length drive or UNC syntax without changing the notice.
+        if !path.is_absolute() || wide.len() >= MAX_PATH as usize {
+            let (dir, name) = path
+                .parent()
+                .zip(path.file_name())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            wide = dir
+                .canonicalize()?
+                .join(name)
+                .as_os_str()
+                .encode_wide()
+                .collect();
+        }
         wide.push(0);
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -136,7 +150,7 @@ impl SpillOptions {
     }
 }
 
-pub(crate) fn require_persistent_acls(file: &File) -> io::Result<()> {
+pub(crate) fn volume_flags(file: &File) -> io::Result<u32> {
     let mut flags = 0;
     // SAFETY: Borrow the open file, request only the flags, and pass null
     // pointers with zero lengths for both optional string buffers.
@@ -152,6 +166,10 @@ pub(crate) fn require_persistent_acls(file: &File) -> io::Result<()> {
             0,
         ))?;
     }
+    Ok(flags)
+}
+
+pub(crate) fn require_persistent_acls(flags: u32) -> io::Result<()> {
     if flags & FILE_PERSISTENT_ACLS == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
