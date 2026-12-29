@@ -161,8 +161,22 @@ fn exchange(session: &File, input: &[u8]) -> Result<(Vec<u8>, i32)> {
 
 pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
     let (pretty, spill, args) = split_output_flags(args);
+    invoke(|| MountedTool::open(file), args, pretty, spill)
+}
+
+/// Invoke the same open script that supplied the argument metadata.
+pub fn invoke_from_file(file: File, args: &[OsString], pretty: bool, spill: bool) -> Result<bool> {
+    invoke(|| MountedTool::bind(file), args, pretty, spill)
+}
+
+fn invoke(
+    open: impl FnOnce() -> Result<MountedTool>,
+    args: &[OsString],
+    pretty: bool,
+    spill: bool,
+) -> Result<bool> {
     let input = oxmcp_vfs::tool_input(args)?;
-    let (bytes, status) = MountedTool::open(file)?.invoke(&input)?;
+    let (bytes, status) = open()?.invoke(&input)?;
     write_result(
         &bytes,
         pretty,

@@ -27,7 +27,7 @@ fn run_script(file: &std::path::Path, args: &[std::ffi::OsString]) -> anyhow::Re
         &script.fallback,
         stdin,
     );
-    let (pretty, spill, mut input, prompt) = match parsed {
+    let (pretty, spill, input, prompt) = match parsed {
         Ok(ToolArgs::Help) => {
             std::io::stdout().write_all(script.help.as_bytes())?;
             return Ok(ExitCode::SUCCESS);
@@ -64,13 +64,7 @@ fn run_script(file: &std::path::Path, args: &[std::ffi::OsString]) -> anyhow::Re
             "Expected a JSON object on stdin. Enter it and press Ctrl-D, or use {{}} for a call with no arguments."
         );
     }
-    if !spill {
-        input.insert(0, "--no-spill".into());
-    }
-    if pretty {
-        input.insert(0, "--pretty".into());
-    }
-    oxmcp_ioctl::invoke_cli(file, &input).map(exit_status)
+    oxmcp_ioctl::invoke_from_file(descriptor, &input, pretty, spill).map(exit_status)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

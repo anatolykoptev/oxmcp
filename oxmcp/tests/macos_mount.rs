@@ -1106,6 +1106,37 @@ END"#,
                         .is_some_and(|message| message.starts_with("expected a JSON object"))
                 );
                 assert_eq!(replies[2], json!({"ok":true,"result":{"foo":19}}));
+                let alias = dir.join("tool-alias");
+                symlink(mount.root.join("tools/do_stuff"), &alias)?;
+                // The pipe drains after the script metadata is read. Hold EOF
+                // until the alias is gone so the call must use the open file.
+                let pinned = run_command(
+                    Command::new("python3")
+                        .args([
+                            "-I",
+                            "-c",
+                            r#"import os, select, subprocess, sys, time
+helper, alias = sys.argv[1:]
+reader, writer = os.pipe()
+os.write(writer, b'{"foo":17}')
+child = subprocess.Popen([helper, "script", alias, "-"], stdin=reader)
+while select.select([reader], [], [], 0)[0]:
+    if child.poll() is not None:
+        sys.exit("helper exited before reading the arguments")
+    time.sleep(0.01)
+os.unlink(alias)
+os.close(writer)
+sys.exit(child.wait(timeout=10))"#,
+                        ])
+                        .arg(work.join("oxmcp-tool"))
+                        .arg(&alias),
+                )?;
+                assert!(!alias.is_symlink());
+                assert!(pinned.status.success(), "{pinned:?}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(stdout(&pinned)?)?,
+                    json!({"foo":17})
+                );
                 let args = mount.run("tools/do_stuff", &[r#"{"foo":17}"#])?;
                 assert_eq!(
                     serde_json::from_str::<Value>(stdout(&args)?)?,
