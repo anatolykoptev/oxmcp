@@ -392,10 +392,9 @@ fn shim_reparse_data_preserves_the_unc_display_path() -> Result<()> {
         let len = |offset| u16::from_le_bytes([buffer[offset], buffer[offset + 1]]) as usize;
         let name = |offset, bytes| {
             let start = 20 + offset;
-            let units: Vec<_> = buffer[start..start + bytes]
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect();
+            let (pairs, remainder) = buffer[start..start + bytes].as_chunks::<2>();
+            assert!(remainder.is_empty());
+            let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
             String::from_utf16(&units).unwrap()
         };
         (name(len(8), len(10)), name(len(12), len(14)))

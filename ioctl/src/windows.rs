@@ -327,6 +327,8 @@ impl Drop for OpenControl {
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]
+pub mod security;
+#[cfg(windows)]
 pub use client::Client;
 
 #[cfg(test)]

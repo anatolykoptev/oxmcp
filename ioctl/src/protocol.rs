@@ -1,5 +1,6 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -226,6 +227,7 @@ impl Call {
 }
 
 // Peel the leading output flags off the helper arguments a generated script passes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn split_output_flags(mut args: &[OsString]) -> (bool, bool, &[OsString]) {
     let mut pretty = false;
     let mut spill = true;
@@ -426,9 +428,7 @@ fn spill_media_blocks(files: &mut SpillFiles, result: &mut Value) -> Result<bool
     }
     let mut next = files.start;
     for (index, extension, bytes) in &decoded {
-        let (path, mut file) = files.create(extension, &mut next)?;
-        file.write_all(bytes)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let path = files.save(extension, &mut next, bytes)?;
         let block = items[*index]
             .as_object_mut()
             .expect("an image or audio block is an object");
@@ -552,6 +552,8 @@ struct SpillFiles<'a> {
     start: u32,
     used: u32,
     query: Option<Search>,
+    #[cfg(windows)]
+    volume_flags: fn(&std::fs::File) -> io::Result<u32>,
 }
 
 impl<'a> SpillFiles<'a> {
@@ -564,6 +566,8 @@ impl<'a> SpillFiles<'a> {
             start,
             used: start,
             query: None,
+            #[cfg(windows)]
+            volume_flags: crate::windows::security::volume_flags,
         }
     }
 
@@ -571,12 +575,18 @@ impl<'a> SpillFiles<'a> {
     /// name taken; the next free suffix is used instead of failing the call. `next`
     /// is the first suffix to try and moves past the one used, so the files of one
     /// result never search from the start again; only a run of taken names fails.
-    fn create(&mut self, extension: &str, next: &mut u32) -> Result<(PathBuf, std::fs::File)> {
+    fn save(&mut self, extension: &str, next: &mut u32, bytes: &[u8]) -> Result<PathBuf> {
         const TAKEN_LIMIT: u32 = 64;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
+        #[cfg(windows)]
+        let options = crate::windows::security::SpillOptions::new()?;
+        #[cfg(not(windows))]
+        let options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            options
+        };
         let pid = std::process::id();
         for _ in 0..TAKEN_LIMIT {
             let path = self
@@ -587,9 +597,16 @@ impl<'a> SpillFiles<'a> {
             match options.open(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 result => {
-                    let file = result.with_context(|| format!("creating {}", path.display()))?;
+                    let mut file =
+                        result.with_context(|| format!("creating {}", path.display()))?;
                     self.created.0.push(path.clone());
-                    return Ok((path, file));
+                    // Register the empty file for cleanup before checking the
+                    // actual volume, which may ignore security descriptors.
+                    #[cfg(windows)]
+                    crate::windows::security::require_persistent_acls((self.volume_flags)(&file)?)?;
+                    file.write_all(bytes)
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    return Ok(path);
                 }
             }
         }
@@ -722,9 +739,7 @@ fn print_or_spill(
         return Ok(true);
     }
     let mut next = files.start;
-    let (path, mut file) = files.create(extension, &mut next)?;
-    file.write_all(rendered)
-        .with_context(|| format!("writing {}", path.display()))?;
+    let path = files.save(extension, &mut next, rendered)?;
     if let Some((label, found)) = preview {
         writeln!(
             out,
@@ -1007,22 +1022,92 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    use crate::windows::security::assert_owner_only;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_volume_without_persistent_acls_gets_no_result() {
+        let scratch = tempfile::tempdir().unwrap();
+        let counter = AtomicU32::new(0);
+        let mut files = SpillFiles::new(scratch.path(), &counter);
+        files.volume_flags = |file| {
+            assert_eq!(file.metadata()?.len(), 0);
+            Ok(windows_sys::Win32::System::SystemServices::FILE_CASE_PRESERVED_NAMES)
+        };
+        let text = serde_json::to_vec(&"x".repeat(SPILL_BYTES + 1)).unwrap();
+        let mut notice = Vec::new();
+        let error = write_result_in(files, &text, false, true, RUN_TEXT, &mut notice, io::sink())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(notice.is_empty());
+        assert_eq!(file_count(scratch.path()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_temporary_path_preserves_the_result_and_its_acl() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("a".repeat(130)).join("b".repeat(130));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "x".repeat(SPILL_BYTES + 1);
+        let input = serde_json::to_vec(&text).unwrap();
+        let notice = run(&dir, &input, false, true, RUN_TEXT);
+        let (path, _, _) = spill_parts(&notice);
+        assert_eq!(path, named(&dir, "0.txt"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_owner_only(&path);
+    }
+
     #[test]
     fn large_success_results_spill_to_a_file() {
+        #[derive(Default)]
+        struct Reader {
+            notice: Vec<u8>,
+            contents: Vec<u8>,
+        }
+
+        impl Write for Reader {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.notice.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                // A caller can read the path before the helper exits.
+                self.contents = std::fs::read(spill_parts(&self.notice).0)?;
+                Ok(())
+            }
+        }
+
         let big = "x".repeat(64 * 1024);
         let text_bytes = serde_json::to_vec(&big).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path();
 
         // A RUN_TEXT result spills to a .txt file and prints the notice and head.
-        let out = run(dir, &text_bytes, false, true, RUN_TEXT);
-        assert!(out.starts_with(b"result saved to "));
-        let (path, size, head) = spill_parts(&out);
+        let mut reader = Reader::default();
+        assert!(
+            write_result_in(
+                SpillFiles::new(dir, &AtomicU32::new(0)),
+                &text_bytes,
+                false,
+                true,
+                RUN_TEXT,
+                &mut reader,
+                io::sink(),
+            )
+            .unwrap()
+        );
+        assert!(reader.notice.starts_with(b"result saved to "));
+        let (path, size, head) = spill_parts(&reader.notice);
         assert_eq!(path, named(dir, "0.txt"));
         assert_eq!(size, big.len());
         assert_eq!(head, &big.as_bytes()[..1024]);
-        assert_eq!(std::fs::read(&path).unwrap(), big.as_bytes());
-        #[cfg(unix)]
+        assert_eq!(reader.contents, big.as_bytes());
+        #[cfg(any(unix, windows))]
         assert_owner_only(&path);
 
         // A JSON result spills to a .json file holding exactly the printed bytes.
@@ -1033,7 +1118,7 @@ mod tests {
         assert_eq!(size, expected.len());
         assert_eq!(head, &expected[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), expected);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_owner_only(&path);
 
         // The indented format spills the same JSON value.
@@ -1167,7 +1252,7 @@ mod tests {
         assert_eq!(printed[1]["bytes"], 2000);
         assert_eq!(printed[1]["path"].as_str(), Some(path.to_str().unwrap()));
         assert_eq!(std::fs::read(&path).unwrap(), data);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_owner_only(&path);
 
         // The indented format spills the same way, under the next free name.
