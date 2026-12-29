@@ -1,0 +1,24 @@
+{
+  "glibcFloor": [
+    2,
+    35
+  ],
+  "targets": {
+    "linux-arm64": {
+      "target": "aarch64-unknown-linux-gnu",
+      "os": "ubuntu-22.04-arm"
+    },
+    "linux-x64": {
+      "target": "x86_64-unknown-linux-gnu",
+      "os": "ubuntu-22.04"
+    },
+    "darwin-arm64": {
+      "target": "aarch64-apple-darwin",
+      "os": "macos-26"
+    },
+    "darwin-x64": {
+      "target": "x86_64-apple-darwin",
+      "os": "macos-26-intel"
+    }
+  }
+}
