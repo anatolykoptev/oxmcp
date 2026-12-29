@@ -332,13 +332,14 @@ module.exports = async ({ github, context, core }) => {
     for (const issue of closed) {
       if (issue.pull_request) candidates.add(issue.number);
     }
-    // Use the same post-check state for the age, size and issue-link rules in
-    // both modes. A proposed close must also remove the PR from the dry run.
-    const prs = open.filter(prExempt);
+    const projected = open.filter(prExempt);
     for (const number of candidates) {
       const checked = await onPullRequest(number);
-      if (checked.state === 'OPEN') prs.push(checked);
+      if (checked.state === 'OPEN') projected.push(checked);
     }
+    // A maintainer can protect a PR during another PR's grace period.
+    // Only a dry run needs the projected state of uncommitted decisions.
+    const prs = live ? await fetchAll(OPEN_PRS_QUERY, 'pullRequests') : projected;
     await resolveMergeable(prs, now);
 
     const openPrs = [];
