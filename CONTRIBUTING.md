@@ -96,14 +96,14 @@ For suspected vulnerabilities, follow [SECURITY.md](SECURITY.md) and report priv
 
 ## Issue and PR Lifecycle
 
-Labels and scheduled automation keep the tracker focused on reports and PRs that can be acted on.
+The PR check previews the rules with read-only access. The daily sweep can apply them when maintainers enable live triage. Until then, it logs proposed actions only.
 
 - `bug` marks a confirmed bug. Issues labeled `bug` or `planned`, and issues linked to an open PR (`has-pr`), are never closed automatically.
 - Issues without activity for 60 days get the `stale` label and are closed 14 days later. Any new comment removes the label.
 - When more information is needed, the issue gets `needs-info`. A reply from the reporter removes it. If there is no reply within 14 days, the issue is closed.
 - When a new release line ships, issues whose last activity was before the previous line's first release are closed with the `outdated` label. For example, when 0.6.0 ships, issues last active before 0.5.0 are closed.
 - PRs are closed when they have merge conflicts and no new commits for 30 days, have no new commits for 60 days, or are drafts with no new commits for 30 days. PRs labeled `planned` are exempt.
-- A PR that needs the TL;DR (see [AI-Assisted Contributions](#ai-assisted-contributions)) and is opened without it, or without the box that says you wrote it, is closed with the `needs-tldr` label. Fix the description and it reopens automatically. A PR with the other checklist boxes unticked is moved to draft.
+- A PR that needs the TL;DR (see [AI-Assisted Contributions](#ai-assisted-contributions)) and is opened without it, or without the box that says you wrote it, is closed with the `needs-tldr` label. Fix the description and the next live sweep can reopen it. A PR with the other checklist boxes unticked is moved to draft.
 
 Closing is not a judgment on the work. If a closed issue still happens on the latest release, open a new issue and link the old one. To continue a closed PR, rebase on current `main` and open a new PR.
 
