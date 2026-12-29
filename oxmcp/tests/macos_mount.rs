@@ -2,8 +2,9 @@
 #![cfg(target_os = "macos")]
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -582,7 +583,21 @@ impl RunningMount {
             .env("TMPDIR", &runtime_base)
             .args(["mount", "--cache-dir"])
             .arg(work.join("cache"));
-        if work.ends_with("progressive") {
+        if work.ends_with("discovery") {
+            // One server holds discovery open. The other needs the full shutdown grace period.
+            command
+                .arg(target)
+                .args(["--server", "pending", "stdio://", "--command", "python3"])
+                .arg(&fixture)
+                .arg("--hold-discovery")
+                .arg(work.join("pending"))
+                .arg("--exit-marker")
+                .arg(&exit_marker)
+                .args(["--server", "ready", "stdio://", "--command", "python3"])
+                .arg(&fixture)
+                .args(["--stop-after-resources", "--request-log"])
+                .arg(work.join("requests"));
+        } else if work.ends_with("progressive") {
             // The second server starts only once the gate file exists.
             let hold = r#"until test -f "$1"; do sleep 0.05; done; shift; exec python3 "$@""#;
             command
@@ -637,6 +652,11 @@ impl RunningMount {
         eventually(Duration::from_secs(30), || {
             if let Some(status) = mount.child.try_wait()? {
                 bail!("mount exited with {status}: {}", mount.diagnostic());
+            }
+            if work.ends_with("discovery") {
+                return Ok(work.join("pending").exists()
+                    && fs::read_to_string(work.join("requests"))
+                        .is_ok_and(|log| log.lines().any(|line| line == "resources/list")));
             }
             Ok(mount.diagnostic().contains(" (PID "))
         })
@@ -1018,6 +1038,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
     assert_eq!(fs::read_to_string(replacement.join("keep"))?, "keep\n");
 
     for (test, existing) in [
+        ("discovery", false),
         ("clients", false),
         ("pid", false),
         ("interrupt", false),
@@ -1035,6 +1056,17 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
         fs::create_dir(&dir)?;
         let mut mount = RunningMount::start(&adapter, &dir, existing, test == "case")?;
         match test {
+            "discovery" => {
+                assert!(!is_mounted(&mount.root)?);
+                stdout(&run_command(
+                    Command::new(ADAPTER)
+                        .env("TMPDIR", &mount.runtime_base)
+                        .args(["unmount", &mount.child.id().to_string()]),
+                )?)?;
+                mount.wait_success()?;
+                assert!(!is_mounted(&mount.root)? && mount.runtime_dirs()?.is_empty());
+                continue;
+            }
             "clients" => {
                 check_client_instructions(&dir, &mount.root)?;
                 stdout(&run_command(Command::new("/sbin/umount").arg(&mount.root))?)?;
@@ -1187,11 +1219,49 @@ sys.exit(child.wait(timeout=10))"#,
                     json!({"foo": 19})
                 );
                 let held = File::open(&mount.root)?;
+                // A LaunchAgent that opens its own NFS volume can block on a privacy prompt.
+                // Our open directory is a positive control for the volume lookup.
+                let files = run_command(
+                    Command::new("/usr/sbin/lsof")
+                        .args(["-nP", "-Fp", "+f", "--"])
+                        .arg(&mount.root),
+                )?;
+                let pids = stdout(&files)?;
+                assert!(
+                    pids.lines()
+                        .any(|line| line == format!("p{}", std::process::id()))
+                );
+                assert!(
+                    !pids
+                        .lines()
+                        .any(|line| line == format!("p{}", mount.child.id())),
+                    "the owner opened its own network volume before shutdown"
+                );
+                let mut first = UnixStream::connect(mount.runtime_dirs()?[0].join("control.sock"))?;
+                first.set_read_timeout(Some(COMMAND_TIMEOUT))?;
+                first.write_all(b"S")?;
+                let mut reply = [0];
+                first.read_exact(&mut reply)?;
+                assert_eq!(reply, *b"K");
+                let late = mount.run("tools/do_stuff", &[r#"{"foo":37}"#])?;
+                assert!(
+                    !late.status.success() && late.stdout.is_empty(),
+                    "tool ran after stop acknowledgement: {late:?}"
+                );
+                assert!(
+                    is_mounted(&mount.root)?,
+                    "owner did not wait for the caller"
+                );
                 stdout(&run_command(
                     Command::new(ADAPTER)
                         .env_remove("TMPDIR")
                         .args(["unmount", &mount.child.id().to_string()]),
                 )?)?;
+                assert!(
+                    !is_mounted(&mount.root)?,
+                    "unmount returned with a live volume"
+                );
+                drop(first);
                 mount.wait_clean()?;
                 drop(held);
                 continue;

@@ -81,8 +81,7 @@ pub fn run() -> Result<()> {
         tokio::runtime::Builder::new_multi_thread()
     };
     if background {
-        // Opening the mounted root blocks the launcher until the NFS task responds.
-        // Keep its worker separate without creating a thread for every CPU.
+        // Serve NFS independently of the launcher without a thread for every CPU.
         builder.worker_threads(1);
     }
     let runtime = builder.enable_all().build()?;
@@ -149,6 +148,27 @@ fn mount_options(helper: std::path::PathBuf, request_timeout: Duration) -> Mount
     options
 }
 
+struct Shutdown {
+    requested: watch::Receiver<bool>,
+    serving: watch::Sender<bool>,
+    first: Option<oneshot::Receiver<Result<Option<system::StopRequest>>>>,
+    force: Arc<Notify>,
+}
+
+impl Shutdown {
+    async fn handoff(&mut self) -> Result<()> {
+        let Some(first) = self.first.take() else {
+            return Ok(());
+        };
+        self.serving.send_replace(false);
+        let requested = *self.requested.borrow();
+        if requested && let Some(request) = first.await.context("stop listener")?? {
+            request.wait_for_detach().await;
+        }
+        Ok(())
+    }
+}
+
 async fn mount(args: &[OsString], background: bool) -> Result<()> {
     let (path, mut servers, request_timeout, share_users) = parse_mount(args)?;
     if background {
@@ -190,23 +210,52 @@ async fn mount(args: &[OsString], background: bool) -> Result<()> {
         snapshot_bytes: 256 * 1024 * 1024,
     };
 
-    let (request_stop, mut stop) = watch::channel(false);
-    let (control_result, mut control_outcome) = oneshot::channel();
-    let force_stop = Arc::new(Notify::new());
-    let force = force_stop.clone();
+    let (request_stop, requested) = watch::channel(false);
+    let (serving, mut active) = watch::channel(false);
+    let (control_result, first) = oneshot::channel();
+    let mut shutdown = Shutdown {
+        requested,
+        serving,
+        first: Some(first),
+        force: Arc::new(Notify::new()),
+    };
+    let force = shutdown.force.clone();
     let watcher = tokio::spawn(async move {
-        let result = tokio::select! {
-            _ = signals.wait() => Ok(()),
-            result = system::receive_stop(&control) => result.context("receiving a stop request"),
+        let mut result = tokio::select! {
+            _ = signals.wait() => Ok(None),
+            result = system::receive_stop(&control) => result.map(Some).context("receiving a stop request"),
         };
-        let _ = control_result.send(result);
         request_stop.send_replace(true);
-        signals.wait().await;
+        // K permits the caller to detach. Do not send it while MCP calls are possible.
+        let _ = active.wait_for(|serving| !*serving).await;
+        if let Ok(Some(request)) = &mut result {
+            request.acknowledge().await;
+        }
+        let mut listening = result.is_ok();
+        let _ = control_result.send(result);
+        // A caller with access can finish a stop while the first caller or
+        // the owner waits for a permission decision.
+        loop {
+            tokio::select! {
+                biased;
+                _ = signals.wait() => break,
+                result = system::receive_stop(&control), if listening => match result {
+                    Ok(mut request) => request.acknowledge().await,
+                    Err(_) => listening = false,
+                },
+            }
+        }
         force.notify_one();
     });
     let outcome = async {
-        let Some((vfs, sessions)) =
-            Vfs::connect_macos(servers, options, limits, stopped(&mut stop), native).await?
+        let Some((vfs, sessions)) = Vfs::connect_macos(
+            servers,
+            options,
+            limits,
+            stopped(&mut shutdown.requested),
+            native,
+        )
+        .await?
         else {
             return Ok(());
         };
@@ -217,8 +266,7 @@ async fn mount(args: &[OsString], background: bool) -> Result<()> {
                     &source,
                     nfs,
                     Arc::new(fs),
-                    &mut stop,
-                    &force_stop,
+                    &mut shutdown,
                     background,
                 )
                 .await
@@ -229,6 +277,7 @@ async fn mount(args: &[OsString], background: bool) -> Result<()> {
     }
     .await;
 
+    let outcome = outcome.and(shutdown.handoff().await);
     watcher.abort();
     let watcher_outcome = watcher.await;
     if let Err(error) = watcher_outcome
@@ -236,7 +285,7 @@ async fn mount(args: &[OsString], background: bool) -> Result<()> {
     {
         return outcome.and(Err(error).context("stop listener"));
     }
-    outcome.and(control_outcome.try_recv().unwrap_or(Ok(())))
+    outcome
 }
 
 async fn serve(
@@ -244,17 +293,19 @@ async fn serve(
     source: &MountSource,
     listener: UnixListener,
     fs: Arc<Adapter>,
-    stop: &mut watch::Receiver<bool>,
-    force_stop: &Notify,
+    shutdown: &mut Shutdown,
     background: bool,
 ) -> Result<()> {
+    // Publish this before mount checks the stop flag. A stop during server
+    // discovery can be acknowledged without waiting for child processes.
+    shutdown.serving.send_replace(true);
     let mut server = tokio::spawn(serve_nfs(listener, fs.clone()));
     let mut mounted = None;
     let mut confirmed_gone = false;
     let mut listener_exited = false;
     let result = async {
         if !point
-            .mount(source, stop)
+            .mount(source, &mut shutdown.requested)
             .await
             .with_context(|| format!("mounting {}", point.path().display()))?
         {
@@ -262,12 +313,15 @@ async fn serve(
         }
         let entry = mounted.insert(
             source
-                .mounted(point)?
+                .mounted()?
                 .context("NFS mount did not appear in the mount table")?,
         );
         point.verify_mounted_at(entry.path())?;
         if background {
-            ensure!(!*stop.borrow(), "owner stopped during startup");
+            ensure!(
+                !*shutdown.requested.borrow(),
+                "owner stopped during startup"
+            );
             owner::ready().await?;
         } else {
             report(format_args!(
@@ -276,7 +330,7 @@ async fn serve(
                 std::process::id()
             ));
         }
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut tick = tokio::time::interval(system::MOUNT_POLL);
         let active = async {
             let mut reported = false;
             loop {
@@ -297,7 +351,7 @@ async fn serve(
         };
         tokio::select! {
             biased;
-            _ = stopped(stop) => Ok(()),
+            _ = stopped(&mut shutdown.requested) => Ok(()),
             result = active => result,
             result = &mut server => {
                 listener_exited = true;
@@ -307,6 +361,7 @@ async fn serve(
     }
     .await;
     fs.shutdown();
+    let result = result.and(shutdown.handoff().await);
     // Recover the exact source even if the mount helper was interrupted
     // after the kernel mounted the filesystem.
     let cleanup = async {
@@ -320,17 +375,17 @@ async fn serve(
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 if mounted.is_none() {
-                    mounted = source.mounted(point)?;
+                    mounted = source.mounted()?;
                 }
                 match &mut mounted {
-                    Some(entry) => entry.unmount().await,
+                    Some(entry) => entry.unmount(Some(point)).await,
                     None => Ok(()),
                 }
             };
             let error = tokio::select! {
                 biased;
                 // A second signal stops retries, but never the first attempt.
-                _ = force_stop.notified(), if last_error.is_some() => {
+                _ = shutdown.force.notified(), if last_error.is_some() => {
                     return Err(last_error.unwrap());
                 }
                 result = attempt => match result {

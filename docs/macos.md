@@ -52,6 +52,21 @@ Use one owner only where all clients have the same account, policy, working dire
 
 Stop the owner with `target/release/oxmcp unmount "$pid"` and wait for the folder to detach before restarting. Closing a client leaves the mount running. Idle limits apply to managed stdio children. The owner stays up until stopped or the machine shuts down. Use the foreground `mount` command for continuous diagnostics or external supervision. A background launch reports startup errors to the caller and discards subsequent diagnostic output.
 
+### Stopping a LaunchAgent mount
+
+Run `oxmcp unmount PID` as the user who started the mount. The owner checks the
+mount table and its original directory at startup without opening its own NFS
+volume. Before acknowledging a stop on a live mount, the owner refuses new
+MCP calls and cancels pending work. The command then uses the caller's access
+to open the mounted directory. It checks the filesystem ID, NFS source and
+owner before detaching by file descriptor.
+
+If the command arrives before the volume exists, success means the owner
+accepted the stop request. Wait for the owner to exit before restarting it.
+If you stop a LaunchAgent with a signal, macOS may ask the agent for Network
+Volumes access. You can still run `oxmcp unmount PID` from a terminal with
+access to that volume while the agent or an earlier caller waits for a decision.
+
 ## Manage stateless local servers
 
 A client that already uses named HTTP tools can connect to OxMCP on IPv4
