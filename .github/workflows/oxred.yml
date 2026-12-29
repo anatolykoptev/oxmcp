@@ -1,0 +1,45 @@
+name: oxred
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  # A rerun keeps its original commit. It must never cancel a newer push.
+  group: oxred-${{ github.event.pull_request.number }}-${{ github.run_attempt > 1 && github.run_id || 'head' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  oxred:
+    if: ${{ !github.event.pull_request.draft }}
+    # Keep the Darwin-only Rust modules in scope for the native review report.
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          # Update this pin with the other Rust workflows, including preflight.yml.
+          toolchain: 1.100.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      # Keep the verdict available to reviewers even when a test survives a
+      # revert. Tool failures still fail this job. Preflight runs independently.
+      - uses: anatolykoptev/oxred@1691a91f36ee3398153c6224a81fd3374bcfa993 # v0.2.16
+        with:
+          fail-on: none
+          artifact-name: oxred-${{ github.event.pull_request.number }}
+          json-path: ${{ runner.temp }}/oxmcp-${{ github.event.pull_request.number }}.json
