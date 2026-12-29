@@ -25,7 +25,7 @@
   "scripts": {
     "prepack": "cp ../LICENSE ../NOTICE .",
     "postinstall": "node postinstall.js",
-    "test": "node --test"
+    "test": "node test/install.test.js"
   },
   "files": [
     "bin",

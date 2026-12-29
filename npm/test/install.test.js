@@ -67,22 +67,38 @@ test('a complete install is published with executable binaries', () => {
   }
 });
 
-test('an interrupted older install is replaced, a complete one is reused', () => {
+test('repair publishes both files together and preserves a concurrent winner', () => {
   const work = tmp();
+  const stat = fs.statSync;
   try {
     const dest = path.join(work, 'vendor');
     fs.mkdirSync(dest);
     fs.writeFileSync(path.join(dest, 'oxmcp'), 'partial');
     assert.equal(installedBin([dest]), null);
     const a = archive(work);
-    place(a, [dest]);
-    assert.equal(installedBin([dest]), path.join(dest, 'oxmcp'));
-    assert.equal(fs.readFileSync(path.join(dest, 'oxmcp'), 'utf8'), '#!/bin/sh\nexit 0\n');
 
-    fs.writeFileSync(path.join(dest, 'oxmcp'), 'winner');
-    place(a, [dest]);
-    assert.equal(fs.readFileSync(path.join(dest, 'oxmcp'), 'utf8'), 'winner');
+    // Return a stale observation to the first installer after a second one has published.
+    let winner;
+    fs.statSync = function (file, ...args) {
+      if (file !== path.join(dest, 'oxmcp-tool')) return stat(file, ...args);
+      fs.statSync = stat;
+      assert.throws(() => stat(file), { code: 'ENOENT' });
+      const published = place(a, [dest]);
+      winner = path.join(published, 'oxmcp');
+      assert.equal(fs.readFileSync(winner, 'utf8'), '#!/bin/sh\nexit 0\n');
+      fs.writeFileSync(winner, 'winner');
+      throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+    };
+    const used = place(a, [dest]);
+    assert.ok(winner);
+    assert.equal(path.join(used, 'oxmcp'), winner);
+    assert.equal(installedBin([dest]), winner);
+    assert.equal(fs.readFileSync(winner, 'utf8'), 'winner');
+    assert.equal(fs.statSync(path.join(used, 'oxmcp-tool')).mode & 0o111, 0o111);
+    assert.equal(place(a, [dest]), used);
+    assert.equal(fs.readFileSync(winner, 'utf8'), 'winner');
   } finally {
+    fs.statSync = stat;
     cleanup(work);
   }
 });
@@ -126,7 +142,7 @@ test('a stalled download is aborted at the deadline', async () => {
     );
     assert.ok(Date.now() - t0 < 3000);
   } finally {
-    s.closeAllConnections();
+    s.closeAllConnections?.();
     s.close();
   }
 });
@@ -144,49 +160,73 @@ test('the deadline covers the redirect chain', async () => {
     );
   } finally {
     for (const s of [stalled, redirector]) {
-      s.closeAllConnections();
+      s.closeAllConnections?.();
       s.close();
     }
   }
 });
 
-// Mutation: re-arming the timer inside `step` makes `get` resolve and the test RED BY
-// ASSERTION (`assert.rejects` fails because the promise resolved).
-test('the deadline is one clock for the whole redirect chain', async (t) => {
-  // A fake client on the mocked clock: four redirectors answer 200 ms after each request
-  // and the last URL answers 200 ms after that, 1000 ms in total. One 500 ms deadline must
-  // fire at 500 ms; a timer re-armed per hop stays under 200 ms at every hop, so the chain
-  // resolves and the assertion below fails.
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const chain = ['https://hop1.test/a', 'https://hop2.test/b', 'https://hop3.test/c', 'https://hop4.test/d'];
-  const locations = new Map([
-    [chain[0], chain[1]],
-    [chain[1], chain[2]],
-    [chain[2], chain[3]],
-    [chain[3], 'https://final.test/e'],
-  ]);
+test('the deadline is one clock for the whole redirect chain', async () => {
+  let now = 0;
+  const pending = new Map();
+  const clock = {
+    setTimeout(fn, ms) {
+      pending.set(fn, now + ms);
+      return fn;
+    },
+    clearTimeout(fn) {
+      pending.delete(fn);
+    },
+    advance(time) {
+      now = time;
+      for (const [fn, due] of pending) {
+        if (due <= now) {
+          pending.delete(fn);
+          fn();
+        }
+      }
+    },
+  };
+  const requests = [];
+  let answer;
   const client = {
     get(url, opts, cb) {
-      setTimeout(() => {
-        const last = !locations.has(url);
-        const res = Object.assign(new EventEmitter(), {
-          statusCode: last ? 200 : 302,
-          headers: last ? {} : { location: locations.get(url) },
-          resume() {},
-        });
-        cb(res);
-        if (last) {
-          res.emit('data', Buffer.from('final body'));
-          res.emit('end');
-        }
-      }, 200);
+      requests.push(url);
+      answer = (location) => cb({ statusCode: 302, headers: { location }, resume() {} });
       return Object.assign(new EventEmitter(), { destroy() {} });
     },
   };
-  const p = get(chain[0], { timeoutMs: 500, client });
-  // Five hops of 200 ms each, past the 500 ms deadline as one clock.
-  for (let i = 0; i < 5; i++) await t.mock.timers.tick(200);
-  await assert.rejects(p, /timed out after 500 ms/);
+  let outcome;
+  const done = get('https://one.test/a', { timeoutMs: 500, client, clock }).then(
+    () => { outcome = 'resolved'; },
+    (error) => { outcome = error.message; },
+  );
+  clock.advance(200);
+  answer('https://two.test/b');
+  clock.advance(400);
+  answer('/c');
+  clock.advance(499);
+  await Promise.resolve();
+  assert.equal(outcome, undefined);
+  clock.advance(500);
+  await Promise.resolve();
+  assert.match(outcome, /timed out after 500 ms/);
+  answer('/late');
+  assert.deepEqual(requests, ['https://one.test/a', 'https://two.test/b', 'https://two.test/c']);
+  assert.equal(pending.size, 0);
+  await done;
+});
+
+test('a malformed redirect rejects the download without escaping the callback', async () => {
+  const client = {
+    get(url, opts, cb) {
+      setImmediate(() => cb({ statusCode: 302, headers: { location: 'https://[' }, resume() {} }));
+      return Object.assign(new EventEmitter(), { destroy() {} });
+    },
+  };
+  await assert.rejects(get('https://one.test/a', { timeoutMs: 500, client }), {
+    code: 'ERR_INVALID_URL',
+  });
 });
 
 test('a redirect to http rejects instead of throwing out of the response callback', async () => {
@@ -215,7 +255,7 @@ test('a download that completes in time resolves with the body', async () => {
     const body = await get(`http://127.0.0.1:${s.address().port}/a`, { timeoutMs: 5000, client: http });
     assert.equal(body.toString(), 'hello');
   } finally {
-    s.closeAllConnections();
+    s.closeAllConnections?.();
     s.close();
   }
 });
