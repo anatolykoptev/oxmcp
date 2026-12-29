@@ -6,8 +6,8 @@ These rules apply to the lines you add or change. Older code in this repository 
 
 ## Commands
 
-- `make preflight` is the gate that CI runs on Linux arm64 and macOS: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and the live mount test for the OS you are on (`make test-live`).
-- `cargo test -p <crate>` runs the tests for the crate you changed. Run those first, then `make preflight`. The live mount tests are marked `#[ignore]` and run only through `make test-live`.
+- `make preflight` runs formatting, Clippy, workspace tests and the host's live mount test. CI runs the full target on Linux arm64 and runs `make fmt lint test` and `make test-live` in parallel on macOS.
+- Run `cargo test -p <crate>` locally for the crate you changed and let CI run the full gate. The live mount tests are marked `#[ignore]` and run through `make test-live`.
 - `cargo fmt --all` formats the workspace. Format the lines you change and nothing else.
 - `cargo test --manifest-path third_party/nfs3_server/Cargo.toml` runs the tests of the vendored NFS server, which is outside the workspace.
 - The live Windows tests need WinFsp and run on a Windows machine only: `cargo test --locked -p oxmcp --test windows_mount -- --ignored`. If you change code that Windows compiles and cannot run them, say so in the pull request.
