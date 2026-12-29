@@ -624,7 +624,9 @@ impl<L: Link> Supervisor<L> {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, &link) && !current.is_closed());
         if !held {
-            return Err(NotRunning::new("server exited"));
+            return Err(NotRunning {
+                message: "connection no longer available".to_string(),
+            });
         }
         Ok(state.lease(link))
     }
@@ -641,12 +643,12 @@ impl<L: Link> Supervisor<L> {
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         let mut state = self.state.lock().unwrap();
-        let exited = state.phase == Phase::Running
+        let closed = state.phase == Phase::Running
             && state.link.as_ref().is_some_and(|link| link.is_closed());
-        if exited {
+        if closed {
             state.phase = Phase::Stopped;
             state.since = SystemTime::now();
-            state.failure = Some("server exited".to_string());
+            state.failure = Some("connection closed".to_string());
         }
         Snapshot {
             phase: state.phase,
@@ -1325,7 +1327,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_closed_link_is_reported_as_exited_without_a_connect() {
+    async fn a_closed_link_is_reported_without_a_connect() {
         let link = FakeLink::new();
         let (calls, connect) = scripted_connect(vec![]);
         let supervisor = Supervisor::new(connect, Ok(Some(Arc::clone(&link))), None);
@@ -1337,8 +1339,19 @@ mod tests {
         assert_ne!(snapshot.since, std::time::UNIX_EPOCH);
         assert_eq!(snapshot.since, supervisor.snapshot().since);
         assert_eq!(snapshot.phase, Phase::Stopped);
-        assert_eq!(snapshot.failure.as_deref(), Some("server exited"));
+        assert_eq!(snapshot.failure.as_deref(), Some("connection closed"));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_link_cannot_be_leased_after_connect() {
+        let link = FakeLink::new();
+        link.closed.store(true, Ordering::Relaxed);
+        let (_, connect) = scripted_connect(vec![Step::Serve(Duration::ZERO, link)]);
+        let supervisor = Supervisor::new(connect, Ok(None), None);
+
+        let error = supervisor.lease().await.err().expect("the link closed");
+        assert_eq!(error.to_string(), "connection no longer available");
     }
 
     #[tokio::test(start_paused = true)]
