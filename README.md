@@ -37,6 +37,8 @@ Ask for a payment guide and only the docs server needs to start. With a saved ca
 
 Find three links in the OpenAI docs. This example uses Homebrew on macOS or Linux and an empty folder at `~/mcp`. Linux also needs FUSE 3. For other setups, see [installation options](#install).
 
+[Watch the 20-second terminal demo](docs/images/oxmcp-demo.gif) or [view the command and output sizes](docs/images/oxmcp-demo.png). Search results can change.
+
 ```sh
 brew install anatolykoptev/ox/oxmcp jq
 mkdir -p ~/mcp
