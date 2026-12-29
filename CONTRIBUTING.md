@@ -40,14 +40,13 @@ See [Linux](docs/linux.md), [macOS](docs/macos.md) and [Windows](docs/windows.md
 
 For bug fixes, provide a reproduction and a regression test where practical. The test should fail before the fix and pass afterward through the affected production code, rather than a copy of the implementation inside the test.
 
-Run the tests for the crate you changed, then the full gate:
+Run the tests for the crate you changed locally. CI runs the full gate.
 
 ```bash
 cargo test -p oxmcp-vfs        # Replace with the affected crate
-make preflight                 # fmt, clippy -D warnings, workspace tests, live mount test
 ```
 
-`make preflight` is what CI runs on Linux arm64 and macOS. The test suite starts its own MCP servers with Python 3. Its live mount test (`make test-live`) needs `/dev/fuse` and `fusermount3` on Linux, and runs the real NFS mount on macOS. The vendored NFS server is outside the workspace and has its own tests:
+`make preflight` runs formatting, Clippy, workspace tests and the host's live mount test. CI runs the full target on Linux arm64. The required macOS check combines parallel workspace and live mount jobs. The test suite starts its own MCP servers with Python 3. Its live mount test (`make test-live`) needs `/dev/fuse` and `fusermount3` on Linux, and runs the real NFS mount on macOS. The vendored NFS server is outside the workspace and has its own tests:
 
 ```bash
 cargo test --manifest-path third_party/nfs3_server/Cargo.toml

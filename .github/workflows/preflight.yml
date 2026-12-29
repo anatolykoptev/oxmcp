@@ -15,32 +15,32 @@ permissions:
 
 jobs:
   preflight:
-    strategy:
-      fail-fast: false
-      matrix:
-        # Labels checked against actions/runner-images README: ubuntu-24.04-arm is arm64;
-        # macos-26 is arm64. macos-latest is never used (gradual migration).
-        os: [ubuntu-24.04-arm, macos-26]
-    runs-on: ${{ matrix.os }}
+    name: preflight (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust 1.100.1
+      - &rust
+        name: Install Rust 1.100.1
         # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
 
-      - name: Cache cargo
+      - &cache
+        name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: preflight
+          save-if: ${{ github.job != 'macos-mount' }}
 
       - name: Install Linux deps (FUSE)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y fuse3 pkg-config libssl-dev
@@ -52,19 +52,55 @@ jobs:
       # Temporary (PR 2 of the flag unification): lets the Linux mount be probed on a server
       # without building there. Removed with the release pipeline.
       - name: Stage the Linux mount binary with its licence files
-        if: runner.os == 'Linux'
         run: |
           mkdir dist
           cp target/debug/oxmcp LICENSE NOTICE dist/
 
       - name: Upload the Linux mount binary
-        if: runner.os == 'Linux'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oxmcp-linux-arm64
           path: dist/
           if-no-files-found: error
           retention-days: 3
+
+  macos-workspace:
+    name: macOS workspace
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *rust
+      - *cache
+      - name: Format, lint and test the workspace
+        run: make fmt lint test
+
+  macos-mount:
+    name: macOS live mount
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *rust
+      - *cache
+      - name: Test the live NFS mount
+        run: make test-live
+
+  macos-result:
+    name: preflight (macos-26)
+    needs: [macos-workspace, macos-mount]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require both macOS jobs to succeed
+        env:
+          WORKSPACE_RESULT: ${{ needs.macos-workspace.result }}
+          MOUNT_RESULT: ${{ needs.macos-mount.result }}
+        run: |
+          printf 'Workspace: %s\nLive mount: %s\n' "$WORKSPACE_RESULT" "$MOUNT_RESULT"
+          test "$WORKSPACE_RESULT" = success && test "$MOUNT_RESULT" = success
 
   repo-standards:
     runs-on: ubuntu-24.04-arm
