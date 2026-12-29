@@ -1106,6 +1106,41 @@ END"#,
                         .is_some_and(|message| message.starts_with("expected a JSON object"))
                 );
                 assert_eq!(replies[2], json!({"ok":true,"result":{"foo":19}}));
+                let alias = dir.join("tool-alias");
+                symlink(mount.root.join("tools/do_stuff"), &alias)?;
+                // A full pipe blocks the next atomic write until the helper
+                // reads stdin. Remove the alias before sending EOF.
+                let pinned = run_command(
+                    Command::new("python3")
+                        .args([
+                            "-I",
+                            "-c",
+                            r#"import os, subprocess, sys
+helper, alias = sys.argv[1:]
+reader, writer = os.pipe()
+chunk = os.fpathconf(writer, "PC_PIPE_BUF")
+os.set_blocking(writer, False)
+try:
+    while os.write(writer, b" " * chunk):
+        pass
+except BlockingIOError:
+    os.set_blocking(writer, True)
+child = subprocess.Popen([helper, "script", alias, "-"], stdin=reader)
+os.close(reader)
+os.write(writer, b'{"foo":17}'.ljust(chunk))
+os.unlink(alias)
+os.close(writer)
+sys.exit(child.wait(timeout=10))"#,
+                        ])
+                        .arg(work.join("oxmcp-tool"))
+                        .arg(&alias),
+                )?;
+                assert!(!alias.is_symlink());
+                assert!(pinned.status.success(), "{pinned:?}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(stdout(&pinned)?)?,
+                    json!({"foo":17})
+                );
                 let args = mount.run("tools/do_stuff", &[r#"{"foo":17}"#])?;
                 assert_eq!(
                     serde_json::from_str::<Value>(stdout(&args)?)?,
