@@ -3597,7 +3597,7 @@ mod tests {
                 .expect("a failed discovery releases its callers");
             let status = status_fields(&vfs).await;
             assert_eq!(status[1], "failed");
-            assert!(status[3].contains(&format!(
+            assert!(status[3].starts_with(&format!(
                 "ox-say is not running: nothing listens at http://127.0.0.1:{port} (connection refused)"
             )));
             sessions.shutdown().await.unwrap();

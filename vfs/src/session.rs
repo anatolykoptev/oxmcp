@@ -1184,24 +1184,22 @@ impl Connector {
 
     fn failure(&self, error: &anyhow::Error) -> StartFailure {
         let failure = StartFailure::new(redact_endpoint(format!("{error:#}"), &self.server.uri));
-        match self.refused_endpoint(error) {
-            Some(endpoint) => failure.with_message(format!(
-                "oxmcp: {} is not running: nothing listens at {endpoint} (connection refused)",
-                self.label()
-            )),
+        match self.refused_message(error) {
+            Some(message) => failure.with_message(format!("oxmcp: {message}")),
             None => failure,
         }
     }
 
     // The scheme, host and port only: the URL's path, query and userinfo can carry a credential.
-    fn refused_endpoint(&self, error: &anyhow::Error) -> Option<String> {
+    fn refused_message(&self, error: &anyhow::Error) -> Option<String> {
         let url = url::Url::parse(&self.server.uri).ok()?;
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
         error.downcast_ref::<mcp::ConnectionRefused>()?;
         Some(format!(
-            "{}://{}:{}",
+            "{} is not running: nothing listens at {}://{}:{} (connection refused)",
+            self.label(),
             url.scheme(),
             url.host_str()?,
             url.port_or_known_default()?
@@ -2148,8 +2146,10 @@ async fn rediscover(
             if error.downcast_ref::<StartupCancelled>().is_some() {
                 return Attempt::Cancelled;
             }
-            let detail = if connector.server.lazy_start {
-                crate::supervisor::NotRunning::failed(connector.failure(&error)).to_string()
+            let detail = if connector.server.lazy_start
+                && let Some(message) = connector.refused_message(&error)
+            {
+                message
             } else {
                 redact_endpoint(format!("{error:#}"), &connector.server.uri)
             };

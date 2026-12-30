@@ -97,7 +97,7 @@ impl NotRunning {
         }
     }
 
-    pub(crate) fn failed(failure: StartFailure) -> Self {
+    fn failed(failure: StartFailure) -> Self {
         match failure.message {
             Some(message) => Self { message },
             None => Self::new(failure.detail),
