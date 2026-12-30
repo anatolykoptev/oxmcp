@@ -117,6 +117,9 @@ fn visit(
                 stack.pop();
                 continue;
             };
+            if !tree.visible(*ino) {
+                continue;
+            }
             let node = tree.node(*ino).context("missing catalog node")?;
             path.truncate(*prefix);
             path.push('/');

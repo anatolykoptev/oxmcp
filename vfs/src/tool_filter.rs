@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ToolFilter {
     pub(crate) allow: Vec<String>,
     pub(crate) deny: Vec<String>,

@@ -192,6 +192,7 @@ impl DiscoverySlots {
 }
 
 pub struct Server {
+    updates: Option<Arc<ToolUpdates>>,
     name: Option<String>,
     uri: String,
     resources: Vec<String>,
@@ -246,6 +247,7 @@ impl Server {
             policy_command: None,
             cache_dir: None,
             legacy_token_reported: std::sync::atomic::AtomicBool::new(false),
+            updates: None,
         };
         while !options.is_empty() {
             match options {
@@ -1175,8 +1177,44 @@ enum CatalogState {
     Failed(String),
 }
 
-/// A cached server's first start re-fetches its catalog: the cache gets the new recording,
-/// and the mounted tree, which only a remount replaces, is reported as stale.
+pub(crate) struct ToolUpdates {
+    mount: Arc<std::sync::OnceLock<Weak<Vfs>>>,
+    pub(crate) server: usize,
+    pub(crate) paths: tree::Paths,
+    pub(crate) form: ToolForm,
+    pub(crate) filter: ToolFilter,
+}
+
+impl ToolUpdates {
+    fn apply<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a serde_json::Value>,
+        stopped: &Arc<AtomicBool>,
+    ) -> Result<bool> {
+        let Some(vfs) = self.mount.get().and_then(Weak::upgrade) else {
+            return Ok(false);
+        };
+        let publication = vfs.publishing.lock().unwrap();
+        if publication.closed || stopped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(current) = vfs.supervisors[self.server].link() else {
+            return Ok(false);
+        };
+        if !Arc::ptr_eq(stopped, &current.background.lock().unwrap().stopped) {
+            return Ok(false);
+        }
+        let (next, changed) =
+            vfs.view()
+                .refresh_tools(self, entries, publication.pending.is_none())?;
+        if let Some(next) = next {
+            vfs.catalog.send_replace(Arc::new(next));
+        }
+        Ok(changed)
+    }
+}
+
+/// A cached server's first start re-fetches the mounted catalog behind the first call.
 struct Revalidation {
     connector: Arc<Connector>,
     cache: Cache,
@@ -1252,14 +1290,19 @@ impl Revalidation {
             fetched.is_ok(),
         );
         let recording = fetched?;
-        let fresh = recording.digest();
+        let updates = &self.connector.server.updates;
+        let fresh = recording.mounted_digest(updates.is_some());
+        let mut changed = *self.mounted.lock().unwrap() != Some(fresh);
         if let Some(credential) = credential {
+            if let Some(updates) = updates {
+                changed |= updates.apply(recording.tools(), stopped)?;
+            }
             self.publish(credential, recording, stopped).await?;
         }
-        Ok(if *self.mounted.lock().unwrap() == Some(fresh) {
-            CatalogState::Current
-        } else {
+        Ok(if changed {
             CatalogState::Changed
+        } else {
+            CatalogState::Current
         })
     }
 
@@ -1367,6 +1410,7 @@ impl Background {
 
 /// A running MCP session as the supervisor keeps it.
 pub(crate) struct Live {
+    updates: Option<Arc<ToolUpdates>>,
     label: String,
     client: mcp::Client,
     cache: crate::cache::Cache,
@@ -1383,19 +1427,20 @@ pub(crate) struct Live {
 
 impl Live {
     fn new(
-        label: String,
+        connector: &Connector,
         connected: mcp::Connected,
         revalidation: Option<Arc<Revalidation>>,
         ledger: Option<Arc<credential::Ledger>>,
     ) -> Arc<Self> {
         let session = connected.session;
         Arc::new(Self {
-            label,
+            label: connector.label(),
+            updates: connector.server.updates.clone(),
             client: session.peer().clone(),
             cache: session.service().clone(),
             background: std::sync::Mutex::new(Background {
                 stopped: Arc::default(),
-                tasks: mcp::watch_resources(&session),
+                tasks: mcp::watch_changes(&session, connector.server.updates.is_some()),
             }),
             session: std::sync::Mutex::new(Some(session)),
             guard: connected.guard,
@@ -1405,6 +1450,59 @@ impl Live {
             catalog: watch::Sender::new(CatalogState::Unchecked),
             definition_change: std::sync::Mutex::new(None),
         })
+    }
+
+    fn follow(self: &Arc<Self>) {
+        let Some(updates) = self
+            .updates
+            .clone()
+            .filter(|_| mcp::watches_tools(&self.client))
+        else {
+            return;
+        };
+        let mut background = self.background.lock().unwrap();
+        if background.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let signal = Arc::clone(&self.cache.tools_changed);
+        let client = self.client.clone();
+        let ledger = self.ledger.clone();
+        let stopped = Arc::clone(&background.stopped);
+        let live = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            loop {
+                signal.notified().await;
+                let refresh = async {
+                    let source = mcp::Source::live(client.clone())?;
+                    let entries = mcp::list(
+                        &source,
+                        "tools/list",
+                        "tools",
+                        None,
+                        &crate::catalog_budget::CatalogBudget::default(),
+                    )
+                    .await?;
+                    ensure!(
+                        ledger.as_ref().is_none_or(|ledger| matches!(
+                            ledger.outcome(),
+                            credential::Outcome::Bound(_)
+                        )),
+                        "tool listing did not use one accepted credential"
+                    );
+                    updates.apply(entries.iter(), &stopped)
+                };
+                let outcome = tokio::time::timeout(mcp::TIMEOUT, refresh).await;
+                let Some(live) = live.upgrade() else { return };
+                match outcome {
+                    Ok(Ok(false)) => {}
+                    Ok(Ok(true)) => {
+                        live.catalog.send_replace(CatalogState::Changed);
+                    }
+                    _ => report(format_args!("{}: could not refresh tools", live.label)),
+                }
+            }
+        });
+        background.tasks.push(task.abort_handle());
     }
 
     // Check the specific tool on the leased connection after policy approval. A server
@@ -1543,8 +1641,10 @@ impl Link for Live {
 
     fn ready(self: &Arc<Self>, lease: Lease<Self>) {
         let Some(revalidation) = self.revalidation.clone() else {
+            self.follow();
             return;
         };
+        let live = Arc::downgrade(self);
         let mut background = self.background.lock().unwrap();
         if background.stopped.load(Ordering::Acquire) {
             return;
@@ -1575,6 +1675,9 @@ impl Link for Live {
                 ));
             }
             lease.catalog.send_replace(state);
+            if let Some(live) = live.upgrade() {
+                live.follow();
+            }
         });
         background.tasks.push(task.abort_handle());
     }
@@ -1617,7 +1720,7 @@ fn supervise(
                     .reopen()
                     .await
                     .map(|(connected, ledger)| {
-                        Live::new(connector.label(), connected, revalidation, ledger)
+                        Live::new(&connector, connected, revalidation, ledger)
                     })
                     .map_err(|error| connector.failure(&error))
             })
@@ -1690,7 +1793,7 @@ async fn prepare_server(
         && let Some(recording) = connector.replayable(cache).await
     {
         let replayed = replay.reservation();
-        let mounted = recording.digest();
+        let mounted = recording.mounted_digest(connector.server.updates.is_some());
         match mcp::catalog(
             connector.server.label(),
             &mcp::Source::replay(recording),
@@ -1780,7 +1883,7 @@ async fn discover_server(
             let stored = cache
                 .as_ref()
                 .is_some_and(|cache| settle(cache, &label, ledger.as_deref(), Some(&recording)));
-            let mounted = recording.digest();
+            let mounted = recording.mounted_digest(connector.server.updates.is_some());
             // The stored catalog is what a restart revalidates against, as after a cached mount.
             let release = stored
                 && connector.server.releases_after_discovery()
@@ -1791,7 +1894,7 @@ async fn discover_server(
                 }
                 None
             } else {
-                Some(Live::new(label, connected, None, None))
+                Some(Live::new(&connector, connected, None, ledger))
             };
             (tree, Ok(live), Some(mounted))
         }
@@ -1959,7 +2062,7 @@ async fn rediscover(
         .cache
         .as_ref()
         .and_then(|cache| bind(cache, &label, ledger.as_deref(), true));
-    let live = Live::new(label.clone(), connected, None, None);
+    let live = Live::new(connector, connected, None, ledger);
     let Some(vfs) = vfs.upgrade() else {
         reservation.release();
         stop_link(&live).await;
@@ -1973,7 +2076,8 @@ async fn rediscover(
                         .initial_cost
                         .set((charges.charged(), reservation.nodes()));
                 }
-                *revalidation.mounted.lock().unwrap() = Some(recording.digest());
+                *revalidation.mounted.lock().unwrap() =
+                    Some(recording.mounted_digest(connector.server.updates.is_some()));
                 // Shutdown waits for this attempt, so nothing stops the write part-way.
                 if let Some(credential) = credential {
                     match revalidation
@@ -1998,6 +2102,7 @@ async fn rediscover(
                     }
                 }
             }
+            live.follow();
             if !first {
                 report(format_args!("{label}: discovery succeeded after a retry"));
             }
@@ -2084,17 +2189,20 @@ async fn connect_server(
 /// stops it at shutdown. It also runs the background retries of the servers that failed at
 /// mount.
 pub struct Sessions {
-    mount: Weak<Vfs>,
+    mount: Arc<std::sync::OnceLock<Weak<Vfs>>>,
     pub(crate) supervisors: Vec<Arc<Supervisor<Live>>>,
     cancel: watch::Sender<()>,
     retries: JoinSet<()>,
 }
 
 impl Sessions {
-    fn new(supervisors: Vec<Arc<Supervisor<Live>>>) -> Self {
+    fn new(
+        supervisors: Vec<Arc<Supervisor<Live>>>,
+        mount: Arc<std::sync::OnceLock<Weak<Vfs>>>,
+    ) -> Self {
         Self {
             supervisors,
-            mount: Weak::new(),
+            mount,
             cancel: watch::channel(()).0,
             retries: JoinSet::new(),
         }
@@ -2103,11 +2211,16 @@ impl Sessions {
     /// Retry each failed server's discovery in the background until it succeeds or the mount
     /// shuts down. Dropping the sessions ends the retries too.
     pub(crate) fn retry(&mut self, vfs: &Arc<Vfs>, tools: &ToolForm, retries: Vec<Option<Retry>>) {
-        self.mount = Arc::downgrade(vfs);
+        self.mount
+            .set(Arc::downgrade(vfs))
+            .expect("a session belongs to one mount");
         for (server, retry) in retries.into_iter().enumerate() {
+            if let Some(live) = self.supervisors[server].link() {
+                live.follow();
+            }
             let Some(retry) = retry else { continue };
             let supervisor = Arc::clone(&self.supervisors[server]);
-            let vfs = self.mount.clone();
+            let vfs = Arc::downgrade(vfs);
             let tools = tools.clone();
             let cancelled = self.cancel.subscribe();
             let retry = Arc::new(retry);
@@ -2139,7 +2252,7 @@ impl Sessions {
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
-        if let Some(mount) = self.mount.upgrade() {
+        if let Some(mount) = self.mount.get().and_then(Weak::upgrade) {
             mount.publishing.lock().unwrap().closed = true;
         }
         self.cancel.send_replace(());
@@ -2208,7 +2321,20 @@ pub(crate) async fn start_servers(
     for server in &mut servers {
         server.discovery_slots = slots.clone().filter(|_| server.releases_after_discovery());
     }
-    for (index, (server, paths)) in servers.into_iter().zip(paths).enumerate() {
+    let mount = Arc::new(std::sync::OnceLock::new());
+    for (index, (mut server, paths)) in servers.into_iter().zip(paths).enumerate() {
+        let live_tools = naming == NamingPolicy::Posix;
+        #[cfg(target_os = "macos")]
+        let live_tools = live_tools && mode != crate::ScriptMode::Shared;
+        if live_tools {
+            server.updates = Some(Arc::new(ToolUpdates {
+                mount: Arc::clone(&mount),
+                server: index,
+                paths: paths.for_replay(),
+                form: tools.clone(),
+                filter: server.tool_filter.clone(),
+            }));
+        }
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
         let tools = tools.clone();
@@ -2318,7 +2444,7 @@ pub(crate) async fn start_servers(
     match tree {
         Ok(tree) => Ok(Some(Mounted {
             tree,
-            sessions: Sessions::new(supervisors),
+            sessions: Sessions::new(supervisors, mount),
             names,
             retries,
         })),
@@ -4803,7 +4929,7 @@ mod tests {
         let revalidation = fixture_revalidation(dir.path(), one_server());
         let session = revalidation.connector.open(None).await.unwrap();
         let live = Live::new(
-            "fixture".into(),
+            &revalidation.connector,
             session,
             Some(Arc::clone(&revalidation)),
             None,

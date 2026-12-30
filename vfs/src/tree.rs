@@ -49,6 +49,7 @@ pub(crate) struct Tool {
     // Exact-size, so a tool keeps the memory an entry cost before its image became `Bytes`.
     pub(crate) name: Box<str>,
     pub(crate) executable: Executable,
+    hidden: bool,
 }
 
 pub(crate) const TOOL_DEFINITION: &str = "user.mcp.definition_sha256";
@@ -655,6 +656,7 @@ impl Paths {
             kind: Kind::Tool(Tool {
                 name: name.into(),
                 executable,
+                hidden: false,
             }),
             attrs,
             ..Entry::default()
@@ -1185,6 +1187,11 @@ impl Tree {
             NamingPolicy::Posix => node.child(name),
             NamingPolicy::Windows => Self::windows_child(node, name).map(|(_, ino)| ino),
         }
+        .filter(|&ino| self.visible(ino))
+    }
+
+    pub(crate) fn visible(&self, ino: u64) -> bool {
+        !matches!(&self.nodes[(ino - ROOT) as usize].entry.kind, Kind::Tool(tool) if tool.hidden)
     }
 
     pub(crate) fn windows_child<'a>(node: &'a Node, name: &str) -> Option<(&'a str, u64)> {
@@ -1389,6 +1396,122 @@ impl Tree {
     /// The directory inode of a server: the mount root unless the mount merges several servers.
     pub(crate) fn server_root(&self, server: usize) -> u64 {
         self.roots.get(server).copied().unwrap_or(ROOT)
+    }
+
+    // Keep the original inode and definition even across removal and reappearance.
+    // An old script, descriptor or unqualified alias must never select a different tool.
+    pub(crate) fn refresh_tools<'a>(
+        &self,
+        server: usize,
+        entries: impl Iterator<Item = &'a Value>,
+        filter: &ToolFilter,
+        template: &Paths,
+        form: &ToolForm,
+        merged: bool,
+    ) -> Result<(Option<Self>, bool)> {
+        let mut names = BTreeMap::new();
+        for desc in entries {
+            let name = desc["name"].as_str().context("missing tool name")?;
+            ensure!(names.insert(name, desc).is_none(), "duplicate tool name");
+        }
+        names.retain(|name, desc| filter.includes(name, desc));
+        let root = self.server_root(server);
+        let directory = self.node(root).unwrap().child("tools");
+        let mut visibility = Vec::new();
+        let mut changed = false;
+        if let Some(dir) = directory {
+            for (_, ino) in &self.node(dir).unwrap().children {
+                let node = self.node(*ino).unwrap();
+                let Kind::Tool(tool) = &node.entry.kind else {
+                    anyhow::bail!("unexpected entry in tools directory");
+                };
+                let desc = names.remove(tool.name.as_ref());
+                if let Some(desc) = desc {
+                    let digest = tool_definition(desc)?;
+                    changed |= node.entry.attrs[TOOL_DEFINITION] != digest.as_bytes();
+                }
+                if tool.hidden != desc.is_none() {
+                    visibility.push(*ino);
+                }
+            }
+        }
+        if names.is_empty() && visibility.is_empty() {
+            return Ok((None, changed));
+        }
+        let mut paths = template.for_replay();
+        let attempt = paths.reservation();
+        let update = || -> Result<Self> {
+            for (name, desc) in names {
+                let count = paths.paths.len();
+                paths.add_tool(name, desc, form, filter)?;
+                ensure!(paths.paths.len() > count, "conflicting tool path");
+            }
+            let mut next = self.clone();
+            next.bytes = paths.bytes;
+            for ino in visibility {
+                let Kind::Tool(tool) = &mut next.nodes[(ino - ROOT) as usize].entry.kind else {
+                    unreachable!()
+                };
+                tool.hidden = !tool.hidden;
+            }
+            if !paths.paths.is_empty() {
+                let dir = match directory {
+                    Some(dir) => dir,
+                    None => next.add_node(root, "tools".into(), Entry::default())?,
+                };
+                let alias = if merged && root != ROOT {
+                    Some(match next.nodes[0].child("tools") {
+                        Some(dir) => dir,
+                        None => next.add_node(ROOT, "tools".into(), Entry::default())?,
+                    })
+                } else {
+                    None
+                };
+                let mut held: BTreeSet<_> = alias
+                    .into_iter()
+                    .flat_map(|parent| &next.node(parent).unwrap().children)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for (mut path, id) in paths.paths {
+                    let name = path.pop().expect("tool paths have a filename");
+                    ensure!(
+                        directory.is_none_or(|dir| self.node(dir).unwrap().child(&name).is_none()),
+                        "conflicting tool path"
+                    );
+                    let entry = std::mem::take(&mut paths.entries[id]);
+                    let ino = next.add_node(dir, name.clone(), entry)?;
+                    next.nodes[(ino - ROOT) as usize].server = server;
+                    if let Some(parent) = alias {
+                        let alias = if held.contains(&name) {
+                            bounded(format!("{}:{name}", next.labels[server]))
+                        } else {
+                            name
+                        };
+                        ensure!(held.insert(alias.clone()), "conflicting tool alias");
+                        next.link_entry(parent, alias, ino)?;
+                    }
+                }
+            }
+            if let (
+                Some(ino),
+                ToolForm::Bash {
+                    helper,
+                    interpreter,
+                },
+            ) = (next.nodes[0].child("search"), form)
+            {
+                let executable = next.search_executable(helper, interpreter)?;
+                next.nodes[(ino - ROOT) as usize].entry.kind = Kind::Search(executable);
+            }
+            Ok(next)
+        };
+        match update() {
+            Ok(next) => Ok((Some(next), changed)),
+            Err(error) => {
+                attempt.release();
+                Err(error)
+            }
+        }
     }
 
     /// Add the catalog a failed server has now discovered below its directory. Every inode of
@@ -2106,6 +2229,62 @@ mod tests {
             _ => panic!("search is a script"),
         };
         assert!(search.contains("tools/b:read") && search.contains("tools/write"));
+    }
+
+    #[test]
+    fn a_hidden_alias_stays_with_its_server_and_its_definition() {
+        let mut paths = Paths::for_mount(3, true).unwrap();
+        let form = ToolForm::bash("oxmcp-tool");
+        let filter = ToolFilter::default();
+        let read = json!({"name": "read", "inputSchema": {"type": "object"}});
+        paths[0].add_tool("read", &read, &form, &filter).unwrap();
+        let templates: Vec<_> = paths.iter().map(Paths::for_replay).collect();
+        let mut original = Tree::merge(
+            ["a", "b", "c"]
+                .into_iter()
+                .zip(paths)
+                .map(|(label, paths)| (label.to_owned(), Tree::build(paths).unwrap()))
+                .collect(),
+        )
+        .unwrap();
+        original.finish(&form).unwrap();
+        let update = |tree: &Tree, server: usize, tools: &[Value]| {
+            tree.refresh_tools(
+                server,
+                tools.iter(),
+                &filter,
+                &templates[server],
+                &form,
+                true,
+            )
+        };
+        let old = inode_at(&original, "tools/read");
+        let dir = inode_at(&original, "tools");
+        let hidden = update(&original, 0, &[]).unwrap().0.unwrap();
+        let other = update(&hidden, 1, std::slice::from_ref(&read))
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(other.child(other.node(dir).unwrap(), "read"), None);
+        assert_eq!(
+            inode_at(&other, "tools/b:read"),
+            inode_at(&other, "b/tools/read")
+        );
+        assert!(update(&other, 0, &[read.clone(), read.clone()]).is_err());
+        let old_digest = &original.node(old).unwrap().entry.attrs[TOOL_DEFINITION];
+        let mut changed = read;
+        changed["description"] = json!("different");
+        let (restored, needs_remount) = update(&other, 0, &[changed]).unwrap();
+        let restored = restored.unwrap();
+        assert!(needs_remount);
+        assert_eq!(
+            restored.child(restored.node(dir).unwrap(), "read"),
+            Some(old)
+        );
+        assert_eq!(
+            &restored.node(old).unwrap().entry.attrs[TOOL_DEFINITION],
+            old_digest
+        );
     }
 
     #[test]

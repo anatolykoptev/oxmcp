@@ -95,6 +95,9 @@ elif "--resources-only" in sys.argv:
     CAPS = {"resources": {}}
 if "--watch" in sys.argv:
     CAPS["resources"]["subscribe"] = True
+if "--watch-tools" in sys.argv:
+    CAPS["tools"]["listChanged"] = True
+TOOL_CHANGE = Path(sys.argv[sys.argv.index("--tool-change") + 1]) if "--tool-change" in sys.argv else None
 CACHE = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
 EXTENSION_META = (
     {"_meta": {"fixture.example/discovery": True}} if "--extension-meta" in sys.argv else {}
@@ -227,6 +230,11 @@ def dispatch(method, params):
         )
         if "--guide-collision" in sys.argv:
             names.append("oxmcp_guide")
+        if TOOL_CHANGE and TOOL_CHANGE.exists():
+            if params.get("cursor"):
+                names.append("blocked")
+            else:
+                names[names.index("do_stuff")] = "new_tool"
         if FIXTURE_NAME and params.get("cursor"):
             names.append(f"{FIXTURE_NAME}_only")
         result = {
@@ -270,7 +278,7 @@ def dispatch(method, params):
                 ("string_session", {"properties": {"session": {"type": "string"}}}),
             ):
                 result["tools"].append({"name": name, "inputSchema": {"type": "object", **fields}})
-        if names == ["do_stuff"]:
+        if names in (["do_stuff"], ["new_tool"]):
             result["nextCursor"] = "t2"
         return result
     if method == "resources/read":
@@ -546,6 +554,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve_stdio():
     subscriptions = {}
+    tool_subscription = None
     reply_lock = threading.Lock()
     gate = Path(sys.argv[sys.argv.index("--hold-tool") + 1]) if "--hold-tool" in sys.argv else None
     request_log = (
@@ -610,6 +619,16 @@ def serve_stdio():
                 }
             continue
         reply = {"jsonrpc": "2.0", "id": request["id"]}
+        if "--watch-tools" in sys.argv and method == "subscriptions/listen":
+            requested = params["notifications"]
+            assert requested["toolsListChanged"]
+            tool_subscription = {"io.modelcontextprotocol/subscriptionId": request["id"]}
+            send({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {"notifications": requested, "_meta": tool_subscription},
+            })
+            continue
         if "--watch" in sys.argv:
             if method == "subscriptions/listen":
                 requested = params["notifications"]
@@ -656,10 +675,20 @@ def serve_stdio():
             reply["result"] = dispatch(method, params)
         except KeyError as exc:
             reply["error"] = {"code": -32601, "message": str(exc)}
+        if TOOL_CHANGE and method == "tools/call" and params["name"] == "do_stuff":
+            TOOL_CHANGE.touch()
+            if "--watch-tools" in sys.argv and ("--legacy" in sys.argv or tool_subscription):
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                    "params": {"_meta": tool_subscription} if tool_subscription else {},
+                })
         if gate and method == "tools/call" and params["name"] == "do_stuff":
             threading.Thread(target=send_held, args=(reply,), daemon=True).start()
         else:
             send(reply)
+        if tool_subscription and TOOL_CHANGE and method == "tools/list" and params.get("cursor"):
+            TOOL_CHANGE.with_suffix(".subscribed").touch()
         if flooded and method == "tools/list" and params.get("cursor"):
             threading.Thread(target=flood_stderr, daemon=True).start()
         if (method == "tools/list" and "--stop-reading" in sys.argv) or (

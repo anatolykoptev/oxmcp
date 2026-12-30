@@ -102,9 +102,22 @@ impl Recording {
     /// recorded their pages in and however the server cut them into pages: the pagination
     /// cursors are transport, not catalog.
     pub(crate) fn digest(&self) -> RecordingDigest {
+        self.mounted_digest(false)
+    }
+
+    pub(crate) fn tools(&self) -> impl Iterator<Item = &Value> {
+        self.pages
+            .iter()
+            .filter(|page| page.method == "tools/list")
+            .flat_map(|page| &page.answers)
+            .flat_map(|answer| answer["tools"].as_array().into_iter().flatten())
+    }
+
+    pub(crate) fn mounted_digest(&self, live_tools: bool) -> RecordingDigest {
         let mut pages: Vec<_> = self
             .pages
             .iter()
+            .filter(|page| !live_tools || page.method != "tools/list")
             .map(|page| {
                 let entries: Vec<&Value> = page
                     .answers
@@ -288,7 +301,7 @@ pub(crate) fn watches_tools(client: &Client) -> bool {
 }
 
 /// Follow resource changes and signal tool-list changes. The session owns the watcher handles.
-pub(crate) fn watch_resources(service: &Session) -> Vec<AbortHandle> {
+pub(crate) fn watch_changes(service: &Session, live_tools: bool) -> Vec<AbortHandle> {
     let client = service.peer();
     let Some(info) = client.peer_info() else {
         return Vec::new();
@@ -296,7 +309,7 @@ pub(crate) fn watch_resources(service: &Session) -> Vec<AbortHandle> {
     let modern = info.protocol_version == ProtocolVersion::V_2026_07_28;
     let cache = service.service().clone();
     let mut watchers = Vec::new();
-    if modern && watches_tools(client) {
+    if live_tools && modern && watches_tools(client) {
         let client = client.clone();
         let cache = cache.clone();
         watchers.push(
@@ -339,17 +352,28 @@ pub(crate) fn watch_resources(service: &Session) -> Vec<AbortHandle> {
 async fn watch_tools(client: Client, cache: Cache) -> Result<()> {
     let mut filter = SubscriptionFilter::new();
     filter.tools_list_changed = Some(true);
-    let mut subscription = timeout(WATCH_TIMEOUT, client.listen(filter)).await??;
-    if subscription.acknowledged().tools_list_changed != Some(true) {
-        timeout(WATCH_TIMEOUT, subscription.cancel()).await??;
-        return Ok(());
-    }
-    // Reconcile changes between initial discovery and subscription acknowledgment.
-    cache.tools_changed.notify_one();
-    while let Some(event) = subscription.next().await? {
-        if matches!(event, ServerNotification::ToolListChangedNotification(_)) {
-            cache.tools_changed.notify_one();
+    while !client.is_transport_closed() {
+        let mut subscription = timeout(WATCH_TIMEOUT, client.listen(filter.clone())).await??;
+        if subscription.acknowledged().tools_list_changed != Some(true) {
+            timeout(WATCH_TIMEOUT, subscription.cancel()).await??;
+            return Ok(());
         }
+        // Reconcile changes between initial discovery and subscription acknowledgment.
+        cache.tools_changed.notify_one();
+        loop {
+            match subscription.next().await {
+                Ok(Some(ServerNotification::ToolListChangedNotification(_))) => {
+                    cache.tools_changed.notify_one();
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    report(format_args!("tool-list subscription interrupted"));
+                    break;
+                }
+            }
+        }
+        sleep(cache::TTL).await;
     }
     Ok(())
 }

@@ -120,6 +120,8 @@ We used Python 3.14.8 and tiktoken 0.14.0 (`o200k_base`) on Intel macOS 26.6.2. 
 
 A cached folder is a snapshot. Listing it with `ls` leaves the servers asleep. A tool’s detailed `--help` shows the SHA-256 fingerprint of the definition in that snapshot.
 
+On Linux and macOS, a running server can announce changes to its tool list. New names that pass your filters appear in `tools/` and `search`. Removed names disappear. A call the server already received can still finish. OxMCP keeps the original definition for each name until you remount, even if the name disappears and comes back.
+
 Before every mounted call, OxMCP reads all pages of `tools/list` from the selected server. It sends the call only if the tool appears once and its definition still matches. This check costs a round trip per page, including on an open connection. A failed check stops the call.
 
 Check `cat ~/mcp/status` for the last affected tool on a live connection. A description change is flagged even when the name and input schema stay the same. Remount to review the new definition. If you use a [policy program](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md), bind saved approvals to the fingerprint and the trusted account and server context.
@@ -305,7 +307,7 @@ On macOS, repeat `--share-user USER` or `--share-group GROUP` immediately after 
 
 ## Roadmap
 
-The [release notes](CHANGELOG.md) cover what shipped. Current proposals include [refreshing the folder on `tools/list_changed`](https://github.com/anatolykoptev/oxmcp/issues/30) and [OAuth for remote servers](https://github.com/anatolykoptev/oxmcp/issues/32). Follow the [open enhancements](https://github.com/anatolykoptev/oxmcp/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement) for updates.
+The [release notes](CHANGELOG.md) cover what shipped. Current proposals include [OAuth for remote servers](https://github.com/anatolykoptev/oxmcp/issues/32), [interactive requests and background tasks](https://github.com/anatolykoptev/oxmcp/issues/33) and [prompts and templates](https://github.com/anatolykoptev/oxmcp/issues/34). Follow the [open enhancements](https://github.com/anatolykoptev/oxmcp/issues?q=is%3Aissue+is%3Aopen+label%3Aenhancement) for updates.
 
 ## Documentation
 

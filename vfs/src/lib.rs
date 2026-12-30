@@ -874,7 +874,8 @@ impl Vfs {
             })
             .transpose()?;
         let fh = self.next.fetch_add(1, Ordering::Relaxed);
-        let immutable = metadata.is_none();
+        // Search is a snapshot for this open, but the next open can see a new catalog.
+        let immutable = matches!(&node.entry.kind, Kind::Tool(_));
         let mut handles = self.handles.lock().unwrap();
         let modified = if let Some((mime, digest, fetched)) = metadata {
             handles.observe(
@@ -3063,6 +3064,98 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), live(vfs).revalidated())
             .await
             .expect("the cached catalog was never revalidated");
+    }
+
+    #[tokio::test]
+    async fn tool_notifications_publish_names_without_rebinding_existing_commands() {
+        for legacy in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let changed = dir.path().join("changed");
+            let mut args = fixture_args(&["--deny-tool", "blocked"]);
+            args.extend([
+                "--watch-tools".into(),
+                "--tool-change".into(),
+                changed.clone().into(),
+                "--changed-description".into(),
+                changed.clone().into(),
+                "--hold-tool".into(),
+                dir.path().into(),
+            ]);
+            if legacy {
+                args.push("--legacy".into());
+            }
+            let (vfs, sessions) = mount(&args).await;
+            if !legacy {
+                appeared(&changed.with_extension("subscribed")).await;
+            }
+            let mut changes = vfs.watch_view();
+            let old = vfs.view();
+            let tools = vfs.lookup(&old, ROOT, OsStr::new("tools")).unwrap().ino;
+            let search = vfs.lookup(&old, ROOT, OsStr::new("search")).unwrap().ino;
+            let before = vfs.open(&old, search).await.unwrap();
+            assert!(!before.immutable);
+            let running = tokio::spawn({
+                let vfs = Arc::clone(&vfs);
+                async move { call_do_stuff(&vfs).await }
+            });
+            appeared(&dir.path().join("started")).await;
+            let current = next_view(&vfs, &mut changes, old.number() + 1).await;
+            assert!(listing(&old, tools).contains(&"do_stuff".to_owned()));
+            let names = listing(&current, tools);
+            assert!(names.contains(&"new_tool".to_owned()));
+            for name in ["do_stuff", "blocked"] {
+                assert!(!names.iter().any(|visible| visible == name));
+                assert!(matches!(
+                    vfs.lookup(&current, tools, OsStr::new(name)),
+                    Err(FsError::NotFound)
+                ));
+            }
+            let snapshot = vfs.read(&current, search, before.fh, 0, u32::MAX).unwrap();
+            assert!(String::from_utf8_lossy(snapshot.as_ref()).contains("do_stuff"));
+            let index = String::from_utf8(read_all(&vfs, search).await).unwrap();
+            assert!(index.contains("new_tool") && !index.contains("do_stuff"));
+            std::fs::write(dir.path().join("release"), b"").unwrap();
+            assert_eq!(running.await.unwrap().bytes, b"{}");
+            let lookup = vfs
+                .lookup(&current, tools, OsStr::new("lookup"))
+                .unwrap()
+                .ino;
+            assert!(
+                error_message(&call(&vfs, &current, lookup).await)
+                    .contains("tool definition changed")
+            );
+            let new = vfs
+                .lookup(&current, tools, OsStr::new("new_tool"))
+                .unwrap()
+                .ino;
+            assert_eq!(call(&vfs, &current, new).await.bytes, b"{}");
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_cached_call_applies_tool_changes_without_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let extra = format!(
+            " --request-log {} --tool-change {}",
+            log.display(),
+            dir.path().join("change").display()
+        );
+        let args = cached_fixture_args(dir.path(), &dir.path().join("fail"), &extra);
+        populate(&args, &log).await;
+        let (vfs, sessions) = mount(&args).await;
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert_eq!(call_do_stuff(&vfs).await.bytes, b"{}");
+        revalidated(&vfs).await;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let names = listing(&view, tools);
+        assert!(names.contains(&"new_tool".to_owned()), "{names:?}");
+        assert!(!names.contains(&"do_stuff".to_owned()));
+        assert_eq!(status_fields(&vfs).await[3], "");
+        assert!(!logged(&log).iter().any(|m| m == "subscriptions/listen"));
+        sessions.shutdown().await.unwrap();
     }
 
     #[tokio::test]

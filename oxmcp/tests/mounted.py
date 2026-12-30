@@ -320,6 +320,7 @@ def check_resource_notifications(root):
 
 def check_concurrent_requests(root, gate):
     tools = root / "tools"
+    assert run_search(root, "--tools", "do_stuff") == ["tools/do_stuff"]
 
     def check_independent_requests():
         assert "lookup" in os.listdir(tools)
@@ -335,9 +336,13 @@ def check_concurrent_requests(root, gate):
         held = pool.submit(invoke, tools / "do_stuff", {"foo": 1})
         try:
             deadline = time.monotonic() + 5
-            while not (gate / "started").exists():
-                assert not held.done() and time.monotonic() < deadline, "tool never reached MCP"
+            while not (gate / "started").exists() or "new_tool" not in os.listdir(tools):
+                assert not held.done() and time.monotonic() < deadline, "no live catalog during call"
                 time.sleep(0.01)
+            assert "do_stuff" not in os.listdir(tools)
+            assert run_search(root, "--tools", "do_stuff") == []
+            assert run_search(root, "--tools", "new_tool") == ["tools/new_tool"]
+            assert invoke(tools / "new_tool", {"foo": 3}) == {"foo": 3}
             pool.submit(check_independent_requests).result(timeout=10)
             assert not held.done()
         finally:
@@ -470,7 +475,10 @@ def main():
                 check_resource_notifications(root)
         gate = Path(tmp) / "gate"
         gate.mkdir()
-        with mounted(Path(tmp) / "concurrent", server_args=("--hold-tool", gate)) as root:
+        with mounted(
+            Path(tmp) / "concurrent",
+            server_args=("--hold-tool", gate, "--legacy", "--watch-tools", "--tool-change", gate / "change"),
+        ) as root:
             check_concurrent_requests(root, gate)
         with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as root:
             check_merged_catalog(root)
