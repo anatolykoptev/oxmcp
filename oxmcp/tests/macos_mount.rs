@@ -83,6 +83,23 @@ fn check_client_instructions(dir: &Path, root: &Path) -> Result<()> {
         assert!(!too_many.status.success());
         assert!(String::from_utf8_lossy(&too_many.stderr).contains("to 8"));
     }
+    let selected = run_command(
+        Command::new("/bin/sh")
+            .args([
+                "-ec",
+                r#"printf '%s\n' "$1" | "$2" serve --route --select lookup /enabled "$3""#,
+                "route",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","arguments":{"enabled":false,"foo":17}}}"#,
+                ADAPTER,
+            ])
+            .arg(root.join("docs.v2/tools/lookup")),
+    )?;
+    let reply: Value = serde_json::from_str(stdout(&selected)?)?;
+    assert_eq!(
+        reply["result"]["structuredContent"],
+        json!({"value": false})
+    );
+    assert_eq!(reply["result"]["content"][0]["text"], "false");
     let guide = project.join("AGENTS.md");
     let original = b"# Existing\r\nKeep this.";
     fs::write(&guide, original)?;
@@ -903,6 +920,38 @@ fn check_detached_owner(work: &Path) -> Result<()> {
     eventually(Duration::from_secs(15), || {
         Ok(!lost.exists() && fs::read_dir(&runtime_base)?.next().is_none())
     })?;
+    Ok(())
+}
+
+#[test]
+fn route_validates_selections_and_paths_before_opening_tools() -> Result<()> {
+    for (args, message) in [
+        (&["--select", "lookup"][..], "--select MEMBER POINTER"),
+        (&["--select", "lookup", "/~2", "/lookup"], "JSON pointer"),
+        (
+            &["--select", "absent", "/foo", "/lookup"],
+            "unknown --select",
+        ),
+        (
+            &[
+                "--select", "lookup", "/a", "--select", "lookup", "/b", "/lookup",
+            ],
+            "duplicate --select",
+        ),
+        (
+            &["--select", "lookup", "/key with spaces", "lookup"],
+            "TOOL_PATH must be absolute",
+        ),
+        (
+            &["--select", "lookup", "/a", "/lookup", "/bad name"],
+            "NAME must be",
+        ),
+    ] {
+        let output = run_command(Command::new(ADAPTER).args(["serve", "--route"]).args(args))?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
     Ok(())
 }
 
