@@ -2,6 +2,18 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.6.1](https://github.com/anatolykoptev/oxmcp/compare/v0.6.0...v0.6.1) (2026-12-30)
+
+
+### Added
+
+* **macos:** select JSON fields on mounted routes ([#166](https://github.com/anatolykoptev/oxmcp/issues/166)) ([9913ce3](https://github.com/anatolykoptev/oxmcp/commit/9913ce38b19d3f8182234e33c08e029045338e9b))
+
+
+### Fixed
+
+* **vfs:** refresh tool names on servers that send no notifications ([#164](https://github.com/anatolykoptev/oxmcp/issues/164)) ([d705e72](https://github.com/anatolykoptev/oxmcp/commit/d705e72aa862d3ad6c5b15b038dadd8e8c9dde4e))
+
 ## [0.6.0](https://github.com/anatolykoptev/oxmcp/compare/v0.5.5...v0.6.0) (2026-12-30)
 
 
