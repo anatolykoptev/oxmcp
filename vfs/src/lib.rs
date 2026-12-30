@@ -3485,7 +3485,11 @@ mod tests {
         )
         .await
         .expect("a cached search script may only request attributes");
-        assert!(listing(&restored, tools).iter().any(|name| name == "lookup"));
+        assert!(
+            listing(&restored, tools)
+                .iter()
+                .any(|name| name == "lookup")
+        );
         assert_eq!(lists(), 6);
         sessions.shutdown().await.unwrap();
     }
