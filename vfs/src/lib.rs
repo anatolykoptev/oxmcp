@@ -717,9 +717,9 @@ impl Vfs {
         }
     }
 
-    /// Request a missing catalog before a lookup or directory read. Waiters share one
-    /// discovery per server. A caller that already holds a snapshot must refresh it
-    /// after the wait, even when another reader finished discovery before this lookup.
+    /// Schedule any due tool refresh without waiting. For missing lazy catalogs, return
+    /// a waiter shared by readers of the same server. A caller holding a snapshot must
+    /// refresh it after the wait, even if another reader just finished discovery.
     pub fn request_catalog(
         &self,
         parent: u64,

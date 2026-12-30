@@ -210,7 +210,7 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 
 On Linux and macOS the mount updates `tools/` and `search` even when a server sends no notifications. Once the initial catalog check finishes, OxMCP reuses the complete tool list it fetches before each call. This adds no extra request. On a mount started from a saved catalog, the first full check runs after the first use.
 
-If at least 30 seconds have passed since the last check, browsing a connected server’s directory or `tools/` can request a background update. Opening `search` can do this for all connected servers. The current read can still show the previous names. Read again after the update. These checks leave sleeping servers alone and send no requests while the mount is idle. The [first discovery](#starting-servers-on-demand) of a server with no catalog is separate.
+On Linux FUSE, virtio-fs and macOS NFS, browsing a connected server’s directory or `tools/` can request a background update if at least 30 seconds have passed since the last check. Opening `search` can do this for all connected servers. The current read can still show the previous names. Read again after the update. These checks leave sleeping servers alone and send no requests while the mount is idle. The [first discovery](#starting-servers-on-demand) of a server with no catalog is separate.
 
 Servers that advertise `tools.listChanged` can trigger an update immediately, even during the first call from a saved catalog. OxMCP uses `notifications/tools/list_changed` on earlier protocols and `subscriptions/listen` on 2026-07-28. It checks once when the subscription starts to cover changes during setup.
 
