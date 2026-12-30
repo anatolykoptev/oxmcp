@@ -28,17 +28,22 @@ def invoke(path, value, *, expected=0):
     return json.loads(result.stdout)
 
 
-def check_route(root):
-    tools = root / "docs/tools"
+def preview_route(root, server):
     setup = Path(__file__).resolve().parents[2] / "scripts/oxmcp-files"
-    preview = subprocess.check_output(
+    return subprocess.run(
         [
             sys.executable, setup, "claude", "--mount", root, "--persistent",
-            "--read", "docs/lookup", "--oxmcp", sys.argv[1],
+            "--read", f"{server}/lookup", "--oxmcp", sys.argv[1],
         ],
-        cwd=root.parent, text=True, timeout=10,
+        cwd=root.parent, text=True, capture_output=True, timeout=10,
     )
-    assert f"oxmcp-docs-lookup: {sys.argv[1]} serve --route {tools / 'lookup'}" in preview, preview
+
+
+def check_route(root):
+    tools = root / "docs/tools"
+    preview = preview_route(root, "docs")
+    assert preview.returncode == 0, preview
+    assert f"oxmcp-docs-lookup: {sys.argv[1]} serve --route {tools / 'lookup'}" in preview.stdout
     link = root.parent / "lookup"
     link.symlink_to(tools / "lookup")
     command = [sys.argv[1], "serve", "--route", "--select", "lookup", "/foo", link]
@@ -580,6 +585,8 @@ def main():
             check_concurrent_requests(root, gate)
         with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as root:
             check_merged_catalog(root)
+            refused = preview_route(root, "alpha")
+            assert refused.returncode != 0 and "--read-only-tools" in refused.stderr, refused
 
 
 if __name__ == "__main__":
