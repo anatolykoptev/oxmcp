@@ -654,8 +654,10 @@ impl Vfs {
             Err(error) => return Err(Refusal::Graft(live, error)),
         };
         self.supervisors[server]
-            .adopt(live)
+            .adopt(Arc::clone(&live))
             .map_err(Refusal::ShuttingDown)?;
+        // A rejected discovery must not bind a later retry to its credential.
+        live.pin_installed_catalog();
         let next = settled(&mut publication.pending, server, &next, tools).unwrap_or(next);
         self.catalog.send_replace(Arc::new(next));
         Ok(())
@@ -1530,7 +1532,7 @@ mod tests {
     }
 
     // A stdio fixture that exits 1 the first time it starts and serves the second time.
-    fn refusing_once(marker: &std::path::Path) -> Vec<std::ffi::OsString> {
+    pub(super) fn refusing_once(marker: &std::path::Path) -> Vec<std::ffi::OsString> {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let script =
@@ -4186,7 +4188,7 @@ mod tests {
     }
 
     /// A mount that holds only the catalog `view`, with no server behind it.
-    fn vfs_over(view: View) -> Vfs {
+    pub(super) fn vfs_over(view: View) -> Vfs {
         Vfs {
             catalog: watch::channel(Arc::new(view)).0,
             publishing: Mutex::default(),

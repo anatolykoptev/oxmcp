@@ -1201,6 +1201,16 @@ pub(crate) struct ToolUpdates {
 }
 
 impl ToolUpdates {
+    fn pin_discovery(&self, ledger: Option<&credential::Ledger>) {
+        let binding = match ledger.map(credential::Ledger::outcome) {
+            None => None,
+            Some(credential::Outcome::Bound(actual)) => Some(actual),
+            _ => return,
+        };
+        // An earlier accepted catalog keeps its original binding.
+        let _ = self.credential.set(binding);
+    }
+
     fn accepts(&self, ledger: Option<&credential::Ledger>) -> bool {
         if self.untracked.load(Ordering::Acquire) {
             return false;
@@ -1483,6 +1493,12 @@ impl Live {
             catalog: watch::Sender::new(CatalogState::Unchecked),
             definition_change: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) fn pin_installed_catalog(&self) {
+        if let Some(updates) = &self.updates {
+            updates.pin_discovery(self.ledger.as_deref());
+        }
     }
 
     fn follow(self: &Arc<Self>) {
@@ -1841,6 +1857,7 @@ async fn prepare_server(
         {
             Ok(tree) => {
                 if let Some(updates) = &connector.server.updates {
+                    // A replay may only supply the initial binding.
                     let _ = updates.credential.set(entry.credential);
                 }
                 let revalidation = revalidation_for(&connector, template, tools, Some(mounted));
@@ -1918,6 +1935,9 @@ async fn discover_server(
     let discovered = connect_server(&connector, cancelled, tools, paths, ledger.clone()).await;
     let (tree, initial, mounted) = match discovered {
         Ok((tree, connected, recording)) => {
+            if let Some(updates) = &connector.server.updates {
+                updates.pin_discovery(ledger.as_deref());
+            }
             let stored = cache
                 .as_ref()
                 .is_some_and(|cache| settle(cache, &label, ledger.as_deref(), Some(&recording)));
@@ -2182,7 +2202,7 @@ async fn connect_server(
     } = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
-        result = connector.open(ledger.clone()) => result,
+        result = connector.open(ledger) => result,
     }?;
     let source = mcp::Source::live(service.peer().clone())
         .with_context(|| format!("connecting to {label}"))?;
@@ -2207,17 +2227,6 @@ async fn connect_server(
     };
     match tree {
         Ok(tree) => {
-            if let Some(updates) = &server.updates {
-                match ledger.as_deref().map(credential::Ledger::outcome) {
-                    None => {
-                        let _ = updates.credential.set(None);
-                    }
-                    Some(credential::Outcome::Bound(actual)) => {
-                        let _ = updates.credential.set(Some(actual));
-                    }
-                    _ => {}
-                }
-            }
             let connected = mcp::Connected {
                 session: service,
                 guard,
@@ -4391,6 +4400,73 @@ mod tests {
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         let empty_cost = before - probe.remaining();
         assert_eq!(bytes.remaining(), before - empty_cost);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_an_installed_catalog_can_publish_updates() {
+        use crate::tests::{refusing_once, vfs_over};
+        let dir = tempfile::tempdir().unwrap();
+        let mut args: Vec<OsString> = ["/mnt", "--server", "docs"].map(Into::into).into();
+        args.extend(refusing_once(&dir.path().join("started")));
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        let tools = ToolForm::bash("oxmcp-tool");
+        let mut mount = start_servers(
+            servers,
+            NamingPolicy::Posix,
+            tools.clone(),
+            std::future::pending(),
+            crate::ScriptMode::Bash,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut vfs = vfs_over(crate::View::new(mount.tree, SystemTime::now()));
+        vfs.supervisors = mount.sessions.supervisors.clone();
+        let vfs = Arc::new(vfs);
+        let weak = Arc::downgrade(&vfs);
+        mount.sessions.mount.set(weak.clone()).unwrap();
+        let retry = mount.retries.pop().unwrap().unwrap();
+        let mut cancel = mount.sessions.cancel.subscribe();
+
+        // Leave enough room for discovery but none for the merged search script.
+        let connector = &retry.connector;
+        let updates = connector.server.updates.as_ref().unwrap();
+        let paths = retry.paths.for_replay();
+        let reservation = paths.reservation();
+        let held = paths.bytes.child();
+        let (tree, session, _) = connect_server(connector, &mut cancel, &tools, paths, None)
+            .await
+            .unwrap();
+        let rejected = Live::new(connector, session, None, None);
+        held.charge(held.remaining()).unwrap();
+        let Err(Refusal::Graft(link, _)) = vfs.install(0, tree, &tools, rejected) else {
+            panic!("the exhausted mount must reject the graft");
+        };
+        stop_link(&link).await;
+        held.refund();
+        reservation.release();
+        assert!(
+            !updates.accepts(None),
+            "the rejected catalog owns no updates"
+        );
+        assert_eq!(vfs.view().number(), 0);
+
+        assert!(matches!(
+            rediscover(&retry, 0, &weak, &tools, &mut cancel, None).await,
+            Attempt::Done
+        ));
+        assert!(
+            updates.accepts(None),
+            "the installed catalog owns its updates"
+        );
+        let view = vfs.view();
+        assert_eq!(view.number(), 1);
+        let root = view.node(view.server_root(0)).unwrap();
+        let tools = view.node(view.child(root, "tools").unwrap()).unwrap();
+        assert!(view.child(tools, "do_stuff").is_some());
+        mount.sessions.shutdown().await.unwrap();
     }
 
     #[tokio::test]
