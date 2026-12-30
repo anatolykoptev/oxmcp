@@ -689,7 +689,7 @@ pub fn read_request(input: &mut impl BufRead, limit: usize) -> io::Result<Reques
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn document_preview(bytes: &[u8]) -> Option<String> {
     if bytes.len() > crate::bm25::AUTO_LIMIT
         || crate::lookup::parse_allocation(bytes)? > MAX_TOOL_INPUT
@@ -736,7 +736,7 @@ fn print_or_spill(
         && rendered.len() > 2 * SPILL_HEAD;
     let preview = match files.query.as_ref().map(|search| search.terms.as_str()) {
         _ if !spill || (inline && !targeted) => None,
-        #[cfg(any(target_os = "macos", test))]
+        #[cfg(any(target_os = "linux", target_os = "macos", test))]
         Some("") if extension == "json" => document_preview(rendered).map(|text| {
             (
                 "Document preview (partial, zero-based JSON strings without line endings):",

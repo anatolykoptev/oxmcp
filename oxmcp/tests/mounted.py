@@ -53,6 +53,24 @@ def check_route(root):
         refused = setup_route(root, "docs", client, executable="/bin/true", apply=True)
         assert refused.returncode != 0 and "serve --route" in refused.stderr, refused
         assert not (root.parent / config).exists() and not (root.parent / guide).exists()
+
+    # Exercise the installed renderer without cfg(test) or a selector.
+    document = "intro\r\n# Café\n" + "x" * 17000
+    call = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "lookup", "arguments": {"content": document}},
+    }
+    output = subprocess.check_output(
+        [sys.argv[1], "serve", "--route", tools / "lookup"],
+        input=json.dumps(call) + "\n", text=True, timeout=10,
+        env={**os.environ, "TMPDIR": str(root.parent)},
+    )
+    result = json.loads(output)["result"]
+    assert result["isError"] is False, result
+    assert 'Field "content"\n0: "intro"\n1: "# Café"\n' in result["content"][0]["text"], result
+    (saved,) = root.parent.glob("oxmcp-result-*.json")
+    assert json.loads(saved.read_bytes())["content"] == document
+
     link = root.parent / "lookup"
     link.symlink_to(tools / "lookup")
     command = [sys.argv[1], "serve", "--route", "--select", "lookup", "/foo", link]
