@@ -196,6 +196,8 @@ Reading `status` leaves all servers asleep. On a named mount you can list the ro
 
 Concurrent readers share the first discovery. Merged paths and `search` need all remaining catalogs. A failed discovery leaves the server's directory empty and puts the reason and next retry in `status`. A warm catalog lets you browse names without starting the process. Omit `--idle-timeout` for a server that needs to keep its state. Use `--lazy-start` separately from `--progressive-start` and `--release-after-discovery`.
 
+The first directory read can wait for the server to finish listing its catalog. The `--request-timeout` option applies to tool calls and resource reads. On Linux, OxMCP asks FUSE to let other lookups in the same directory proceed during discovery. On kernels that lack this option, those lookups can queue behind the first read.
+
 ### Mount cache
 
 Each server keeps up to 256 entries and 16 MiB of resource and skill contents and MIME metadata in memory. Entries live for up to 30 seconds. A resource's shorter `ttlMs` takes precedence, including zero. Discovery builds each distinct skill file once per server. Its paths under `resources/` and `skills/` are hard links to the same inode. Repeated manifest declarations must agree on the file's digest and size. Each open file keeps its own snapshot across expiry and invalidation.

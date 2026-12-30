@@ -353,9 +353,14 @@ impl Adapter {
         let view = self.request_view();
         let ids = self.ids(&view)?;
         if dir < DIRECTORY_ID
-            && let Some(wait) = self.vfs.request_catalog(ids.entry(dir)?.ino, name)
+            && let Some(wait) = self
+                .vfs
+                .request_catalog(ids.entry(dir)?.ino, name, Some(&view))
         {
-            wait.await;
+            // Only the reader times out. Discovery belongs to the mount and continues.
+            tokio::time::timeout(HOLD, wait)
+                .await
+                .map_err(|_| NFS3ERR_JUKEBOX)?;
             let next = self.take_view();
             let ids = self.ids(&next)?;
             // Direct adapter calls have no surrounding RPC to update.
@@ -1004,6 +1009,54 @@ mod tests {
         // Skip the accepted-reply header: xid, REPLY, MSG_ACCEPTED, verifier flavor and length,
         // SUCCESS.
         reply.split_off(24)
+    }
+
+    #[tokio::test]
+    async fn a_slow_lazy_lookup_allows_retry_and_overlapping_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let args: Vec<std::ffi::OsString> = [
+            "--lazy-start".as_ref(),
+            "--cache-dir".as_ref(),
+            cache.as_os_str(),
+            "stdio://".as_ref(),
+            "/mount".as_ref(),
+            "--".as_ref(),
+            "python3".as_ref(),
+            fixture.as_os_str(),
+            "--modern".as_ref(),
+            "--hold-list".as_ref(),
+            dir.path().as_os_str(),
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+        let (_, servers, timeout, _) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let options = crate::macos::mount_options("oxmcp-tool".into(), timeout);
+        let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        let adapter = Arc::new(Adapter::new(vfs, None).unwrap());
+        let nfs = NfsAdapter(Arc::clone(&adapter));
+        let user = auth(adapter.uid);
+
+        // The second RPC takes its view before the first one finishes discovery.
+        let delayed = nfs.scope_request(&user, async {
+            let tools = adapter.lookup_id(ROOT, b"tools").await?;
+            adapter.lookup_id(tools, b"do_stuff").await
+        });
+        let first = tokio::time::timeout(HOLD * 2, adapter.lookup_id(ROOT, b"tools")).await;
+        std::fs::write(dir.path().join("release"), []).unwrap();
+        assert!(matches!(first, Ok(Err(NFS3ERR_JUKEBOX))), "{first:?}");
+        assert!(dir.path().join("started").exists());
+        let tools = adapter.lookup_id(ROOT, b"tools").await.unwrap();
+        let expected = adapter.lookup_id(tools, b"do_stuff").await.unwrap();
+        let result = delayed.await;
+        sessions.shutdown().await.unwrap();
+        assert_eq!(
+            result,
+            Ok(expected),
+            "an overlapping lookup lost the first catalog"
+        );
     }
 
     /// Every NFS call takes exactly one view from the `Vfs`: LOOKUP (parent `getattr`, `lookup`,

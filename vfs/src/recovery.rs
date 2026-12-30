@@ -64,11 +64,8 @@ impl Access {
     }
 
     pub(crate) fn touch(&self) {
-        if self
-            .completion
-            .as_ref()
-            .is_some_and(|wait| wait.has_changed().is_ok())
-        {
+        // Deferred discovery already spent the first access on starting the server.
+        if self.completion.is_some() {
             return;
         }
         if !self.touched.swap(true, Ordering::Relaxed) {
@@ -177,16 +174,21 @@ mod tests {
     }
 
     fn retrying(outcomes: Vec<Attempt>) -> Retrying {
-        retrying_from(outcomes, false)
+        retrying_from(outcomes, false, Access::default(), None)
     }
 
-    fn retrying_from(outcomes: Vec<Attempt>, immediate: bool) -> Retrying {
+    fn retrying_from(
+        outcomes: Vec<Attempt>,
+        immediate: bool,
+        access: Access,
+        completion: Option<watch::Sender<()>>,
+    ) -> Retrying {
         let supervisor = Supervisor::new(
             Arc::new(|| Box::pin(async { Err(StartFailure::new("not used".to_string())) })),
             Err("refused".to_string()),
             None,
         );
-        let access = Arc::new(Access::default());
+        let access = Arc::new(access);
         let calls = Arc::new(AtomicUsize::new(0));
         let (cancel, cancelled) = watch::channel(());
         let mut tasks = JoinSet::new();
@@ -198,7 +200,7 @@ mod tests {
             Arc::clone(&access),
             cancelled,
             immediate,
-            None,
+            completion,
             move || {
                 counter.fetch_add(1, Ordering::Relaxed);
                 let outcome = outcomes.next().expect("no scripted outcome left");
@@ -259,7 +261,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_first_discovery_runs_at_once_and_its_failure_waits_the_first_delay() {
-        let mut retrying = retrying_from(vec![Attempt::Failed("down".into()), Attempt::Done], true);
+        let mut retrying = retrying_from(
+            vec![Attempt::Failed("down".into()), Attempt::Done],
+            true,
+            Access::default(),
+            None,
+        );
         while retrying.calls() < 1 {
             tokio::task::yield_now().await;
         }
@@ -269,6 +276,34 @@ mod tests {
             Some("down")
         );
         assert_eq!(retrying.seconds_to_next_retry(), 1);
+        tokio::time::advance(FIRST_DELAY).await;
+        retrying.tasks.join_next().await.unwrap().unwrap();
+        assert_eq!(retrying.calls(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finishing_the_first_lazy_read_does_not_start_a_second_attempt() {
+        let (access, completion) = Access::deferred();
+        let mut retrying = retrying_from(
+            vec![Attempt::Failed("down".into()), Attempt::Done],
+            true,
+            access,
+            Some(completion),
+        );
+        let mut reader = retrying.access.request().unwrap();
+        assert!(reader.changed().await.is_err());
+        retrying.access.touch();
+        tokio::time::advance(FIRST_DELAY / 2).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            retrying.calls(),
+            1,
+            "the first reader forced an extra start"
+        );
+        assert_eq!(
+            retrying.supervisor.snapshot().failure.as_deref(),
+            Some("down")
+        );
         tokio::time::advance(FIRST_DELAY).await;
         retrying.tasks.join_next().await.unwrap().unwrap();
         assert_eq!(retrying.calls(), 2);

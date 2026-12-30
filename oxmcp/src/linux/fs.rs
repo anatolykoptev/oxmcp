@@ -73,6 +73,17 @@ fn xattr(reply: ReplyXattr, size: u32, bytes: &[u8]) {
 }
 
 impl Filesystem for Mount {
+    fn init(&mut self, _: &Request<'_>, config: &mut fuser::KernelConfig) -> Result<(), i32> {
+        if self.vfs.lazy_start()
+            && config
+                .add_capabilities(fuser::consts::FUSE_PARALLEL_DIROPS)
+                .is_err()
+        {
+            eprintln!("oxmcp: this kernel may queue directory lookups behind discovery");
+        }
+        Ok(())
+    }
+
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let (uid, gid) = (self.uid, self.gid);
         let lookup = move |vfs: &Vfs, name: &OsStr| match vfs.lookup(&vfs.view(), parent, name) {
@@ -81,7 +92,7 @@ impl Filesystem for Mount {
         };
         if let Some(wait) = self
             .vfs
-            .request_catalog(parent, Some(name.as_encoded_bytes()))
+            .request_catalog(parent, Some(name.as_encoded_bytes()), None)
         {
             let vfs = self.vfs.clone();
             let name = name.to_owned();
@@ -130,7 +141,7 @@ impl Filesystem for Mount {
             }
             reply.ok();
         };
-        if let Some(wait) = self.vfs.request_catalog(ino, None) {
+        if let Some(wait) = self.vfs.request_catalog(ino, None, None) {
             let vfs = self.vfs.clone();
             self.runtime.spawn(async move {
                 wait.await;

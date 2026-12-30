@@ -702,12 +702,19 @@ impl Vfs {
         }
     }
 
+    /// Whether directory reads on this mount can wait for first discovery.
+    pub fn lazy_start(&self) -> bool {
+        self.lazy
+    }
+
     /// Request a missing catalog before a lookup or directory read. Waiters share one
-    /// discovery per server. Listing the named mount root or reading status starts none.
+    /// discovery per server. A caller that already holds a snapshot must refresh it
+    /// after the wait, even when another reader finished discovery before this lookup.
     pub fn request_catalog(
         &self,
         parent: u64,
         name: Option<&[u8]>,
+        snapshot: Option<&View>,
     ) -> Option<impl Future<Output = ()> + use<>> {
         if !self.lazy {
             return None;
@@ -721,14 +728,22 @@ impl Vfs {
         {
             return None;
         }
-        let waits: Vec<_> = self
+        let mut targets = self
             .roots
             .iter()
             .zip(&self.accesses)
             .filter(|(root, _)| merged || **root == parent)
-            .filter_map(|(_, access)| access.as_ref()?.request())
-            .collect();
-        (!waits.is_empty()).then_some(async move {
+            .filter_map(|(_, access)| access.as_ref())
+            .peekable();
+        targets.peek()?;
+        let waits: Vec<_> = targets.filter_map(|access| access.request()).collect();
+        // Observe publication after checking completion, which closes after the new view is live.
+        if waits.is_empty()
+            && snapshot.is_none_or(|view| view.number() == self.catalog.borrow().number())
+        {
+            return None;
+        }
+        Some(async move {
             for mut completion in waits {
                 // Dropping the sender announces success, failure or shutdown alike.
                 let _ = completion.changed().await;
@@ -2109,11 +2124,11 @@ mod tests {
         args.insert(0, "--lazy-start".into());
         let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
-        assert!(vfs.request_catalog(ROOT, Some(b"status")).is_none());
+        assert!(vfs.request_catalog(ROOT, Some(b"status"), None).is_none());
         assert_eq!(status_fields(&vfs).await[1], "cold");
         assert!(!log.exists());
-        let tools = vfs.request_catalog(ROOT, Some(b"tools")).unwrap();
-        let resources = vfs.request_catalog(ROOT, Some(b"resources")).unwrap();
+        let tools = vfs.request_catalog(ROOT, Some(b"tools"), None).unwrap();
+        let resources = vfs.request_catalog(ROOT, Some(b"resources"), None).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(tools, resources);
         })
@@ -2134,7 +2149,7 @@ mod tests {
         std::fs::remove_file(&log).unwrap();
         let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
-        assert!(vfs.request_catalog(ROOT, Some(b"tools")).is_none());
+        assert!(vfs.request_catalog(ROOT, Some(b"tools"), None).is_none());
         let view = vfs.view();
         let dir = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
         assert!(listing(&view, dir).contains(&"do_stuff".to_owned()));
@@ -2157,15 +2172,15 @@ mod tests {
         }
         let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
-        assert!(vfs.request_catalog(ROOT, None).is_none());
-        assert!(vfs.request_catalog(ROOT, Some(b"two")).is_none());
+        assert!(vfs.request_catalog(ROOT, None, None).is_none());
+        assert!(vfs.request_catalog(ROOT, Some(b"two"), None).is_none());
         let two = vfs
             .lookup(&vfs.view(), ROOT, OsStr::new("two"))
             .unwrap()
             .ino;
         tokio::time::timeout(
             Duration::from_secs(10),
-            vfs.request_catalog(two, None).unwrap(),
+            vfs.request_catalog(two, None, None).unwrap(),
         )
         .await
         .expect("the second server answers independently");
@@ -2174,7 +2189,7 @@ mod tests {
         assert!(listing(&vfs.view(), two).contains(&"tools".to_owned()));
         tokio::time::timeout(
             Duration::from_secs(10),
-            vfs.request_catalog(ROOT, Some(b"search")).unwrap(),
+            vfs.request_catalog(ROOT, Some(b"search"), None).unwrap(),
         )
         .await
         .expect("search resolves all remaining servers");
@@ -3591,7 +3606,9 @@ mod tests {
             let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
             assert_eq!(status_fields(&vfs).await[1], "cold");
             let server = vfs.lookup(&vfs.view(), ROOT, OsStr::new("ox-say")).unwrap();
-            let first = vfs.request_catalog(server.ino, Some(b"tools")).unwrap();
+            let first = vfs
+                .request_catalog(server.ino, Some(b"tools"), None)
+                .unwrap();
             tokio::time::timeout(Duration::from_secs(10), first)
                 .await
                 .expect("a failed discovery releases its callers");
