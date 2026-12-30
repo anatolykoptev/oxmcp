@@ -49,7 +49,6 @@ pub(crate) struct Tool {
     // Exact-size, so a tool keeps the memory an entry cost before its image became `Bytes`.
     pub(crate) name: Box<str>,
     pub(crate) executable: Executable,
-    hidden: bool,
 }
 
 pub(crate) const TOOL_DEFINITION: &str = "user.mcp.definition_sha256";
@@ -656,7 +655,6 @@ impl Paths {
             kind: Kind::Tool(Tool {
                 name: name.into(),
                 executable,
-                hidden: false,
             }),
             attrs,
             ..Entry::default()
@@ -1177,7 +1175,11 @@ impl Tree {
             self.add_node(parent, name, origin.entry.clone())
         } else {
             self.link(parent, name, ino)?;
-            self.nodes[(ino - ROOT) as usize].nlink += 1;
+            // Settling a progressive mount also reserves aliases for removed tools.
+            // Only their server can make those links visible again.
+            if self.visible(ino) {
+                self.nodes[(ino - ROOT) as usize].nlink += 1;
+            }
             Ok(ino)
         }
     }
@@ -1191,7 +1193,7 @@ impl Tree {
     }
 
     pub(crate) fn visible(&self, ino: u64) -> bool {
-        !matches!(&self.nodes[(ino - ROOT) as usize].entry.kind, Kind::Tool(tool) if tool.hidden)
+        self.nodes[(ino - ROOT) as usize].nlink != 0
     }
 
     pub(crate) fn windows_child<'a>(node: &'a Node, name: &str) -> Option<(&'a str, u64)> {
@@ -1416,6 +1418,7 @@ impl Tree {
         }
         names.retain(|name, desc| filter.includes(name, desc));
         let root = self.server_root(server);
+        let has_alias = merged && root != ROOT;
         let directory = self.node(root).unwrap().child("tools");
         let mut visibility = Vec::new();
         let mut changed = false;
@@ -1430,8 +1433,14 @@ impl Tree {
                     let digest = tool_definition(desc)?;
                     changed |= node.entry.attrs[TOOL_DEFINITION] != digest.as_bytes();
                 }
-                if tool.hidden != desc.is_none() {
-                    visibility.push(*ino);
+                if self.visible(*ino) != desc.is_some() {
+                    // A withdrawn tool has zero links but keeps its inode and reserved names.
+                    let links = if desc.is_some() {
+                        1 + u32::from(has_alias)
+                    } else {
+                        0
+                    };
+                    visibility.push((*ino, links));
                 }
             }
         }
@@ -1448,18 +1457,15 @@ impl Tree {
             }
             let mut next = self.clone();
             next.bytes = paths.bytes;
-            for ino in visibility {
-                let Kind::Tool(tool) = &mut next.nodes[(ino - ROOT) as usize].entry.kind else {
-                    unreachable!()
-                };
-                tool.hidden = !tool.hidden;
+            for (ino, links) in visibility {
+                next.nodes[(ino - ROOT) as usize].nlink = links;
             }
             if !paths.paths.is_empty() {
                 let dir = match directory {
                     Some(dir) => dir,
                     None => next.add_node(root, "tools".into(), Entry::default())?,
                 };
-                let alias = if merged && root != ROOT {
+                let alias = if has_alias {
                     Some(match next.nodes[0].child("tools") {
                         Some(dir) => dir,
                         None => next.add_node(ROOT, "tools".into(), Entry::default())?,
@@ -2239,7 +2245,7 @@ mod tests {
         let read = json!({"name": "read", "inputSchema": {"type": "object"}});
         paths[0].add_tool("read", &read, &form, &filter).unwrap();
         let templates: Vec<_> = paths.iter().map(Paths::for_replay).collect();
-        let mut original = Tree::merge(
+        let qualified = Tree::import(
             ["a", "b", "c"]
                 .into_iter()
                 .zip(paths)
@@ -2247,7 +2253,20 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        original.finish(&form).unwrap();
+        let original = qualified.aliased(&form).unwrap();
+        // A removal can precede publication of the merged paths.
+        let withdrawn = qualified
+            .refresh_tools(0, std::iter::empty(), &filter, &templates[0], &form, false)
+            .unwrap()
+            .0
+            .unwrap()
+            .aliased(&form)
+            .unwrap();
+        let reserved = inode_at(&withdrawn, "tools");
+        assert_eq!(
+            withdrawn.child(withdrawn.node(reserved).unwrap(), "read"),
+            None
+        );
         let update = |tree: &Tree, server: usize, tools: &[Value]| {
             tree.refresh_tools(
                 server,
@@ -2261,6 +2280,8 @@ mod tests {
         let old = inode_at(&original, "tools/read");
         let dir = inode_at(&original, "tools");
         let hidden = update(&original, 0, &[]).unwrap().0.unwrap();
+        assert_eq!(hidden.node(old).unwrap().nlink, 0);
+        assert_eq!(original.node(old).unwrap().nlink, 2);
         let other = update(&hidden, 1, std::slice::from_ref(&read))
             .unwrap()
             .0
@@ -2277,6 +2298,7 @@ mod tests {
         let (restored, needs_remount) = update(&other, 0, &[changed]).unwrap();
         let restored = restored.unwrap();
         assert!(needs_remount);
+        assert_eq!(restored.node(old).unwrap().nlink, 2);
         assert_eq!(
             restored.child(restored.node(dir).unwrap(), "read"),
             Some(old)
