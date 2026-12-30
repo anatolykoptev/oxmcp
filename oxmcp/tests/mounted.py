@@ -8,6 +8,7 @@ import errno
 import json
 import os
 import pty
+import select
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,89 @@ def invoke(path, value, *, expected=0):
         assert not result.stdout, result.stdout[:200]
         return json.loads(result.stderr)
     return json.loads(result.stdout)
+
+
+def setup_route(root, server, client="claude", *, executable=None, apply=False):
+    setup = Path(__file__).resolve().parents[2] / "scripts/oxmcp-files"
+    return subprocess.run(
+        [
+            sys.executable, setup, client, "--mount", root, "--persistent",
+            "--read", f"{server}/lookup", "--oxmcp", executable or sys.argv[1],
+            *(["--apply"] if apply else []),
+        ],
+        cwd=root.parent, text=True, capture_output=True, timeout=15,
+    )
+
+
+def check_route(root):
+    tools = root / "docs/tools"
+    preview = setup_route(root, "docs")
+    assert preview.returncode == 0, preview
+    assert f"oxmcp-docs-lookup: {sys.argv[1]} serve --route {tools / 'lookup'}" in preview.stdout
+    # An executable that cannot serve the route must leave both project files untouched.
+    for client, config, guide in (
+        ("claude", ".mcp.json", ".claude/rules/oxmcp.md"),
+        ("codex", ".codex/config.toml", "AGENTS.md"),
+    ):
+        refused = setup_route(root, "docs", client, executable="/bin/true", apply=True)
+        assert refused.returncode != 0 and "serve --route" in refused.stderr, refused
+        assert not (root.parent / config).exists() and not (root.parent / guide).exists()
+
+    # Exercise the installed renderer without cfg(test) or a selector.
+    document = "intro\r\n# Café\n" + "x" * 17000
+    call = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "lookup", "arguments": {"content": document}},
+    }
+    output = subprocess.check_output(
+        [sys.argv[1], "serve", "--route", tools / "lookup"],
+        input=json.dumps(call) + "\n", text=True, timeout=10,
+        env={**os.environ, "TMPDIR": str(root.parent)},
+    )
+    result = json.loads(output)["result"]
+    assert result["isError"] is False, result
+    assert 'Field "content"\n0: "intro"\n1: "# Café"\n' in result["content"][0]["text"], result
+    (saved,) = root.parent.glob("oxmcp-result-*.json")
+    assert json.loads(saved.read_bytes())["content"] == document
+
+    link = root.parent / "lookup"
+    link.symlink_to(tools / "lookup")
+    command = [sys.argv[1], "serve", "--route", "--select", "lookup", "/foo", link]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def request(seq, method, params):
+            message = {"jsonrpc": "2.0", "id": seq, "method": method, "params": params}
+            print(json.dumps(message), file=proc.stdin, flush=True)
+            assert select.select([proc.stdout], [], [], 10)[0], "route did not answer"
+            line = proc.stdout.readline()
+            assert line, "route closed before replying"
+            reply = json.loads(line)
+            assert reply["id"] == seq
+            return reply["result"]
+
+        try:
+            (tool,) = request(1, "tools/list", {})["tools"]
+            assert tool["name"] == "lookup"
+            assert tool["description"] == "Returns only /foo. Return the arguments"
+            assert tool["inputSchema"] == json.loads(os.getxattr(link, "user.mcp.input_schema"))
+            assert tool["annotations"] == {"readOnlyHint": True}
+            link.unlink()
+            link.symlink_to(tools / "fail")
+            for seq, count in enumerate((17, 0), 2):
+                args = {"foo": count, "value": "x" * 5000}
+                result = request(seq, "tools/call", {"name": "lookup", "arguments": args})
+                assert result == {
+                    "content": [{"type": "text", "text": str(count)}],
+                    "structuredContent": {"value": count},
+                    "isError": False,
+                }, result
+            missing = request(4, "tools/call", {"name": "lookup", "arguments": {}})
+            assert missing["isError"] is True
+            assert missing["content"] == [{"type": "text", "text": "selected JSON field is missing"}]
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def run_search(root, *args, env=None):
@@ -417,6 +501,7 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=(), leading=()
                     "--server",
                     name,
                     "stdio://",
+                    *mount_args,
                     "--resource",
                     f"foo://a/{name}_only",
                     "--command",
@@ -464,6 +549,13 @@ def main():
         ) as root:
             assert os.listdir(root / "resources/wide/fixture") == wide_names
             check(root, call_log, request_log)
+            refused = subprocess.run(
+                [sys.argv[1], "serve", "--route", root / "tools/lookup"],
+                input="", text=True, capture_output=True, timeout=10,
+            )
+            assert refused.returncode != 0 and "not declared read-only" in refused.stderr, refused
+        with mounted(Path(tmp) / "read only", ("--read-only-tools",), named_servers=("docs",)) as root:
+            check_route(root)
         lazy_log = Path(tmp) / "lazy-log"
         discovery = Path(tmp) / "discovery"
         discovery.mkdir()
@@ -520,6 +612,8 @@ def main():
             check_concurrent_requests(root, gate)
         with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as root:
             check_merged_catalog(root)
+            refused = setup_route(root, "alpha")
+            assert refused.returncode != 0 and "--read-only-tools" in refused.stderr, refused
 
 
 if __name__ == "__main__":

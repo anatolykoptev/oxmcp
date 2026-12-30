@@ -252,15 +252,15 @@ def _key(server: str, tool: str) -> str:
 
 def persistent(root: Path, reads: list[str], oxmcp: str | None, route: bool):
     """Return the routing text, the oxmcp binary and the (key, tool, command path) bridges."""
-    if sys.platform != "darwin":
-        raise ValueError("--persistent requires macOS")
+    if sys.platform not in ("darwin", "linux"):
+        raise ValueError("--persistent requires macOS or Linux")
     if not reads:
         raise ValueError("--persistent requires at least one --read")
     _mount(root)
     if oxmcp is not None and not os.path.isabs(oxmcp):
         raise ValueError("--oxmcp requires an absolute path")
     found = oxmcp or shutil.which("oxmcp")
-    if not found:
+    if not found or not os.path.isabs(found):
         raise ValueError("--persistent needs --oxmcp PATH or oxmcp on PATH")
     exe = Path(os.path.realpath(found))
     if not exe.is_file() or not os.access(exe, os.X_OK) or not str(exe).isascii() or not str(exe).isprintable():
@@ -299,6 +299,29 @@ def persistent(root: Path, reads: list[str], oxmcp: str | None, route: bool):
         "Never replay an uncertain call."
     )
     return body, exe, [(key, tool, path) for key, (tool, path, _) in bridges.items()]
+
+
+def _check_route(command: str, args: list[str]) -> None:
+    """Ask the configured bridge to validate its mount and list the tools without calling them."""
+    try:
+        result = subprocess.run(
+            [command, *args], input=b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n',
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+        )
+        reply = json.loads(result.stdout)
+        names = sorted(tool["name"] for tool in reply["result"]["tools"])
+        if reply["id"] == 1 and names == sorted(Path(path).name for path in args[2:]):
+            return
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{command} serve --route timed out listing tools") from error
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            f"{command} serve --route failed. Use a compatible oxmcp binary "
+            "and a --read-only-tools mount with object schemas."
+        ) from error
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
+        raise ValueError(f"{command} serve --route returned an invalid tool list") from error
+    raise ValueError(f"{command} serve --route did not list the requested tools")
 
 
 def _unique(pairs):
@@ -444,7 +467,8 @@ def main() -> None:
     parser.add_argument("--route", action="store_true",
                         help="with --persistent, serve 2 to 8 named reads through one Rust process")
     parser.add_argument("--oxmcp", metavar="PATH",
-                        help="absolute path to the oxmcp binary for --persistent, default: oxmcp on PATH")
+                        help="trusted absolute oxmcp path (default: oxmcp on PATH). Even a persistent preview "
+                        "runs this binary to list the requested tools")
     parser.add_argument("--apply", action="store_true", help="write changes in this project")
     args = parser.parse_args()
     try:
@@ -478,6 +502,8 @@ def main() -> None:
                 wanted = {ROUTER: {"command": str(exe), "args": ["serve", "--route", *[str(path) for _, _, path in bridges]]}}
             else:
                 wanted = {key: {"command": str(exe), "args": ["serve", "--route", str(path)]} for key, _, path in bridges}
+            for entry in wanted.values():
+                _check_route(entry["command"], entry["args"])
             summary = "\n".join(f"{key}: {exe} {' '.join(entry['args'])}" for key, entry in wanted.items())
             if args.client == "claude":
                 config, suffix = _plan_json(project, wanted, previous)

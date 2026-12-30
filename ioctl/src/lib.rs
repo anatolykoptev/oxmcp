@@ -3,19 +3,24 @@
 pub mod bm25;
 mod protocol;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub mod lookup;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    invoke_cli, invoke_from_file, serve_cli, serve_group_cli, serve_route_cli, session_cli,
-    session_cli_with_spill, session_from_file, shared_group, validate_name,
+    invoke_cli, invoke_from_file, session_cli, session_cli_with_spill, session_from_file,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod mcp;
 #[cfg(target_os = "macos")]
 pub use mcp::Group;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mounted;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use mounted::serve_route_cli;
+#[cfg(target_os = "macos")]
+pub use mounted::{serve_cli, serve_group_cli, shared_group, validate_name};
 #[cfg(any(target_os = "macos", test))]
 mod session;
 

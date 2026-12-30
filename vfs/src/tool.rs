@@ -314,11 +314,12 @@ fn script_with_limits(
     let mut out = header;
     out.extend_from_slice(b"\n# --- Executable logic ---\ndriver=");
     shell_word(&mut out, helper.as_os_str().as_encoded_bytes());
-    // macOS reads every tool's metadata back from the last line, including a Bash fallback.
-    let hints = cfg!(target_os = "macos").then(|| {
+    let read_only = read_only_filter && crate::tool_filter::is_read_only(desc);
+    let include_hints = cfg!(target_os = "macos") || (cfg!(target_os = "linux") && read_only);
+    let hints = include_hints.then(|| {
         let (options, fallback) = option_hints(options);
         ScriptHints {
-            read_only: read_only_filter && crate::tool_filter::is_read_only(desc),
+            read_only,
             default_stdin: if default_empty {
                 "--stdin-or-empty"
             } else {
@@ -360,8 +361,7 @@ fn script_with_limits(
     out.extend_from_slice(b"  esac\n}\n");
     out.extend_from_slice(TOOL_SCRIPT);
     if let Some(hints) = &hints {
-        // The wrapper ends in `exec`, so the trailing comment is never run; it only keeps
-        // the read-only hint and schema for the macOS adapter.
+        // The wrapper ends in `exec`. The mounted adapter reads the last line as data.
         if out.last() != Some(&b'\n') {
             out.push(b'\n');
         }
@@ -394,7 +394,7 @@ struct ScriptHints {
     description: Option<String>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct ScriptTool {
     pub read_only: bool,
     pub input_schema: Option<Value>,
@@ -405,7 +405,7 @@ pub struct ScriptTool {
     pub fallback: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn parse_script(bytes: &[u8]) -> Result<ScriptTool> {
     let text = std::str::from_utf8(bytes)?;
     let hints = text

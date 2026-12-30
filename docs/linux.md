@@ -99,6 +99,38 @@ RestartSec=10
 
 A mistake in the command line then stops after five tries.
 
+## Return one field to an MCP client
+
+If a tool returns an entire report and the client needs only its count, start a read-only route. The server still returns the full report to the mount. OxMCP extracts the requested field locally before sending the result to the client.
+
+For a working example, run these commands from the repository root. Leave the mount running in the first terminal.
+
+```sh
+mkdir -p /tmp/oxmcp-reads
+oxmcp mount /tmp/oxmcp-reads \
+  --server docs stdio:// --read-only-tools \
+  --command python3 "$PWD/tests/mcp_server.py" --tools-only
+```
+
+In another terminal, send a call to the mounted fixture.
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","arguments":{"foo":17,"value":"extra data"}}}' | \
+  oxmcp serve --route --select lookup /foo /tmp/oxmcp-reads/docs/tools/lookup
+```
+
+The result contains `structuredContent.value` as the number `17` and a text block containing `17`. A missing field returns a tool error. For Claude Code or Codex, set the command to the absolute path of `oxmcp` and use these arguments.
+
+```json
+["serve", "--route", "--select", "lookup", "/foo", "/tmp/oxmcp-reads/docs/tools/lookup"]
+```
+
+Choose one to eight distinct mounted filenames. Put each `--select NAME POINTER` before the absolute paths. Tools without a selector keep their usual result. The [selection limits](macos.md#select-a-field-for-a-recurring-read) apply on both platforms. The project setup script supports `--persistent` on Linux and leaves selection off.
+
+Use a FUSE mount created by the updated binary with `--read-only-tools` set on each selected server. Restart older mounts to load the tool metadata. Linux needs `/proc/self/fd` to open a fresh handle to the same tool for each call. To unmount the example, run `fusermount3 -u /tmp/oxmcp-reads` after stopping the client.
+
+For [persistent client setup](macos.md#register-a-persistent-read-in-a-project), use a trusted `oxmcp` on PATH or give its absolute path with `--oxmcp`. Even a preview starts the chosen binary to check the tool list. It calls no tools.
+
 ## Serve a virtio-fs share
 
 Install the `oxmcp-tool` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.

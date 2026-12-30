@@ -27,7 +27,7 @@ libc = { workspace = true, features = ["extra_traits"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-nix = { version = "0.29", features = ["ioctl"] }
+nix = { version = "0.29", features = ["fs", "ioctl"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

@@ -50,7 +50,7 @@ pub const RUN_TEXT: i32 = 3;
 // The JSON result is the `content` array of an MCP result. Only RUN_EXT reports it.
 pub const RUN_CONTENT: i32 = 4;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) fn is_final_status(status: i32) -> bool {
     matches!(status, RUN_SUCCEEDED | RUN_FAILED | RUN_TEXT | RUN_CONTENT)
 }
@@ -264,6 +264,29 @@ pub fn write_result(
     let (delivered, saved) = write_result_searching(bytes, pretty, spill, status, None, out, err)?;
     saved.keep();
     Ok(delivered)
+}
+
+// Without `spill`, a large result stays inline and no file is written.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn render_with_spill(
+    bytes: &[u8],
+    status: i32,
+    search: Option<Search>,
+    spill: bool,
+) -> Result<(Vec<u8>, Saved)> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let (delivered, saved) =
+        write_result_searching(bytes, false, spill, status, search, &mut out, &mut err)?;
+    if !delivered {
+        let message = String::from_utf8_lossy(&err);
+        bail!("{}", message.strip_suffix('\n').unwrap_or(&message));
+    }
+    if status == RUN_TEXT {
+        return Ok((out, saved));
+    }
+    out.truncate(out.strip_suffix(b"\n").map_or(out.len(), <[u8]>::len));
+    Ok((out, saved))
 }
 
 pub(crate) struct Search {
@@ -514,7 +537,7 @@ pub(crate) fn check_discard(notice: &str, bytes: usize) {
 }
 
 impl Saved {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -525,7 +548,7 @@ impl Saved {
         self.0.clear();
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) fn absorb(&mut self, mut other: Saved) {
         self.0.append(&mut other.0);
     }
@@ -666,7 +689,7 @@ pub fn read_request(input: &mut impl BufRead, limit: usize) -> io::Result<Reques
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn document_preview(bytes: &[u8]) -> Option<String> {
     if bytes.len() > crate::bm25::AUTO_LIMIT
         || crate::lookup::parse_allocation(bytes)? > MAX_TOOL_INPUT
@@ -713,7 +736,7 @@ fn print_or_spill(
         && rendered.len() > 2 * SPILL_HEAD;
     let preview = match files.query.as_ref().map(|search| search.terms.as_str()) {
         _ if !spill || (inline && !targeted) => None,
-        #[cfg(any(target_os = "macos", test))]
+        #[cfg(any(target_os = "linux", target_os = "macos", test))]
         Some("") if extension == "json" => document_preview(rendered).map(|text| {
             (
                 "Document preview (partial, zero-based JSON strings without line endings):",
