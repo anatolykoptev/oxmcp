@@ -2,6 +2,19 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.6.0](https://github.com/anatolykoptev/oxmcp/compare/v0.5.5...v0.6.0) (2026-12-30)
+
+
+### Added
+
+* **mount:** defer uncached discovery with --lazy-start ([07d6e57](https://github.com/anatolykoptev/oxmcp/commit/07d6e57c2ba88b2dec073865b3818b9fe8a1a979))
+* **vfs:** refresh tool names without rebinding existing commands ([#162](https://github.com/anatolykoptev/oxmcp/issues/162)) ([7b7dd32](https://github.com/anatolykoptev/oxmcp/commit/7b7dd32f90d98bf20bfd29c431e2f5005a869685))
+
+
+### Fixed
+
+* **ci:** use the release bot client ID ([#160](https://github.com/anatolykoptev/oxmcp/issues/160)) ([db0b572](https://github.com/anatolykoptev/oxmcp/commit/db0b5728db3126c18fd22b962d70af708d0bae23))
+
 ## [0.5.5](https://github.com/anatolykoptev/oxmcp/compare/v0.5.4...v0.5.5) (2026-12-29)
 
 
