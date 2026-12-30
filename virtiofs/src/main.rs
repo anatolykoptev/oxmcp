@@ -228,6 +228,65 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn guest_directory_reads_refresh_a_silent_server() -> Result<()> {
+        use fuse_backend_rs::api::filesystem::{Context as GuestContext, FileSystem};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let change = dir.path().join("change");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let args = [
+            "stdio://".into(),
+            "/mount".into(),
+            "--".into(),
+            "python3".into(),
+            fixture.into(),
+            "--tools-only".into(),
+            "--tool-change".into(),
+            change.clone().into(),
+        ];
+        let (_, servers, _, _) = parse_mount(&args)?;
+        let (vfs, sessions) =
+            Vfs::connect(servers, MountOptions::posix("/oxmcp-tool"), None).await?;
+        let guest = fs::GuestFs::new(vfs.clone(), tokio::runtime::Handle::current(), 0, 0);
+        let ctx = GuestContext::default();
+        let tools = guest.lookup(&ctx, oxmcp_vfs::ROOT, c"tools")?.inode;
+        guest.lookup(&ctx, tools, c"do_stuff")?;
+
+        for listing in [true, false] {
+            let before = vfs.view().number();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            tokio::time::resume();
+            let (added, removed) = if listing {
+                std::fs::write(&change, b"")?;
+                guest.readdir(&ctx, tools, 0, 4096, 0, &mut |_| Ok(1))?;
+                (c"new_tool", c"do_stuff")
+            } else {
+                std::fs::remove_file(&change)?;
+                guest.lookup(&ctx, oxmcp_vfs::ROOT, c"tools")?;
+                (c"do_stuff", c"new_tool")
+            };
+            let update = tokio::time::timeout(Duration::from_secs(3), async {
+                while vfs.view().number() == before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(update.is_ok(), "guest did not publish {added:?}");
+            guest.lookup(&ctx, tools, added)?;
+            assert_eq!(
+                guest
+                    .lookup(&ctx, tools, removed)
+                    .err()
+                    .and_then(|e| e.raw_os_error()),
+                Some(libc::ENOENT)
+            );
+        }
+        sessions.shutdown().await
+    }
+
     #[test]
     fn missing_guest_id_value_identifies_the_option() {
         for flag in ["--uid", "--gid"] {

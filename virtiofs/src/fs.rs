@@ -119,6 +119,20 @@ impl GuestFs {
         Ok(attr)
     }
 
+    fn directory_view(
+        &self,
+        ctx: &Context,
+        inode: u64,
+        mask: u32,
+        name: Option<&[u8]>,
+    ) -> io::Result<Arc<View>> {
+        let view = self.vfs.view();
+        self.checked_attr(&view, ctx, inode, mask)?;
+        // Guest mounts reject lazy start, so a refresh never needs a discovery waiter.
+        drop(self.vfs.request_catalog(inode, name, Some(&view)));
+        Ok(view)
+    }
+
     pub(crate) async fn open_file(&self, view: &View, inode: u64) -> Result<OpenOut, i32> {
         let open = self.vfs.open(view, inode).await.map_err(errno)?;
         let flags = if open.immutable {
@@ -145,8 +159,7 @@ impl FileSystem for GuestFs {
     }
 
     fn lookup(&self, ctx: &Context, parent: u64, name: &CStr) -> io::Result<Entry> {
-        let view = self.vfs.view();
-        self.checked_attr(&view, ctx, parent, libc::X_OK as u32)?;
+        let view = self.directory_view(ctx, parent, libc::X_OK as u32, Some(name.to_bytes()))?;
         let attr = self
             .vfs
             .lookup(&view, parent, OsStr::from_bytes(name.to_bytes()))
@@ -232,8 +245,7 @@ impl FileSystem for GuestFs {
         offset: u64,
         add: &mut dyn FnMut(DirEntry<'_>) -> io::Result<usize>,
     ) -> io::Result<()> {
-        let view = self.vfs.view();
-        self.checked_attr(&view, ctx, inode, libc::R_OK as u32)?;
+        let view = self.directory_view(ctx, inode, libc::R_OK as u32, None)?;
         let offset =
             usize::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
         let entries = view.readdir(inode, offset).map_err(io_error)?;

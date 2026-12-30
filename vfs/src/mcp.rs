@@ -1061,6 +1061,31 @@ pub(crate) async fn list(
     let Some(client) = &source.client else {
         return replay_list(source, method, field, directory, budget);
     };
+    fetch_list(client, method, field, directory, budget, Some(source)).await
+}
+
+/// A live check consumes its pages once. Only discovery needs a second copy for replay.
+pub(crate) async fn live_tools(client: &Client) -> Result<Vec<Value>> {
+    client.peer_info().context("missing server capabilities")?;
+    fetch_list(
+        client,
+        "tools/list",
+        "tools",
+        None,
+        &CatalogBudget::default(),
+        None,
+    )
+    .await
+}
+
+async fn fetch_list(
+    client: &Client,
+    method: &str,
+    field: &str,
+    directory: Option<&str>,
+    budget: &CatalogBudget,
+    record: Option<&Source>,
+) -> Result<Vec<Value>> {
     let mut entries = Vec::new();
     let mut answers = Vec::new();
     let mut cursor = None;
@@ -1079,7 +1104,9 @@ pub(crate) async fn list(
                 Err(rmcp::service::ServiceError::McpError(e))
                     if first && e.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
                 {
-                    source.record(method, directory, Vec::new());
+                    if let Some(source) = record {
+                        source.record(method, directory, Vec::new());
+                    }
                     return Ok(entries);
                 }
                 result => serde_json::to_value(result?)?,
@@ -1125,16 +1152,20 @@ pub(crate) async fn list(
         )?;
         // Keep only what was admitted (entries and cursor), never page-level
         // metadata, so the retained copy stays inside the catalog budget.
-        let mut admitted = serde_json::Map::new();
-        admitted.insert(field.to_owned(), Value::Array(batch.clone()));
-        if let Some(next) = &next {
-            admitted.insert("nextCursor".to_owned(), Value::String(next.clone()));
+        if record.is_some() {
+            let mut admitted = serde_json::Map::new();
+            admitted.insert(field.to_owned(), Value::Array(batch.clone()));
+            if let Some(next) = &next {
+                admitted.insert("nextCursor".to_owned(), Value::String(next.clone()));
+            }
+            answers.push(Value::Object(admitted));
         }
-        answers.push(Value::Object(admitted));
         entries.append(&mut batch);
         let Some(next) = next else {
             // A failed refresh must leave the last complete listing intact.
-            source.record(method, directory, answers);
+            if let Some(source) = record {
+                source.record(method, directory, answers);
+            }
             return Ok(entries);
         };
         ensure!(
