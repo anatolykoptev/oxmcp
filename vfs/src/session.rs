@@ -33,6 +33,7 @@ pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
 const IDLE_FLAG: &str = "--idle-timeout";
 const PROGRESSIVE_FLAG: &str = "--progressive-start";
+const LAZY_FLAG: &str = "--lazy-start";
 const RELEASE_FLAG: &str = "--release-after-discovery";
 /// How many cold discoveries of releasing servers run at once.
 const RELEASING_DISCOVERIES: usize = 8;
@@ -202,6 +203,7 @@ pub struct Server {
     // Zero is an explicit "never", which a named server can use to override the mount default.
     idle_timeout: Option<Duration>,
     progressive_start: bool,
+    pub(crate) lazy_start: bool,
     release_after_discovery: bool,
     // Shared by the servers a mount releases after discovery: caps how many discover at once.
     discovery_slots: Option<Arc<DiscoverySlots>>,
@@ -238,6 +240,7 @@ impl Server {
             request_timeout: None,
             idle_timeout: None,
             progressive_start: false,
+            lazy_start: false,
             release_after_discovery: false,
             discovery_slots: None,
             token_command: None,
@@ -503,9 +506,15 @@ impl Server {
         servers.iter().any(|server| server.progressive_start)
     }
 
+    /// Whether this mount needs directory requests to trigger discovery.
+    pub fn any_lazy_start(servers: &[Self]) -> bool {
+        servers.iter().any(|server| server.lazy_start)
+    }
+
     /// An independent owner cannot borrow a client's credentials or tool policy.
     #[cfg(target_os = "macos")]
     pub fn validate_owner(&self) -> Result<()> {
+        ensure!(!self.lazy_start, "{LAZY_FLAG} requires a foreground mount");
         ensure!(
             !self.progressive_start,
             "{PROGRESSIVE_FLAG} requires a foreground mount"
@@ -745,6 +754,7 @@ struct LeadingOptions {
     timeout: Option<Duration>,
     idle: Option<Duration>,
     progressive: bool,
+    lazy: bool,
     release: bool,
     policy: Option<PathBuf>,
     policy_timeout: Option<Duration>,
@@ -759,6 +769,7 @@ fn leading_options<'a>(
     let mut timeout = None;
     let mut idle = None;
     let mut progressive = false;
+    let mut lazy = false;
     let mut release = false;
     let mut policy = None;
     let mut policy_timeout = None;
@@ -775,6 +786,11 @@ fn leading_options<'a>(
             }
             [flag, ..] if flag == IDLE_FLAG => {
                 args = take_idle_timeout(args, &mut idle)?;
+            }
+            [flag, tail @ ..] if flag == LAZY_FLAG => {
+                ensure!(!lazy, "duplicate {LAZY_FLAG}");
+                lazy = true;
+                args = tail;
             }
             [flag, tail @ ..] if flag == PROGRESSIVE_FLAG => {
                 ensure!(!progressive, "duplicate {PROGRESSIVE_FLAG}");
@@ -849,6 +865,7 @@ fn leading_options<'a>(
             timeout,
             idle,
             progressive,
+            lazy,
             release,
             policy,
             policy_timeout,
@@ -886,6 +903,7 @@ fn parse_mount_options<'a>(
             mut timeout,
             mut idle,
             progressive,
+            lazy,
             release,
             policy,
             policy_timeout,
@@ -893,6 +911,18 @@ fn parse_mount_options<'a>(
             sharing,
         },
     ) = leading_options(args, deprecated)?;
+    ensure!(
+        !lazy || cfg!(any(target_os = "linux", target_os = "macos")),
+        "{LAZY_FLAG} requires Linux or macOS"
+    );
+    ensure!(
+        !lazy || (!release && !progressive),
+        "{LAZY_FLAG} cannot be combined with {RELEASE_FLAG} or {PROGRESSIVE_FLAG}"
+    );
+    ensure!(
+        !lazy || (sharing.users.is_empty() && sharing.groups.is_empty()),
+        "{LAZY_FLAG} requires a private mount"
+    );
     let share = if sharing.users.is_empty() && sharing.groups.is_empty() {
         None
     } else {
@@ -955,6 +985,7 @@ fn parse_mount_options<'a>(
         servers[0].policy_command = policy;
         for server in &mut servers {
             server.cache_dir = cache_dir.clone();
+            server.lazy_start = lazy;
             server.release_after_discovery = release;
             server.default_idle_timeout(idle);
         }
@@ -975,6 +1006,7 @@ fn parse_mount_options<'a>(
     let mut server = Server::parse(None, first, options, &mut timeout, &mut idle, deprecated)?;
     server.policy_command = policy;
     server.cache_dir = cache_dir;
+    server.lazy_start = lazy;
     server.release_after_discovery = release;
     server.default_idle_timeout(idle);
     Ok((
@@ -1883,8 +1915,7 @@ async fn prepare_server(
     }))
 }
 
-// A server the mount does not wait for: an empty directory, and a supervisor that shows
-// `starting` until its first discovery installs the catalog or fails into the retries.
+// The directory starts empty. Lazy discovery stays cold until a catalog read.
 fn pending_server(cold: Cold, tools: &ToolForm) -> Result<Started> {
     let Cold {
         connector,
@@ -1893,12 +1924,14 @@ fn pending_server(cold: Cold, tools: &ToolForm) -> Result<Started> {
     } = cold;
     let tree = tree::Tree::empty(paths.bytes.clone(), paths.naming())?;
     let revalidation = revalidation_for(&connector, template, tools, None);
-    let supervisor = supervise(
-        Arc::clone(&connector),
-        Err(String::new()),
-        revalidation.clone(),
-    );
-    supervisor.begin_retry();
+    let supervisor = supervise(Arc::clone(&connector), Ok(None), revalidation.clone());
+    let (access, completion) = if connector.server.lazy_start {
+        let (access, completion) = Access::deferred();
+        (access, Some(completion))
+    } else {
+        supervisor.begin_retry();
+        (Access::default(), None)
+    };
     Ok(Started {
         tree,
         name: connector.server.name.clone(),
@@ -1907,7 +1940,8 @@ fn pending_server(cold: Cold, tools: &ToolForm) -> Result<Started> {
             connector,
             paths: paths.for_replay(),
             revalidation,
-            access: Arc::default(),
+            access: Arc::new(access),
+            completion,
             first: AtomicBool::new(true),
         }),
     })
@@ -1974,6 +2008,7 @@ async fn discover_server(
         paths,
         revalidation: revalidation.clone(),
         access: Arc::default(),
+        completion: None,
         first: AtomicBool::new(false),
     });
     Ok(Started {
@@ -2047,6 +2082,7 @@ pub(crate) struct Retry {
     paths: tree::Paths,
     revalidation: Option<Arc<Revalidation>>,
     pub(crate) access: Arc<Access>,
+    completion: Option<watch::Sender<()>>,
     // Set for a server the mount published while its first discovery was still to run, until
     // that discovery begins.
     first: AtomicBool,
@@ -2112,7 +2148,11 @@ async fn rediscover(
             if error.downcast_ref::<StartupCancelled>().is_some() {
                 return Attempt::Cancelled;
             }
-            let detail = redact_endpoint(format!("{error:#}"), &connector.server.uri);
+            let detail = if connector.server.lazy_start {
+                crate::supervisor::NotRunning::failed(connector.failure(&error)).to_string()
+            } else {
+                redact_endpoint(format!("{error:#}"), &connector.server.uri)
+            };
             return discovery_failed(first, server, vfs.upgrade().as_deref(), tools, detail);
         }
     };
@@ -2276,7 +2316,8 @@ impl Sessions {
             if let Some(live) = self.supervisors[server].link() {
                 live.follow();
             }
-            let Some(retry) = retry else { continue };
+            let Some(mut retry) = retry else { continue };
+            let completion = retry.completion.take();
             let supervisor = Arc::clone(&self.supervisors[server]);
             let vfs = Arc::downgrade(vfs);
             let tools = tools.clone();
@@ -2304,6 +2345,7 @@ impl Sessions {
                 access,
                 cancelled,
                 first,
+                completion,
                 attempt,
             );
         }
@@ -2360,6 +2402,8 @@ pub(crate) async fn start_servers(
         "multiple MCP servers require names"
     );
     let progressive = Server::any_progressive_start(&servers);
+    let lazy = servers[0].lazy_start;
+    let named_mount = servers[0].name.is_some();
     ensure!(
         !progressive || (early && servers.len() > 1),
         "{PROGRESSIVE_FLAG} requires macOS startup with recovery"
@@ -2400,7 +2444,7 @@ pub(crate) async fn start_servers(
         let cancelled = cancelled.clone();
         let tools = tools.clone();
         pending.spawn(async move {
-            let prepared = if early {
+            let prepared = if early || lazy {
                 prepare_server(server, token_envs, &tools, paths).await
             } else {
                 start_server(server, token_envs, cancelled, &tools, paths)
@@ -2451,6 +2495,7 @@ pub(crate) async fn start_servers(
             || cold.is_empty()
             || !started.is_empty()
             || progressive
+            || lazy
         {
             break;
         }
@@ -2473,7 +2518,7 @@ pub(crate) async fn start_servers(
         }
         return Err(failure.unwrap());
     }
-    let qualified_only = !cold.is_empty();
+    let qualified_only = !cold.is_empty() && named_mount;
     for (index, server) in cold {
         match pending_server(server, &tools) {
             Ok(server) => started.push((index, server)),

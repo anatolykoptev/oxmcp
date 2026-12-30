@@ -29,9 +29,30 @@ pub(crate) struct Access {
     touched: AtomicBool,
     wake: Notify,
     pub(crate) tools: Notify,
+    completion: Option<watch::Receiver<()>>,
 }
 
 impl Access {
+    pub(crate) fn deferred() -> (Self, watch::Sender<()>) {
+        let (sender, completion) = watch::channel(());
+        (
+            Self {
+                completion: Some(completion),
+                ..Self::default()
+            },
+            sender,
+        )
+    }
+
+    pub(crate) fn request(&self) -> Option<watch::Receiver<()>> {
+        let completion = self.completion.as_ref()?;
+        if completion.has_changed().is_err() {
+            return None;
+        }
+        self.tools.notify_one();
+        Some(completion.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn touched(&self) -> bool {
         self.touched.load(Ordering::Relaxed)
@@ -43,6 +64,13 @@ impl Access {
     }
 
     pub(crate) fn touch(&self) {
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|wait| wait.has_changed().is_ok())
+        {
+            return;
+        }
         if !self.touched.swap(true, Ordering::Relaxed) {
             self.wake.notify_one();
         }
@@ -58,12 +86,23 @@ pub(crate) fn spawn<L: Link>(
     access: Arc<Access>,
     cancelled: watch::Receiver<()>,
     immediate: bool,
+    completion: Option<watch::Sender<()>>,
     attempt: impl FnMut() -> BoxFuture<'static, Attempt> + Send + 'static,
 ) {
     if !immediate {
         supervisor.schedule_retry(SystemTime::now() + FIRST_DELAY);
     }
-    tasks.spawn(async move { run(&supervisor, &access, cancelled, immediate, attempt).await });
+    tasks.spawn(async move {
+        run(
+            &supervisor,
+            &access,
+            cancelled,
+            immediate,
+            completion,
+            attempt,
+        )
+        .await
+    });
 }
 
 async fn run<L: Link>(
@@ -71,8 +110,16 @@ async fn run<L: Link>(
     access: &Access,
     mut cancelled: watch::Receiver<()>,
     mut immediate: bool,
+    mut completion: Option<watch::Sender<()>>,
     mut attempt: impl FnMut() -> BoxFuture<'static, Attempt>,
 ) {
+    if completion.is_some() {
+        tokio::select! {
+            biased;
+            _ = cancelled.changed() => return,
+            () = access.tools.notified() => {}
+        }
+    }
     let mut delay = FIRST_DELAY;
     loop {
         if !immediate {
@@ -91,6 +138,8 @@ async fn run<L: Link>(
             Attempt::Done | Attempt::Cancelled => return,
             Attempt::Failed(detail) => {
                 supervisor.retry_failed(detail);
+                // The first outcome releases every reader, including on shutdown or abort.
+                drop(completion.take());
                 if !std::mem::take(&mut immediate) {
                     delay = (delay * 2).min(LAST_DELAY);
                 }
@@ -149,6 +198,7 @@ mod tests {
             Arc::clone(&access),
             cancelled,
             immediate,
+            None,
             move || {
                 counter.fetch_add(1, Ordering::Relaxed);
                 let outcome = outcomes.next().expect("no scripted outcome left");

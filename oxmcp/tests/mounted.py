@@ -402,9 +402,9 @@ def check_merged_catalog(root):
 
 
 @contextlib.contextmanager
-def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
+def mounted(path, mount_args=(), server_args=(), *, named_servers=(), leading=()):
     path.mkdir()
-    command = [sys.argv[1], "mount"]
+    command = [sys.argv[1], "mount", *leading]
     if named_servers:
         command.append(path)
         for name in named_servers:
@@ -460,8 +460,16 @@ def main():
         ) as root:
             assert os.listdir(root / "resources/wide/fixture") == wide_names
             check(root, call_log, request_log)
-        with mounted(Path(tmp) / "tools-only", server_args=("--tools-only",)) as root:
+        lazy_log = Path(tmp) / "lazy-log"
+        with mounted(
+            Path(tmp) / "tools-only",
+            server_args=("--tools-only", "--request-log", lazy_log),
+            leading=("--lazy-start", "--cache-dir", Path(tmp) / "lazy-cache"),
+        ) as root:
+            assert "cold" in (root / "status").read_text() and not lazy_log.exists()
             assert {p.name for p in root.iterdir()} == {"search", "status", "tools"}
+            assert invoke(root / "tools/lookup", {"foo": 4}) == {"foo": 4}
+            assert lazy_log.read_text().splitlines().count("server/discover") == 1
             assert not (root / "resources").exists() and not (root / "skills").exists()
         with mounted(Path(tmp) / "empty", server_args=("--empty-lists",)) as root:
             assert {p.name for p in root.iterdir()} == {"search", "status"}
