@@ -198,6 +198,8 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 
 ### Live tool lists
 
+Notifications can refresh names while the first call from a saved catalog is still running. On authenticated connections, a refresh must use the same verified credential as the mounted catalog. If the token changes or OxMCP cannot verify that binding, the old names stay in place and `status` advises a remount.
+
 On Linux and macOS the mount updates `tools/` and `search` after the first full check of a cached catalog and when a connected server advertises `tools.listChanged` and sends a notification. OxMCP uses `notifications/tools/list_changed` on earlier protocols and `subscriptions/listen` on 2026-07-28. It checks once when the subscription starts to cover changes during setup. There is no periodic poll. The separate definition check still runs before every call.
 
 New names pass through the mount's filters. Removed names disappear from listings. A short name stays reserved for its original server, so a second server may appear as `server:name`. A failed listing leaves the last complete view in place. Open files keep their snapshot and a call already accepted by the server can finish.

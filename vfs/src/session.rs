@@ -409,10 +409,8 @@ impl Server {
     fn cache(&self, token: &Result<Option<Token>>) -> Option<Cache> {
         let dir = self.cache_dir.clone()?;
         let bearer = self.token_source_count() > 0 || matches!(token, Ok(Some(_)));
-        let url_credential = url::Url::parse(&self.uri)
-            .is_ok_and(|url| has_url_credentials(&url) || url.query().is_some());
         let unbindable = self.uri == "stdio://" || cfg!(not(unix));
-        if token.is_err() || url_credential || (bearer && unbindable) {
+        if token.is_err() || self.url_credential() || (bearer && unbindable) {
             return None;
         }
         let cwd = std::env::current_dir().ok()?;
@@ -442,6 +440,11 @@ impl Server {
         return self.token_file.is_some();
         #[cfg(not(unix))]
         false
+    }
+
+    fn url_credential(&self) -> bool {
+        url::Url::parse(&self.uri)
+            .is_ok_and(|url| has_url_credentials(&url) || url.query().is_some())
     }
 
     fn token_source_count(&self) -> usize {
@@ -1069,7 +1072,7 @@ impl Connector {
 
     // The stored recording, if it was fetched with the credential this server would send now.
     // A credential that cannot be read means no replay.
-    async fn replayable(&self, cache: &Cache) -> Option<mcp::Recording> {
+    async fn replayable(&self, cache: &Cache) -> Option<catalog_cache::Entry> {
         let entry = catalog_cache::load(&cache.dir, &cache.key)?;
         let current = match (&cache.credential, entry.credential) {
             (None, None) => true,
@@ -1085,7 +1088,7 @@ impl Connector {
             },
             _ => false,
         };
-        current.then_some(entry.recording)
+        current.then_some(entry)
     }
 
     async fn digest(&self, key: &catalog_cache::DigestKey) -> Result<catalog_cache::Digest> {
@@ -1126,6 +1129,13 @@ impl Connector {
             .check_bearer_transport(token.is_some())
             .with_context(connecting)?;
         let auth = self.auth(token.as_ref().map(|token| token.as_str()));
+        if let Some(updates) = &self.server.updates
+            && (self.server.url_credential() || (auth.is_some() && ledger.is_none()))
+        {
+            // Never treat an authenticated connection without a ledger as anonymous,
+            // even if a later reconnect happens to carry no token.
+            updates.untracked.store(true, Ordering::Release);
+        }
         mcp::connect(
             &self.server.uri,
             &self.server.command,
@@ -1179,6 +1189,11 @@ enum CatalogState {
 
 pub(crate) struct ToolUpdates {
     mount: Arc<std::sync::OnceLock<Weak<Vfs>>>,
+    // Pin the first published catalog, not the first connection after a cache hit.
+    credential: std::sync::OnceLock<Option<catalog_cache::Digest>>,
+    untracked: AtomicBool,
+    // A full revalidation and a notified listing must publish in fetch order.
+    refresh: tokio::sync::Mutex<()>,
     pub(crate) server: usize,
     pub(crate) paths: tree::Paths,
     pub(crate) form: ToolForm,
@@ -1186,6 +1201,20 @@ pub(crate) struct ToolUpdates {
 }
 
 impl ToolUpdates {
+    fn accepts(&self, ledger: Option<&credential::Ledger>) -> bool {
+        if self.untracked.load(Ordering::Acquire) {
+            return false;
+        }
+        match (
+            self.credential.get(),
+            ledger.map(credential::Ledger::outcome),
+        ) {
+            (Some(None), None) => true,
+            (Some(Some(expected)), Some(credential::Outcome::Bound(actual))) => *expected == actual,
+            _ => false,
+        }
+    }
+
     fn apply<'a>(
         &self,
         entries: impl Iterator<Item = &'a serde_json::Value>,
@@ -1293,12 +1322,16 @@ impl Revalidation {
         let updates = &self.connector.server.updates;
         let fresh = recording.mounted_digest(updates.is_some());
         let mut changed = *self.mounted.lock().unwrap() != Some(fresh);
-        if let Some(credential) = credential {
-            if let Some(updates) = updates {
-                changed |= updates.apply(recording.tools(), stopped)?;
+        let Some(credential) = credential else {
+            return Ok(CatalogState::Changed);
+        };
+        if let Some(updates) = updates {
+            if !updates.accepts(ledger) {
+                return Ok(CatalogState::Changed);
             }
-            self.publish(credential, recording, stopped).await?;
+            changed |= updates.apply(recording.tools(), stopped)?;
         }
+        self.publish(credential, recording, stopped).await?;
         Ok(if changed {
             CatalogState::Changed
         } else {
@@ -1472,7 +1505,11 @@ impl Live {
         let task = tokio::spawn(async move {
             loop {
                 signal.notified().await;
+                let _refresh = updates.refresh.lock().await;
                 let refresh = async {
+                    if !updates.accepts(ledger.as_deref()) {
+                        return Ok(true);
+                    }
                     let source = mcp::Source::live(client.clone())?;
                     let entries = mcp::list(
                         &source,
@@ -1482,13 +1519,9 @@ impl Live {
                         &crate::catalog_budget::CatalogBudget::default(),
                     )
                     .await?;
-                    ensure!(
-                        ledger.as_ref().is_none_or(|ledger| matches!(
-                            ledger.outcome(),
-                            credential::Outcome::Bound(_)
-                        )),
-                        "tool listing did not use one accepted credential"
-                    );
+                    if !updates.accepts(ledger.as_deref()) {
+                        return Ok(true);
+                    }
                     updates.apply(entries.iter(), &stopped)
                 };
                 let outcome = tokio::time::timeout(mcp::TIMEOUT, refresh).await;
@@ -1640,11 +1673,11 @@ impl Link for Live {
     }
 
     fn ready(self: &Arc<Self>, lease: Lease<Self>) {
+        // A change notification can arrive while the first call is still running.
+        self.follow();
         let Some(revalidation) = self.revalidation.clone() else {
-            self.follow();
             return;
         };
-        let live = Arc::downgrade(self);
         let mut background = self.background.lock().unwrap();
         if background.stopped.load(Ordering::Acquire) {
             return;
@@ -1657,6 +1690,10 @@ impl Link for Live {
             if !lease.behind_calls().await {
                 return;
             }
+            let _refresh = match &lease.updates {
+                Some(updates) => Some(updates.refresh.lock().await),
+                None => None,
+            };
             lease.catalog.send_replace(CatalogState::Revalidating);
             let state = match revalidation
                 .run(lease.client(), lease.ledger.as_deref(), &stopped)
@@ -1675,9 +1712,6 @@ impl Link for Live {
                 ));
             }
             lease.catalog.send_replace(state);
-            if let Some(live) = live.upgrade() {
-                live.follow();
-            }
         });
         background.tasks.push(task.abort_handle());
     }
@@ -1790,9 +1824,10 @@ async fn prepare_server(
     });
     let label = connector.label();
     if let (Some(cache), Some(replay)) = (&cache, replay)
-        && let Some(recording) = connector.replayable(cache).await
+        && let Some(entry) = connector.replayable(cache).await
     {
         let replayed = replay.reservation();
+        let recording = entry.recording;
         let mounted = recording.mounted_digest(connector.server.updates.is_some());
         match mcp::catalog(
             connector.server.label(),
@@ -1805,6 +1840,9 @@ async fn prepare_server(
         .await
         {
             Ok(tree) => {
+                if let Some(updates) = &connector.server.updates {
+                    let _ = updates.credential.set(entry.credential);
+                }
                 let revalidation = revalidation_for(&connector, template, tools, Some(mounted));
                 return Ok(Prepared::Ready(Started {
                     tree,
@@ -2144,7 +2182,7 @@ async fn connect_server(
     } = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(StartupCancelled.into()),
-        result = connector.open(ledger) => result,
+        result = connector.open(ledger.clone()) => result,
     }?;
     let source = mcp::Source::live(service.peer().clone())
         .with_context(|| format!("connecting to {label}"))?;
@@ -2169,6 +2207,17 @@ async fn connect_server(
     };
     match tree {
         Ok(tree) => {
+            if let Some(updates) = &server.updates {
+                match ledger.as_deref().map(credential::Ledger::outcome) {
+                    None => {
+                        let _ = updates.credential.set(None);
+                    }
+                    Some(credential::Outcome::Bound(actual)) => {
+                        let _ = updates.credential.set(Some(actual));
+                    }
+                    _ => {}
+                }
+            }
             let connected = mcp::Connected {
                 session: service,
                 guard,
@@ -2329,6 +2378,9 @@ pub(crate) async fn start_servers(
         if live_tools {
             server.updates = Some(Arc::new(ToolUpdates {
                 mount: Arc::clone(&mount),
+                credential: Default::default(),
+                untracked: AtomicBool::new(false),
+                refresh: Default::default(),
                 server: index,
                 paths: paths.for_replay(),
                 form: tools.clone(),

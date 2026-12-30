@@ -179,6 +179,10 @@ fn bounded(s: String) -> String {
     }
 }
 
+fn qualified_alias(label: &str, name: &str) -> String {
+    bounded(format!("{label}:{name}"))
+}
+
 /// Encode a remote name as one Linux path component. Tilde is reserved for driver markers.
 pub(crate) fn component(s: &str) -> String {
     if s.is_empty() {
@@ -1084,7 +1088,7 @@ impl Tree {
                                     self.add_alias(parent, alias, &[ino], &mut pending)?;
                                 }
                             } else {
-                                let name = bounded(format!("{label}:{name}"));
+                                let name = qualified_alias(label, &name);
                                 self.add_alias(parent, name, &[ino], &mut pending)?;
                             }
                         }
@@ -1489,7 +1493,7 @@ impl Tree {
                     next.nodes[(ino - ROOT) as usize].server = server;
                     if let Some(parent) = alias {
                         let alias = if held.contains(&name) {
-                            bounded(format!("{}:{name}", next.labels[server]))
+                            qualified_alias(&next.labels[server], &name)
                         } else {
                             name
                         };
@@ -1631,7 +1635,7 @@ impl Tree {
                         pending.push((owner, ino));
                     }
                     Some(_) => {
-                        let prefixed = bounded(format!("{label}:{name}"));
+                        let prefixed = qualified_alias(label, &name);
                         ensure!(
                             self.nodes[(parent - ROOT) as usize]
                                 .child(&prefixed)
