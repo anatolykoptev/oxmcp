@@ -2122,7 +2122,13 @@ mod tests {
         assert_eq!(call_do_stuff(&vfs).await.bytes, b"{}");
         assert_eq!(handshakes(&log), 1);
         idle_decision(&vfs).await;
-        assert_eq!(status_fields(&vfs).await[1], "cold");
+        let row = status_fields(&vfs).await;
+        if cfg!(target_os = "macos") && row[1] == "ready" {
+            // A framework Python runs inside an application bundle.
+            assert!(row[3].starts_with("idle-blocked: ") && row[3].ends_with(".app"));
+        } else {
+            assert_eq!(row[1], "cold");
+        }
         sessions.shutdown().await.unwrap();
 
         std::fs::remove_file(&log).unwrap();
