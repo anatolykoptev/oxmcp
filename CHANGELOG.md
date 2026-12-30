@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.6.2](https://github.com/anatolykoptev/oxmcp/compare/v0.6.1...v0.6.2) (2026-12-30)
+
+
+### Added
+
+* **linux:** serve selected fields from read-only FUSE tools ([#167](https://github.com/anatolykoptev/oxmcp/issues/167)) ([c16998a](https://github.com/anatolykoptev/oxmcp/commit/c16998aa9afa5001ba0323db59366d47839ff009))
+
 ## [0.6.1](https://github.com/anatolykoptev/oxmcp/compare/v0.6.0...v0.6.1) (2026-12-30)
 
 
