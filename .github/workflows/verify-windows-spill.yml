@@ -1,0 +1,30 @@
+name: Verify Windows spill permissions once
+
+on:
+  push:
+    branches: [verify/oxmcp-windows-spill-54]
+
+permissions:
+  contents: read
+
+jobs:
+  spill-permissions:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+
+      - name: Run the native protocol tests
+        run: cargo test --locked -p oxmcp-ioctl --lib "protocol::tests::"
+
+      - name: Build the spill verification client
+        run: cargo build --locked -p oxmcp-ioctl --example verify_spill_acl
+
+      - name: Test on NTFS with two standard local accounts
+        run: pwsh -NoLogo -NoProfile -File .github/workflows/verify-windows-spill.ps1
