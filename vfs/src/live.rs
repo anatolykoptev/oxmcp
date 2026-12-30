@@ -54,6 +54,23 @@ impl View {
         Ok(self.next(self.tree.aliased(tools)?))
     }
 
+    pub(crate) fn refresh_tools<'a>(
+        &self,
+        update: &crate::session::ToolUpdates,
+        entries: impl Iterator<Item = &'a serde_json::Value>,
+        merged: bool,
+    ) -> Result<(Option<Self>, bool)> {
+        let (tree, changed) = self.tree.refresh_tools(
+            update.server,
+            entries,
+            &update.filter,
+            &update.paths,
+            &update.form,
+            merged,
+        )?;
+        Ok((tree.map(|tree| self.next(tree)), changed))
+    }
+
     fn next(&self, tree: Tree) -> Self {
         Self {
             tree,
@@ -106,6 +123,7 @@ impl View {
                     .map(|(name, child)| (name.as_str(), *child)),
             )
             .enumerate()
+            .filter(|(_, (_, ino))| self.tree.visible(*ino))
             .map(move |(index, (name, ino))| DirEntry {
                 name,
                 ino,

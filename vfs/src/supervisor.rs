@@ -636,7 +636,6 @@ impl<L: Link> Supervisor<L> {
         self.state.lock().unwrap().generation.leases.borrow().held
     }
 
-    #[cfg(test)]
     pub(crate) fn link(&self) -> Option<Arc<L>> {
         self.state.lock().unwrap().link.clone()
     }

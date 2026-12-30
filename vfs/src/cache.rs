@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use rmcp::model::ProtocolVersion;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{Notify, OnceCell, watch};
 
 use crate::mcp::{self, Client};
 use crate::tree::Resource;
@@ -138,6 +138,7 @@ impl State {
 pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
     interests: Arc<OnceLock<watch::Sender<VecDeque<Arc<str>>>>>,
+    pub(crate) tools_changed: Arc<Notify>,
     offer: Option<ProtocolVersion>,
 }
 

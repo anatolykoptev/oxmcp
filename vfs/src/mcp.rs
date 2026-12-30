@@ -102,9 +102,22 @@ impl Recording {
     /// recorded their pages in and however the server cut them into pages: the pagination
     /// cursors are transport, not catalog.
     pub(crate) fn digest(&self) -> RecordingDigest {
+        self.mounted_digest(false)
+    }
+
+    pub(crate) fn tools(&self) -> impl Iterator<Item = &Value> {
+        self.pages
+            .iter()
+            .filter(|page| page.method == "tools/list")
+            .flat_map(|page| &page.answers)
+            .flat_map(|answer| answer["tools"].as_array().into_iter().flatten())
+    }
+
+    pub(crate) fn mounted_digest(&self, live_tools: bool) -> RecordingDigest {
         let mut pages: Vec<_> = self
             .pages
             .iter()
+            .filter(|page| !live_tools || page.method != "tools/list")
             .map(|page| {
                 let entries: Vec<&Value> = page
                     .answers
@@ -270,22 +283,49 @@ impl ClientHandler for Cache {
     async fn on_resource_list_changed(&self, _: NotificationContext<RoleClient>) {
         self.clear();
     }
+
+    async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
+        if watches_tools(&context.peer) {
+            self.tools_changed.notify_one();
+        }
+    }
 }
 
-/// Follow resource changes without walking the catalog or delaying file reads. The returned
-/// handles end the watchers, which otherwise run until the transport closes.
-pub(crate) fn watch_resources(service: &Session) -> Vec<AbortHandle> {
+pub(crate) fn watches_tools(client: &Client) -> bool {
+    client.peer_info().is_some_and(|info| {
+        info.capabilities
+            .tools
+            .as_ref()
+            .is_some_and(|tools| tools.list_changed == Some(true))
+    })
+}
+
+/// Follow resource changes and signal tool-list changes. The session owns the watcher handles.
+pub(crate) fn watch_changes(service: &Session, live_tools: bool) -> Vec<AbortHandle> {
     let client = service.peer();
     let Some(info) = client.peer_info() else {
         return Vec::new();
     };
-    let Some(resources) = &info.capabilities.resources else {
-        return Vec::new();
-    };
-    let client = client.clone();
+    let modern = info.protocol_version == ProtocolVersion::V_2026_07_28;
     let cache = service.service().clone();
     let mut watchers = Vec::new();
-    if info.protocol_version == ProtocolVersion::V_2026_07_28 {
+    if live_tools && modern && watches_tools(client) {
+        let client = client.clone();
+        let cache = cache.clone();
+        watchers.push(
+            tokio::spawn(async move {
+                if watch_tools(client, cache).await.is_err() {
+                    report(format_args!("tool-list subscription failed"));
+                }
+            })
+            .abort_handle(),
+        );
+    }
+    let Some(resources) = &info.capabilities.resources else {
+        return watchers;
+    };
+    let client = client.clone();
+    if modern {
         if resources.list_changed == Some(true) {
             let (keepalive, stop) = oneshot::channel();
             let client = client.clone();
@@ -307,6 +347,35 @@ pub(crate) fn watch_resources(service: &Session) -> Vec<AbortHandle> {
         watchers.push(tokio::spawn(watch_legacy(client, cache, reads)).abort_handle());
     }
     watchers
+}
+
+async fn watch_tools(client: Client, cache: Cache) -> Result<()> {
+    let mut filter = SubscriptionFilter::new();
+    filter.tools_list_changed = Some(true);
+    while !client.is_transport_closed() {
+        let mut subscription = timeout(WATCH_TIMEOUT, client.listen(filter.clone())).await??;
+        if subscription.acknowledged().tools_list_changed != Some(true) {
+            timeout(WATCH_TIMEOUT, subscription.cancel()).await??;
+            return Ok(());
+        }
+        // Reconcile changes between initial discovery and subscription acknowledgment.
+        cache.tools_changed.notify_one();
+        loop {
+            match subscription.next().await {
+                Ok(Some(ServerNotification::ToolListChangedNotification(_))) => {
+                    cache.tools_changed.notify_one();
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    report(format_args!("tool-list subscription interrupted"));
+                    break;
+                }
+            }
+        }
+        sleep(cache::TTL).await;
+    }
+    Ok(())
 }
 
 async fn recent_reads(client: &Client, reads: &mut ReadInterests) -> Option<VecDeque<Arc<str>>> {

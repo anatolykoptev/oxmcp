@@ -654,8 +654,10 @@ impl Vfs {
             Err(error) => return Err(Refusal::Graft(live, error)),
         };
         self.supervisors[server]
-            .adopt(live)
+            .adopt(Arc::clone(&live))
             .map_err(Refusal::ShuttingDown)?;
+        // A rejected discovery must not bind a later retry to its credential.
+        live.pin_installed_catalog();
         let next = settled(&mut publication.pending, server, &next, tools).unwrap_or(next);
         self.catalog.send_replace(Arc::new(next));
         Ok(())
@@ -874,7 +876,8 @@ impl Vfs {
             })
             .transpose()?;
         let fh = self.next.fetch_add(1, Ordering::Relaxed);
-        let immutable = metadata.is_none();
+        // Search is a snapshot for this open, but the next open can see a new catalog.
+        let immutable = matches!(&node.entry.kind, Kind::Tool(_));
         let mut handles = self.handles.lock().unwrap();
         let modified = if let Some((mime, digest, fetched)) = metadata {
             handles.observe(
@@ -1529,7 +1532,7 @@ mod tests {
     }
 
     // A stdio fixture that exits 1 the first time it starts and serves the second time.
-    fn refusing_once(marker: &std::path::Path) -> Vec<std::ffi::OsString> {
+    pub(super) fn refusing_once(marker: &std::path::Path) -> Vec<std::ffi::OsString> {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
         let script =
@@ -3066,6 +3069,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_notifications_publish_names_without_rebinding_existing_commands() {
+        for (legacy, warm) in [(true, false), (false, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let changed = dir.path().join("changed");
+            let mut args = fixture_args(&["--deny-tool", "blocked"]);
+            args.extend([
+                "--watch-tools".into(),
+                "--tool-change".into(),
+                changed.clone().into(),
+                "--changed-description".into(),
+                changed.clone().into(),
+                "--hold-tool".into(),
+                dir.path().into(),
+            ]);
+            if legacy {
+                args.push("--legacy".into());
+            }
+            if warm {
+                args.splice(
+                    0..0,
+                    ["--cache-dir".into(), dir.path().join("cache").into()],
+                );
+                let (_, seed) = mount(&args).await;
+                seed.shutdown().await.unwrap();
+            }
+            let (vfs, sessions) = mount(&args).await;
+            if warm {
+                assert_eq!(status_fields(&vfs).await[1], "cold");
+            } else if !legacy {
+                appeared(&changed.with_extension("subscribed")).await;
+            }
+            let mut changes = vfs.watch_view();
+            let old = vfs.view();
+            let tools = vfs.lookup(&old, ROOT, OsStr::new("tools")).unwrap().ino;
+            let search = vfs.lookup(&old, ROOT, OsStr::new("search")).unwrap().ino;
+            let before = vfs.open(&old, search).await.unwrap();
+            assert!(!before.immutable);
+            let running = tokio::spawn({
+                let vfs = Arc::clone(&vfs);
+                async move { call_do_stuff(&vfs).await }
+            });
+            appeared(&dir.path().join("started")).await;
+            let refresh = tokio::time::timeout(
+                Duration::from_secs(8),
+                next_view(&vfs, &mut changes, old.number() + 1),
+            )
+            .await;
+            if refresh.is_err() {
+                std::fs::write(dir.path().join("release"), b"").unwrap();
+            }
+            let current = refresh.expect("tool notification must not wait for the held call");
+            assert!(listing(&old, tools).contains(&"do_stuff".to_owned()));
+            let names = listing(&current, tools);
+            assert!(names.contains(&"new_tool".to_owned()));
+            for name in ["do_stuff", "blocked"] {
+                assert!(!names.iter().any(|visible| visible == name));
+                assert!(matches!(
+                    vfs.lookup(&current, tools, OsStr::new(name)),
+                    Err(FsError::NotFound)
+                ));
+            }
+            let snapshot = vfs.read(&current, search, before.fh, 0, u32::MAX).unwrap();
+            assert!(String::from_utf8_lossy(snapshot.as_ref()).contains("do_stuff"));
+            let index = String::from_utf8(read_all(&vfs, search).await).unwrap();
+            assert!(index.contains("new_tool") && !index.contains("do_stuff"));
+            std::fs::write(dir.path().join("release"), b"").unwrap();
+            assert_eq!(running.await.unwrap().bytes, b"{}");
+            let lookup = vfs
+                .lookup(&current, tools, OsStr::new("lookup"))
+                .unwrap()
+                .ino;
+            assert!(
+                error_message(&call(&vfs, &current, lookup).await)
+                    .contains("tool definition changed")
+            );
+            let new = vfs
+                .lookup(&current, tools, OsStr::new("new_tool"))
+                .unwrap()
+                .ino;
+            assert_eq!(call(&vfs, &current, new).await.bytes, b"{}");
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_cached_call_applies_tool_changes_without_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let extra = format!(
+            " --request-log {} --tool-change {}",
+            log.display(),
+            dir.path().join("change").display()
+        );
+        let args = cached_fixture_args(dir.path(), &dir.path().join("fail"), &extra);
+        populate(&args, &log).await;
+        let (vfs, sessions) = mount(&args).await;
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert_eq!(call_do_stuff(&vfs).await.bytes, b"{}");
+        revalidated(&vfs).await;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let names = listing(&view, tools);
+        assert!(names.contains(&"new_tool".to_owned()), "{names:?}");
+        assert!(!names.contains(&"do_stuff".to_owned()));
+        assert_eq!(status_fields(&vfs).await[3], "");
+        assert!(!logged(&log).iter().any(|m| m == "subscriptions/listen"));
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn the_first_start_revalidates_the_cached_catalog_and_reports_a_change() {
         let dir = tempfile::tempdir().unwrap();
         let (marker, log) = (dir.path().join("fail"), dir.path().join("log"));
@@ -3831,6 +3944,103 @@ mod tests {
         }
     }
 
+    // Only tool names change. Neither an entirely new credential nor a mixed session may
+    // replace names from the original mount, even when both tokens are accepted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_refresh_stays_with_the_mounted_credential() {
+        for when in ["before", "during", "unchanged"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(name);
+            let (required, token, change) = (path("required"), path("token"), path("change"));
+            write_token(&required, "synthetic-one synthetic-two");
+            write_token(&token, "synthetic-one");
+            let next = path("next");
+            let mut flags = vec![OsStr::new("--tool-change"), change.as_os_str()];
+            if when == "during" {
+                write_token(&next, "synthetic-two");
+                flags.extend([
+                    OsStr::new("--swap-after"),
+                    OsStr::new("tools/call"),
+                    next.as_os_str(),
+                    token.as_os_str(),
+                ]);
+            }
+            let (_server, uri) = http_fixture(Some(&required), &flags).await;
+            let cache = path("cache");
+            let args = http_cached_args(&cache, &token, &uri);
+            assert!(mounted_tools(&args).await);
+            let key = cache_key(&uri, &args);
+            let initial = cache_file(&cache, &key);
+            let (vfs, sessions) = mount(&args).await;
+            assert_eq!(status_fields(&vfs).await[1], "cold");
+            let old = vfs.view();
+            let tools = vfs.lookup(&old, ROOT, OsStr::new("tools")).unwrap().ino;
+            let lookup = vfs.lookup(&old, tools, OsStr::new("lookup")).unwrap().ino;
+            std::fs::write(&change, b"").unwrap();
+            if when == "before" {
+                write_token(&token, "synthetic-two");
+            }
+            assert_ne!(call(&vfs, &old, lookup).await.status, ToolStatus::Error);
+            revalidated(&vfs).await;
+            let names = listing(&vfs.view(), tools);
+            let detail = status_fields(&vfs).await.remove(3);
+            sessions.shutdown().await.unwrap();
+            if when == "unchanged" {
+                assert!(names.contains(&"new_tool".to_owned()));
+                assert_eq!(detail, "");
+            } else {
+                assert!(names.contains(&"do_stuff".to_owned()), "{when}: {names:?}");
+                assert!(!names.contains(&"new_tool".to_owned()));
+                assert_eq!(detail, "catalog changed: remount to apply", "{when}");
+                assert_eq!(cache_file(&cache, &key), initial);
+            }
+        }
+    }
+
+    // Signal the same watcher a protocol event wakes. A token can change during the
+    // listing itself, and without a cache key there is no proof of identity at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notified_tools_require_a_verified_mount_identity() {
+        for cache_enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let required = dir.path().join("required");
+            let token = dir.path().join("token");
+            let change = dir.path().join("change");
+            write_token(&required, "synthetic-one synthetic-two");
+            write_token(&token, "synthetic-one");
+            let (_server, uri) = http_fixture(
+                Some(&required),
+                &[
+                    OsStr::new("--watch-tools"),
+                    OsStr::new("--tool-change"),
+                    change.as_os_str(),
+                ],
+            )
+            .await;
+            let mut args = http_cached_args(&dir.path().join("cache"), &token, &uri);
+            if !cache_enabled {
+                args.drain(..2);
+            }
+            let (vfs, sessions) = mount(&args).await;
+            let old = vfs.view();
+            let tools = vfs.lookup(&old, ROOT, OsStr::new("tools")).unwrap().ino;
+            std::fs::write(&change, b"").unwrap();
+            write_token(&token, "synthetic-two");
+            live(&vfs).cache().tools_changed.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), live(&vfs).revalidated())
+                .await
+                .expect("a rejected update leaves a remount notice");
+            assert_eq!(listing(&vfs.view(), tools), listing(&old, tools));
+            assert_eq!(
+                status_fields(&vfs).await[3],
+                "catalog changed: remount to apply"
+            );
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
     // The token file changes after the first call, so the revalidation's requests do not all
     // carry the token the session began with. The changed catalog it fetched is not filed.
     // Mutation: ignore the ledger in `Revalidation::run` -> the file is replaced.
@@ -3978,7 +4188,7 @@ mod tests {
     }
 
     /// A mount that holds only the catalog `view`, with no server behind it.
-    fn vfs_over(view: View) -> Vfs {
+    pub(super) fn vfs_over(view: View) -> Vfs {
         Vfs {
             catalog: watch::channel(Arc::new(view)).0,
             publishing: Mutex::default(),
