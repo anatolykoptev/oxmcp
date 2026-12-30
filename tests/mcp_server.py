@@ -221,6 +221,8 @@ def dispatch(method, params):
         assert params["uri"] == "skill://live/refs"
         return {**CACHE, "resources": [resource("skill://live/refs/today", mimeType="text/plain")]}
     if method == "tools/list":
+        if "--empty-tools-while" in sys.argv and Path(flag_value("--empty-tools-while")).exists():
+            return {**CACHE, "tools": []}
         if "--fail-tools-page-2" in sys.argv and params.get("cursor"):
             raise KeyError("tools page 2")
         names = (
@@ -558,6 +560,7 @@ def serve_stdio():
     reply_lock = threading.Lock()
     gate = Path(sys.argv[sys.argv.index("--hold-tool") + 1]) if "--hold-tool" in sys.argv else None
     list_gate = Path(flag_value("--hold-list")) if "--hold-list" in sys.argv else None
+    page_gate = Path(flag_value("--hold-next-page")) if "--hold-next-page" in sys.argv else None
     request_log = (
         Path(sys.argv[sys.argv.index("--request-log") + 1]) if "--request-log" in sys.argv else None
     )
@@ -684,7 +687,10 @@ def serve_stdio():
                     "method": "notifications/tools/list_changed",
                     "params": {"_meta": tool_subscription} if tool_subscription else {},
                 })
-        if list_gate and method == "tools/list":
+        if page_gate and method == "tools/list" and params.get("cursor") and (page_gate / "armed").exists():
+            threading.Thread(target=send_held, args=(reply, page_gate), daemon=True).start()
+            page_gate = None
+        elif list_gate and method == "tools/list":
             send_held(reply, list_gate)
         elif gate and method == "tools/call" and params["name"] == "do_stuff":
             threading.Thread(target=send_held, args=(reply, gate), daemon=True).start()

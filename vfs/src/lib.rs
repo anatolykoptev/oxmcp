@@ -707,6 +707,16 @@ impl Vfs {
         self.lazy
     }
 
+    fn refresh_tools(&self, root: u64) {
+        for (&server, supervisor) in self.roots.iter().zip(&self.supervisors) {
+            if (root == ROOT || server == root)
+                && let Some(live) = supervisor.link()
+            {
+                live.refresh_if_due();
+            }
+        }
+    }
+
     /// Request a missing catalog before a lookup or directory read. Waiters share one
     /// discovery per server. A caller that already holds a snapshot must refresh it
     /// after the wait, even when another reader finished discovery before this lookup.
@@ -716,6 +726,21 @@ impl Vfs {
         name: Option<&[u8]>,
         snapshot: Option<&View>,
     ) -> Option<impl Future<Output = ()> + use<>> {
+        match name {
+            Some(b"tools") => self.refresh_tools(parent),
+            None if parent != ROOT || self.roots.contains(&ROOT) => {
+                let view = self.view();
+                if let Ok(dir) = view.node(parent)
+                    && let Ok(owner) = view.node(dir.parent)
+                    && owner.child("tools") == Some(parent)
+                {
+                    self.refresh_tools(dir.parent);
+                } else {
+                    self.refresh_tools(parent);
+                }
+            }
+            _ => {}
+        }
         if !self.lazy {
             return None;
         }
@@ -840,7 +865,11 @@ impl Vfs {
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, view.modified()),
             Kind::Tool(tool) => (0o500, tool.executable.image.len() as u64, self.mounted),
-            Kind::Search(executable) => (0o500, executable.image.len() as u64, view.modified()),
+            Kind::Search(executable) => {
+                // An NFS client can validate a cached script with GETATTR alone.
+                self.refresh_tools(ROOT);
+                (0o500, executable.image.len() as u64, view.modified())
+            }
             Kind::Resource(_) | Kind::Status => {
                 let handles = self.handles.lock().unwrap();
                 let (size, modified) = fh
@@ -893,7 +922,10 @@ impl Vfs {
         let (bytes, metadata) = match &node.entry.kind {
             Kind::Directory => unreachable!(),
             Kind::Tool(tool) => (tool.executable.image.clone(), None),
-            Kind::Search(executable) => (executable.image.clone(), None),
+            Kind::Search(executable) => {
+                self.refresh_tools(ROOT);
+                (executable.image.clone(), None)
+            }
             Kind::Status => {
                 let bytes = self.status_bytes();
                 let digest = Sha256::digest(&bytes).into();
@@ -3304,6 +3336,158 @@ mod tests {
             assert_eq!(call(&vfs, &current, new).await.bytes, b"{}");
             sessions.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_silent_tool_change_reuses_the_callers_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let change = dir.path().join("change");
+        let mut args = fixture_args(&["--deny-tool", "blocked"]);
+        args.extend([
+            "--request-log".into(),
+            log.clone().into(),
+            "--tool-change".into(),
+            change.clone().into(),
+        ]);
+        let (vfs, sessions) = mount(&args).await;
+        let old = vfs.view();
+        let tools = vfs.lookup(&old, ROOT, OsStr::new("tools")).unwrap().ino;
+        let search = vfs.lookup(&old, ROOT, OsStr::new("search")).unwrap().ino;
+        let lookup = vfs.lookup(&old, tools, OsStr::new("lookup")).unwrap().ino;
+        let lists = || logged(&log).iter().filter(|m| *m == "tools/list").count();
+        let initial = lists();
+        std::fs::write(&change, b"").unwrap();
+        assert_eq!(call(&vfs, &old, lookup).await.bytes, b"{}");
+        let current = vfs.view();
+        let names = listing(&current, tools);
+        assert!(names.iter().any(|name| name == "new_tool"), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|name| name == "do_stuff" || name == "blocked")
+        );
+        assert!(listing(&old, tools).iter().any(|name| name == "do_stuff"));
+        let index = String::from_utf8(read_all(&vfs, search).await).unwrap();
+        assert!(index.contains("new_tool") && !index.contains("do_stuff"));
+        assert_eq!(lists() - initial, 2, "one listing with two pages");
+        assert_eq!(call(&vfs, &current, lookup).await.bytes, b"{}");
+        assert_eq!(vfs.view().number(), current.number());
+        assert_eq!(lists() - initial, 4);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_tool_page_cannot_replace_a_newer_unchanged_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let change = dir.path().join("change");
+        let mut args = fixture_args(&[]);
+        args.extend([
+            "--tool-change".into(),
+            change.clone().into(),
+            "--hold-next-page".into(),
+            dir.path().into(),
+        ]);
+        let (vfs, sessions) = mount(&args).await;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let lookup = vfs.lookup(&view, tools, OsStr::new("lookup")).unwrap().ino;
+        std::fs::write(&change, b"").unwrap();
+        std::fs::write(dir.path().join("armed"), b"").unwrap();
+        let first = tokio::spawn({
+            let vfs = Arc::clone(&vfs);
+            async move { call(&vfs, &vfs.view(), lookup).await }
+        });
+        appeared(&dir.path().join("started")).await;
+        std::fs::remove_file(&change).unwrap();
+        let second = call(&vfs, &view, lookup).await;
+        std::fs::write(dir.path().join("release"), b"").unwrap();
+        assert_eq!(second.bytes, b"{}");
+        assert_eq!(first.await.unwrap().bytes, b"{}");
+        assert_eq!(vfs.view().number(), view.number());
+        assert_eq!(listing(&vfs.view(), tools), listing(&view, tools));
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browsing_a_silent_empty_catalog_finds_the_first_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        let mut args = fixture_args(&[]);
+        args.extend([
+            "--request-log".into(),
+            log.clone().into(),
+            "--empty-tools-while".into(),
+            empty.clone().into(),
+        ]);
+        let (vfs, sessions) = mount(&args).await;
+        let old = vfs.view();
+        let search = vfs.lookup(&old, ROOT, OsStr::new("search")).unwrap().ino;
+        assert!(vfs.lookup(&old, ROOT, OsStr::new("tools")).is_err());
+        let mut changes = vfs.watch_view();
+        let lists = || logged(&log).iter().filter(|m| *m == "tools/list").count();
+        assert_eq!(lists(), 1);
+        std::fs::remove_file(&empty).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(cache::TTL).await;
+        tokio::time::resume();
+        assert!(vfs.request_catalog(ROOT, Some(b"status"), None).is_none());
+        assert_eq!(lists(), 1);
+        for _ in 0..16 {
+            assert!(vfs.request_catalog(ROOT, Some(b"tools"), None).is_none());
+        }
+        let current = tokio::time::timeout(
+            Duration::from_secs(3),
+            next_view(&vfs, &mut changes, old.number() + 1),
+        )
+        .await
+        .expect("browsing must discover tools without a call or notification");
+        let tools = vfs.lookup(&current, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert!(listing(&current, tools).iter().any(|name| name == "lookup"));
+        let index = String::from_utf8(read_all(&vfs, search).await).unwrap();
+        assert!(index.contains("lookup"));
+        assert_eq!(lists(), 3, "one two-page refresh across all readers");
+
+        std::fs::write(&empty, b"").unwrap();
+        tokio::time::pause();
+        tokio::time::advance(cache::TTL).await;
+        tokio::time::resume();
+        let old_index = read_all(&vfs, search).await;
+        assert_eq!(
+            old_index,
+            index.as_bytes(),
+            "open reads keep their snapshot"
+        );
+        let cleared = tokio::time::timeout(
+            Duration::from_secs(3),
+            next_view(&vfs, &mut changes, current.number() + 1),
+        )
+        .await
+        .expect("opening search must also refresh a silent catalog");
+        assert_eq!(listing(&cleared, tools), [".", ".."]);
+        assert!(
+            !String::from_utf8(read_all(&vfs, search).await)
+                .unwrap()
+                .contains("lookup")
+        );
+        assert_eq!(lists(), 4, "a complete empty listing removes old names");
+
+        std::fs::remove_file(&empty).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(cache::TTL).await;
+        tokio::time::resume();
+        vfs.attr(&cleared, search, None).unwrap();
+        let restored = tokio::time::timeout(
+            Duration::from_secs(3),
+            next_view(&vfs, &mut changes, cleared.number() + 1),
+        )
+        .await
+        .expect("a cached search script may only request attributes");
+        assert!(listing(&restored, tools).iter().any(|name| name == "lookup"));
+        assert_eq!(lists(), 6);
+        sessions.shutdown().await.unwrap();
     }
 
     #[tokio::test]
