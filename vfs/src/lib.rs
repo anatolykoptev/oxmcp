@@ -3393,19 +3393,26 @@ mod tests {
         let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
         let lookup = vfs.lookup(&view, tools, OsStr::new("lookup")).unwrap().ino;
         std::fs::write(&change, b"").unwrap();
+        assert_eq!(call(&vfs, &view, lookup).await.bytes, b"{}");
+        let updated = vfs.view();
+        let names = listing(&updated, tools);
+        assert!(names.iter().any(|name| name == "new_tool"));
+
+        // Hold the last page of a withdrawal until a newer check confirms the published list.
+        std::fs::remove_file(&change).unwrap();
         std::fs::write(dir.path().join("armed"), b"").unwrap();
         let first = tokio::spawn({
             let vfs = Arc::clone(&vfs);
             async move { call(&vfs, &vfs.view(), lookup).await }
         });
         appeared(&dir.path().join("started")).await;
-        std::fs::remove_file(&change).unwrap();
-        let second = call(&vfs, &view, lookup).await;
+        std::fs::write(&change, b"").unwrap();
+        let second = call(&vfs, &updated, lookup).await;
         std::fs::write(dir.path().join("release"), b"").unwrap();
         assert_eq!(second.bytes, b"{}");
         assert_eq!(first.await.unwrap().bytes, b"{}");
-        assert_eq!(vfs.view().number(), view.number());
-        assert_eq!(listing(&vfs.view(), tools), listing(&view, tools));
+        assert_eq!(vfs.view().number(), updated.number());
+        assert_eq!(listing(&vfs.view(), tools), names);
         sessions.shutdown().await.unwrap();
     }
 
