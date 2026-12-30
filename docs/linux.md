@@ -129,6 +129,8 @@ Choose one to eight distinct mounted filenames. Put each `--select NAME POINTER`
 
 Use a FUSE mount created by the updated binary with `--read-only-tools` set on each selected server. Restart older mounts to load the tool metadata. Linux needs `/proc/self/fd` to open a fresh handle to the same tool for each call. To unmount the example, run `fusermount3 -u /tmp/oxmcp-reads` after stopping the client.
 
+For [persistent client setup](macos.md#register-a-persistent-read-in-a-project), use a trusted `oxmcp` on PATH or give its absolute path with `--oxmcp`. Even a preview starts the chosen binary to check the tool list. It calls no tools.
+
 ## Serve a virtio-fs share
 
 Install the `oxmcp-tool` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.

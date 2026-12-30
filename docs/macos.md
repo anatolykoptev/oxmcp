@@ -334,6 +334,8 @@ scripts/oxmcp-files codex --mount /absolute/mount --persistent --read docs/looku
 Append `--apply` to write the project instructions and the client entry in
 `.mcp.json` or `.codex/config.toml`. Use Python 3.11+ for Codex. The setup
 resolves `oxmcp` on PATH or accepts an absolute executable via `--oxmcp`.
+Choose a trusted binary. Even a preview starts it to list the requested
+tools. Setup stops before writing if the bridge cannot list them.
 Review local paths before sharing project files. Keep the mount running,
 reopen the project and follow the client's normal trust and approval prompts.
 Use a mount with `--read-only-tools`. The bridge rechecks the mounted metadata
