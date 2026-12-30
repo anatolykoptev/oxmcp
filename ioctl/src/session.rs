@@ -1,11 +1,11 @@
 // Modified in OxMCP.
 use std::io::{BufRead, Write};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use oxmcp_vfs::MAX_TOOL_INPUT;
 use serde_json::{Map, Value};
 
-use crate::protocol::{RUN_TEXT, Request, Saved, Search, read_request, write_result_searching};
+use crate::protocol::{RUN_TEXT, Request, Saved, Search, read_request, render_with_spill};
 
 // The session accepts untrusted JSON lines. MCP requests already came from an object.
 fn render_with_search<Call>(
@@ -25,36 +25,6 @@ where
 }
 
 // The saved files stay the caller's until the rendered text has been delivered.
-pub(crate) fn render_result(
-    bytes: &[u8],
-    status: i32,
-    search: Option<Search>,
-) -> Result<(Vec<u8>, Saved)> {
-    render_with_spill(bytes, status, search, true)
-}
-
-// Without `spill`, a large result stays inline and no file is written.
-fn render_with_spill(
-    bytes: &[u8],
-    status: i32,
-    search: Option<Search>,
-    spill: bool,
-) -> Result<(Vec<u8>, Saved)> {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let (delivered, saved) =
-        write_result_searching(bytes, false, spill, status, search, &mut out, &mut err)?;
-    if !delivered {
-        let message = String::from_utf8_lossy(&err);
-        bail!("{}", message.strip_suffix('\n').unwrap_or(&message));
-    }
-    if status == RUN_TEXT {
-        return Ok((out, saved));
-    }
-    out.truncate(out.strip_suffix(b"\n").map_or(out.len(), <[u8]>::len));
-    Ok((out, saved))
-}
-
 fn answer<Call>(call: &mut Call, request: &[u8], spill: bool) -> Result<(Vec<u8>, Saved)>
 where
     Call: FnMut(&[u8]) -> Result<(Vec<u8>, i32)>,
@@ -116,6 +86,8 @@ where
 #[cfg(test)]
 mod tests {
     use std::io::{self, Cursor};
+
+    use anyhow::bail;
 
     use super::*;
     use crate::protocol::{SPILL_BYTES, check_delivery, check_discard};

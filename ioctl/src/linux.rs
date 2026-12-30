@@ -5,10 +5,12 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use nix::sys::statfs::{FUSE_SUPER_MAGIC, fstatfs};
 use oxmcp_vfs::{FsError, Vfs, View};
 
 use crate::protocol::*;
@@ -189,27 +191,58 @@ fn ioctl(file: &File, cmd: u32, frame: Option<&mut [u8; FRAME]>) -> io::Result<i
     Ok(result)
 }
 
-/// Send one JSON object over the script's own fd and read the complete result and status.
-fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
-    let file = File::open(path).context("opening mounted tool")?;
+pub(super) struct MountedTool {
+    pub(super) tool: File,
+}
+
+impl MountedTool {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        let tool = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .context("opening mounted tool")?;
+        ensure!(
+            tool.metadata()?.is_file() && fstatfs(&tool)?.filesystem_type() == FUSE_SUPER_MAGIC,
+            "expected a mounted FUSE tool"
+        );
+        Ok(Self { tool })
+    }
+
+    pub(super) fn invoke(&mut self, input: &[u8]) -> Result<(Vec<u8>, i32)> {
+        // FUSE accepts one call per open description. dup would share it, and opening
+        // the original path again could pick up a different tool after discovery.
+        let file = File::open(format!("/proc/self/fd/{}", self.tool.as_raw_fd()))
+            .context("reopening mounted tool through /proc/self/fd")?;
+        let (bytes, status) = exchange(&file, input, crate::lookup::BUFFER_LIMIT)?;
+        ensure!(is_final_status(status), "invalid tool status");
+        Ok((bytes, status))
+    }
+}
+
+fn exchange(file: &File, input: &[u8], limit: usize) -> Result<(Vec<u8>, i32)> {
     for chunk in input.chunks(PAYLOAD) {
-        ioctl(&file, APPEND, Some(&mut frame(chunk))).context("appending ioctl arguments")?;
+        ioctl(file, APPEND, Some(&mut frame(chunk))).context("appending ioctl arguments")?;
     }
     // A daemon without the extended statuses rejects RUN_EXT before it runs anything.
-    let status = match ioctl(&file, RUN_EXT, None) {
-        Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => ioctl(&file, RUN, None),
+    let status = match ioctl(file, RUN_EXT, None) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => ioctl(file, RUN, None),
         result => result,
     }
     .context("invoking mounted tool")?;
     let mut bytes = Vec::new();
     loop {
         let mut buf = [0; FRAME];
-        ioctl(&file, NEXT, Some(&mut buf)).context("reading ioctl result")?;
+        ioctl(file, NEXT, Some(&mut buf)).context("reading ioctl result")?;
         let chunk =
             payload(&buf).map_err(|error| io::Error::from_raw_os_error(protocol_errno(error)))?;
         if chunk.is_empty() {
             break;
         }
+        ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "tool result exceeds {limit} bytes"
+        );
         bytes.extend_from_slice(chunk);
     }
     Ok((bytes, status))
@@ -217,7 +250,9 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
 
 pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
     let (pretty, spill, args) = split_output_flags(args);
-    let (bytes, status) = invoke(file, &oxmcp_vfs::tool_input(args)?)?;
+    let input = oxmcp_vfs::tool_input(args)?;
+    let file = File::open(file).context("opening mounted tool")?;
+    let (bytes, status) = exchange(&file, &input, usize::MAX)?;
     write_result(
         &bytes,
         pretty,

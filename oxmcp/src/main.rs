@@ -16,7 +16,7 @@ mod reparse;
 mod result_search;
 #[cfg(windows)]
 mod security;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
 #[cfg(windows)]
 mod stop_pipe;
@@ -66,15 +66,15 @@ fn main() -> ExitCode {
     {
         return defer::run(rest);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let [command, rest @ ..] = args.as_slice()
         && command == "serve"
     {
         return serve::run(rest);
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     if args.first().is_some_and(|command| command == "serve") {
-        eprintln!("oxmcp serve: supported on macOS");
+        eprintln!("oxmcp serve: supported on macOS and Linux");
         return ExitCode::FAILURE;
     }
     // Debug builds only: lets the startup test prove which variables a child would inherit.

@@ -67,7 +67,7 @@ pub use share::{Caller, ShareUsers, user_name};
 pub use stdio::SHUTDOWN_GRACE;
 pub use tool::{Descriptor, SearchRow, ToolArgs, input as tool_input, parse_tool_args};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use tool::{ScriptTool, parse_script};
 
 pub const ROOT: u64 = tree::ROOT;

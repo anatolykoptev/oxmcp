@@ -245,7 +245,7 @@ Use `oxmcp result-search --bm25 "$file" upstream timeout` to rank passages when 
 
 For repeated literal searches, run `oxmcp result-search --session "$file"` and send one JSON object per line, for example `{"terms":["upstream","timeout"],"limit":5}`. Read one JSON reply per line. Check `ok` before reading `result` or `error`. The first query scans an in-memory snapshot. A subsequent query with a term of at least three bytes after lowercasing builds a trigram index if it fits the memory limits. After 60 seconds without a complete request, the session drops the index and starts the next search with a scan. It keeps the original snapshot until stdin closes. Restart the session to see file changes. Use the one-shot command for files over 32 MiB.
 
-On macOS, [connect Claude Code or Codex](docs/macos.md#claude-code-and-codex) to one mounted tool or [keep one helper process open](docs/macos.md#repeated-calls-to-one-tool) from your own application.
+For repeated reads, Claude Code and Codex can start `oxmcp serve --route` on [Linux](docs/linux.md#return-one-field-to-an-mcp-client) and [macOS](docs/macos.md#select-a-field-for-a-recurring-read). Use `--select` to return one JSON field, such as a count, when the client does not need the other fields. On macOS you can also [connect a single tool](docs/macos.md#claude-code-and-codex) or [keep a helper process open](docs/macos.md#repeated-calls-to-one-tool) from your own application.
 
 </details>
 

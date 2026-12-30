@@ -8,6 +8,7 @@ import errno
 import json
 import os
 import pty
+import select
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,57 @@ def invoke(path, value, *, expected=0):
         assert not result.stdout, result.stdout[:200]
         return json.loads(result.stderr)
     return json.loads(result.stdout)
+
+
+def check_route(root):
+    tools = root / "docs/tools"
+    setup = Path(__file__).resolve().parents[2] / "scripts/oxmcp-files"
+    preview = subprocess.check_output(
+        [
+            sys.executable, setup, "claude", "--mount", root, "--persistent",
+            "--read", "docs/lookup", "--oxmcp", sys.argv[1],
+        ],
+        cwd=root.parent, text=True, timeout=10,
+    )
+    assert f"oxmcp-docs-lookup: {sys.argv[1]} serve --route {tools / 'lookup'}" in preview, preview
+    link = root.parent / "lookup"
+    link.symlink_to(tools / "lookup")
+    command = [sys.argv[1], "serve", "--route", "--select", "lookup", "/foo", link]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def request(seq, method, params):
+            message = {"jsonrpc": "2.0", "id": seq, "method": method, "params": params}
+            print(json.dumps(message), file=proc.stdin, flush=True)
+            assert select.select([proc.stdout], [], [], 10)[0], "route did not answer"
+            line = proc.stdout.readline()
+            assert line, "route closed before replying"
+            reply = json.loads(line)
+            assert reply["id"] == seq
+            return reply["result"]
+
+        try:
+            (tool,) = request(1, "tools/list", {})["tools"]
+            assert tool["name"] == "lookup"
+            assert tool["description"] == "Returns only /foo. Return the arguments"
+            assert tool["inputSchema"] == json.loads(os.getxattr(link, "user.mcp.input_schema"))
+            assert tool["annotations"] == {"readOnlyHint": True}
+            link.unlink()
+            link.symlink_to(tools / "fail")
+            for seq, count in enumerate((17, 0), 2):
+                args = {"foo": count, "value": "x" * 5000}
+                result = request(seq, "tools/call", {"name": "lookup", "arguments": args})
+                assert result == {
+                    "content": [{"type": "text", "text": str(count)}],
+                    "structuredContent": {"value": count},
+                    "isError": False,
+                }, result
+            missing = request(4, "tools/call", {"name": "lookup", "arguments": {}})
+            assert missing["isError"] is True
+            assert missing["content"] == [{"type": "text", "text": "selected JSON field is missing"}]
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def run_search(root, *args, env=None):
@@ -417,6 +469,7 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=(), leading=()
                     "--server",
                     name,
                     "stdio://",
+                    *mount_args,
                     "--resource",
                     f"foo://a/{name}_only",
                     "--command",
@@ -464,6 +517,13 @@ def main():
         ) as root:
             assert os.listdir(root / "resources/wide/fixture") == wide_names
             check(root, call_log, request_log)
+            refused = subprocess.run(
+                [sys.argv[1], "serve", "--route", root / "tools/lookup"],
+                input="", text=True, capture_output=True, timeout=10,
+            )
+            assert refused.returncode != 0 and "not declared read-only" in refused.stderr, refused
+        with mounted(Path(tmp) / "read only", ("--read-only-tools",), named_servers=("docs",)) as root:
+            check_route(root)
         lazy_log = Path(tmp) / "lazy-log"
         discovery = Path(tmp) / "discovery"
         discovery.mkdir()

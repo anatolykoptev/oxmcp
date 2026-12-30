@@ -252,8 +252,8 @@ def _key(server: str, tool: str) -> str:
 
 def persistent(root: Path, reads: list[str], oxmcp: str | None, route: bool):
     """Return the routing text, the oxmcp binary and the (key, tool, command path) bridges."""
-    if sys.platform != "darwin":
-        raise ValueError("--persistent requires macOS")
+    if sys.platform not in ("darwin", "linux"):
+        raise ValueError("--persistent requires macOS or Linux")
     if not reads:
         raise ValueError("--persistent requires at least one --read")
     _mount(root)

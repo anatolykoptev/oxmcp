@@ -7,8 +7,7 @@ use anyhow::{Context, Result};
 use oxmcp_vfs::MAX_TOOL_INPUT;
 use serde_json::{Map, Value, json};
 
-use crate::protocol::{Request, Saved, Search, read_request};
-use crate::session::render_result;
+use crate::protocol::{Request, Saved, Search, read_request, render_with_spill};
 
 // The arguments are limited to MAX_TOOL_INPUT; the rest is the JSON-RPC envelope.
 const LINE_LIMIT: usize = MAX_TOOL_INPUT + 64 * 1024;
@@ -142,6 +141,7 @@ fn tool_entry(name: &str, listing: &Listing) -> Value {
     tool
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn tool_list(name: &str, listing: &Listing) -> Value {
     json!({"tools": [tool_entry(name, listing)]})
 }
@@ -266,13 +266,13 @@ fn render(result: Result<(Vec<u8>, i32)>, query: Option<Search>, select: Option<
                 .pointer_mut(pointer)
                 .context("selected JSON field is missing")?;
             let selected = serde_json::to_vec(field)?;
-            let (text, saved) = render_result(&selected, crate::RUN_SUCCEEDED, None)?;
+            let (text, saved) = render_with_spill(&selected, crate::RUN_SUCCEEDED, None, true)?;
             let structured = saved
                 .is_empty()
                 .then(|| Value::Object(Map::from_iter([("value".into(), field.take())])));
             return Ok((text, saved, structured));
         }
-        let (text, saved) = render_result(&bytes, status, query)?;
+        let (text, saved) = render_with_spill(&bytes, status, query, true)?;
         Ok((text, saved, None))
     });
     match output {
@@ -304,6 +304,7 @@ pub struct Group<T> {
 }
 
 impl<T: Send> Group<T> {
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn new(name: &str, members: BTreeMap<String, (Listing, T)>) -> Result<Self> {
         let mut properties = Map::new();
         let mut search = false;
@@ -366,6 +367,7 @@ impl<T: Send> Group<T> {
     }
 
     /// The names of the member tools.
+    #[cfg(any(target_os = "macos", test))]
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.members.keys().map(String::as_str)
     }
@@ -465,6 +467,7 @@ fn group_call<T: Send>(
 }
 
 // Nesting a schema changes the document root for JSON pointers.
+#[cfg(any(target_os = "macos", test))]
 fn has_reference(value: &Value) -> bool {
     match value {
         Value::Object(o) => {
@@ -538,6 +541,7 @@ where
 }
 
 // Serve the one tool `name` as an MCP server over newline-delimited JSON-RPC until EOF.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn run<Call>(
     name: &str,
     listing: &Listing,
