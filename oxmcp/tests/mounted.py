@@ -496,6 +496,18 @@ def main():
             assert not (root / "tools/do_stuff").exists()
             assert (root / "tools/lookup").is_file()
             assert run_search(root, "--tools", "do_stuff") == []
+        change = Path(tmp) / "silent-change"
+        with mounted(
+            Path(tmp) / "silent", ("--deny-tool", "blocked"), ("--tool-change", change)
+        ) as root:
+            tools = root / "tools"
+            assert "do_stuff" in os.listdir(tools)
+            change.touch()
+            assert invoke(tools / "lookup", {"foo": 7}) == {"foo": 7}
+            names = os.listdir(tools)
+            assert "new_tool" in names and "do_stuff" not in names and "blocked" not in names
+            assert run_search(root, "--tools", "new_tool") == ["tools/new_tool"]
+            assert run_search(root, "--tools", "do_stuff") == []
         for protocol in ("--modern", "--legacy"):
             with mounted(Path(tmp) / protocol, server_args=("--watch", protocol)) as root:
                 check_resource_notifications(root)

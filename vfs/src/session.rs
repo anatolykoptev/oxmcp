@@ -6,7 +6,7 @@ pub(crate) mod local;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -1222,8 +1222,10 @@ pub(crate) struct ToolUpdates {
     // Pin the first published catalog, not the first connection after a cache hit.
     credential: std::sync::OnceLock<Option<catalog_cache::Digest>>,
     untracked: AtomicBool,
-    // A full revalidation and a notified listing must publish in fetch order.
+    // Background refreshes share the connection. Callers must not queue behind them.
     refresh: tokio::sync::Mutex<()>,
+    sequence: AtomicU64,
+    slots: Arc<Semaphore>,
     pub(crate) server: usize,
     pub(crate) paths: tree::Paths,
     pub(crate) form: ToolForm,
@@ -1231,6 +1233,10 @@ pub(crate) struct ToolUpdates {
 }
 
 impl ToolUpdates {
+    fn begin(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn pin_discovery(&self, ledger: Option<&credential::Ledger>) {
         let binding = match ledger.map(credential::Ledger::outcome) {
             None => None,
@@ -1259,6 +1265,7 @@ impl ToolUpdates {
         &self,
         entries: impl Iterator<Item = &'a serde_json::Value>,
         stopped: &Arc<AtomicBool>,
+        sequence: u64,
     ) -> Result<bool> {
         let Some(vfs) = self.mount.get().and_then(Weak::upgrade) else {
             return Ok(false);
@@ -1270,12 +1277,18 @@ impl ToolUpdates {
         let Some(current) = vfs.supervisors[self.server].link() else {
             return Ok(false);
         };
-        if !Arc::ptr_eq(stopped, &current.background.lock().unwrap().stopped) {
+        let mut background = current.background.lock().unwrap();
+        if !Arc::ptr_eq(stopped, &background.stopped) || sequence <= background.published {
             return Ok(false);
         }
         let (next, changed) =
             vfs.view()
                 .refresh_tools(self, entries, publication.pending.is_none())?;
+        // An unchanged listing also supersedes older responses still in flight.
+        background.published = sequence;
+        if let Some(checked) = &mut background.checked {
+            *checked = tokio::time::Instant::now();
+        }
         if let Some(next) = next {
             vfs.catalog.send_replace(Arc::new(next));
         }
@@ -1351,6 +1364,12 @@ impl Revalidation {
         ledger: Option<&credential::Ledger>,
         stopped: &Arc<AtomicBool>,
     ) -> Result<CatalogState> {
+        let listing = self
+            .connector
+            .server
+            .updates
+            .as_ref()
+            .map(|u| (u, u.begin()));
         let fetched = self.fetch(client).await;
         let credential = bind(
             &self.cache,
@@ -1359,17 +1378,16 @@ impl Revalidation {
             fetched.is_ok(),
         );
         let recording = fetched?;
-        let updates = &self.connector.server.updates;
-        let fresh = recording.mounted_digest(updates.is_some());
+        let fresh = recording.mounted_digest(listing.is_some());
         let mut changed = *self.mounted.lock().unwrap() != Some(fresh);
         let Some(credential) = credential else {
             return Ok(CatalogState::Changed);
         };
-        if let Some(updates) = updates {
+        if let Some((updates, sequence)) = listing {
             if !updates.accepts(ledger) {
                 return Ok(CatalogState::Changed);
             }
-            changed |= updates.apply(recording.tools(), stopped)?;
+            changed |= updates.apply(recording.tools(), stopped, sequence)?;
         }
         self.publish(credential, recording, stopped).await?;
         Ok(if changed {
@@ -1470,11 +1488,14 @@ impl tree::Reader for Revalidation {
 struct Background {
     stopped: Arc<AtomicBool>,
     tasks: Vec<AbortHandle>,
+    published: u64,
+    checked: Option<tokio::time::Instant>,
 }
 
 impl Background {
     fn abort(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.checked = None;
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -1514,6 +1535,8 @@ impl Live {
             background: std::sync::Mutex::new(Background {
                 stopped: Arc::default(),
                 tasks: mcp::watch_changes(&session, connector.server.updates.is_some()),
+                published: 0,
+                checked: None,
             }),
             session: std::sync::Mutex::new(Some(session)),
             guard: connected.guard,
@@ -1531,17 +1554,32 @@ impl Live {
         }
     }
 
+    pub(crate) fn refresh_if_due(&self) {
+        let mut background = self.background.lock().unwrap();
+        if let Some(checked) = &mut background.checked
+            && checked.elapsed() >= crate::cache::TTL
+            && !self.is_closed()
+        {
+            *checked = tokio::time::Instant::now();
+            self.cache.tools_changed.notify_one();
+        }
+    }
+
     fn follow(self: &Arc<Self>) {
-        let Some(updates) = self
-            .updates
-            .clone()
-            .filter(|_| mcp::watches_tools(&self.client))
-        else {
+        let Some(updates) = self.updates.clone().filter(|_| {
+            self.client
+                .peer_info()
+                .is_some_and(|info| info.capabilities.tools.is_some())
+        }) else {
             return;
         };
         let mut background = self.background.lock().unwrap();
         if background.stopped.load(Ordering::Acquire) {
             return;
+        }
+        // The first call on a cached connection belongs to the full revalidation.
+        if self.revalidation.is_none() {
+            background.checked = Some(tokio::time::Instant::now());
         }
         let signal = Arc::clone(&self.cache.tools_changed);
         let client = self.client.clone();
@@ -1552,23 +1590,21 @@ impl Live {
             loop {
                 signal.notified().await;
                 let _refresh = updates.refresh.lock().await;
+                let _slot = updates
+                    .slots
+                    .acquire()
+                    .await
+                    .expect("the mount keeps refresh slots open");
                 let refresh = async {
                     if !updates.accepts(ledger.as_deref()) {
                         return Ok(true);
                     }
-                    let source = mcp::Source::live(client.clone())?;
-                    let entries = mcp::list(
-                        &source,
-                        "tools/list",
-                        "tools",
-                        None,
-                        &crate::catalog_budget::CatalogBudget::default(),
-                    )
-                    .await?;
+                    let sequence = updates.begin();
+                    let entries = mcp::live_tools(&client).await?;
                     if !updates.accepts(ledger.as_deref()) {
                         return Ok(true);
                     }
-                    updates.apply(entries.iter(), &stopped)
+                    updates.apply(entries.iter(), &stopped, sequence)
                 };
                 let outcome = tokio::time::timeout(mcp::TIMEOUT, refresh).await;
                 let Some(live) = live.upgrade() else { return };
@@ -1592,15 +1628,26 @@ impl Live {
         expected: &str,
         description: Option<&[u8]>,
     ) -> Result<()> {
-        let source = mcp::Source::live(self.client.clone())?;
-        let entries = mcp::list(
-            &source,
-            "tools/list",
-            "tools",
-            None,
-            &crate::catalog_budget::CatalogBudget::default(),
-        )
-        .await?;
+        let listing = self.updates.as_ref().and_then(|updates| {
+            let background = self.background.lock().unwrap();
+            background.checked?;
+            Some((updates, updates.begin(), Arc::clone(&background.stopped)))
+        });
+        let entries = mcp::live_tools(&self.client).await?;
+        if let Some((updates, sequence, stopped)) = listing {
+            let refreshed = if updates.accepts(self.ledger.as_deref()) {
+                updates.apply(entries.iter(), &stopped, sequence)
+            } else {
+                Ok(true)
+            };
+            match refreshed {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.catalog.send_replace(CatalogState::Changed);
+                }
+                Err(_) => report(format_args!("{}: could not refresh tools", self.label)),
+            }
+        }
         let reason = match mcp::selected_tool(&entries, name) {
             Ok(Some(tool)) if tree::tool_definition(tool)? == expected => return Ok(()),
             Ok(Some(tool)) if tool["description"].as_str().map(str::as_bytes) != description => {
@@ -1757,6 +1804,7 @@ impl Link for Live {
                     lease.label
                 ));
             }
+            lease.background.lock().unwrap().checked = Some(tokio::time::Instant::now());
             lease.catalog.send_replace(state);
         });
         background.tasks.push(task.abort_handle());
@@ -2424,6 +2472,7 @@ pub(crate) async fn start_servers(
         server.discovery_slots = slots.clone().filter(|_| server.releases_after_discovery());
     }
     let mount = Arc::new(std::sync::OnceLock::new());
+    let refresh_slots = Arc::new(Semaphore::new(RELEASING_DISCOVERIES));
     for (index, (mut server, paths)) in servers.into_iter().zip(paths).enumerate() {
         let live_tools = naming == NamingPolicy::Posix;
         #[cfg(target_os = "macos")]
@@ -2434,6 +2483,8 @@ pub(crate) async fn start_servers(
                 credential: Default::default(),
                 untracked: AtomicBool::new(false),
                 refresh: Default::default(),
+                sequence: AtomicU64::new(0),
+                slots: Arc::clone(&refresh_slots),
                 server: index,
                 paths: paths.for_replay(),
                 form: tools.clone(),

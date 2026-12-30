@@ -28,4 +28,5 @@ vmm-sys-util = "0.15"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 vhost = { version = "0.15", features = ["vhost-user-frontend"] }
