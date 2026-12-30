@@ -1,4 +1,5 @@
 // Modified in OxMCP.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,11 +35,9 @@ const RETRY_GRACE: Duration = Duration::from_secs(16 + 2);
 const MAX_READ: u32 = 1024 * 1024;
 
 tokio::task_local! {
-    /// The catalog snapshot of the NFS call being served. `NfsAdapter::scope_request` sets it
-    /// around the whole call, so the parent `getattr`, the `lookup` and the child `getattr` of
-    /// one LOOKUP, or the directory `getattr` and the entries of one READDIRPLUS, answer from
-    /// one view.
-    static REQUEST_VIEW: Arc<View>;
+    /// A request keeps one snapshot. Only the request that waits for a missing catalog
+    /// advances its view, before resolving a child and answering its attributes.
+    static REQUEST_VIEW: RefCell<Arc<View>>;
     /// The authorized caller of the NFS call being served, for tool-call policy input.
     static CALLER: u32;
 }
@@ -342,8 +341,33 @@ impl Adapter {
     /// calls of the tests) takes its own.
     fn request_view(&self) -> Arc<View> {
         REQUEST_VIEW
-            .try_with(Arc::clone)
+            .try_with(|view| Arc::clone(&view.borrow()))
             .unwrap_or_else(|_| self.take_view())
+    }
+
+    async fn directory_view(
+        &self,
+        dir: u64,
+        name: Option<&[u8]>,
+    ) -> Result<(Arc<View>, Arc<Ids>), nfsstat3> {
+        let view = self.request_view();
+        let ids = self.ids(&view)?;
+        if dir < DIRECTORY_ID
+            && let Some(wait) = self
+                .vfs
+                .request_catalog(ids.entry(dir)?.ino, name, Some(&view))
+        {
+            // Only the reader times out. Discovery belongs to the mount and continues.
+            tokio::time::timeout(HOLD, wait)
+                .await
+                .map_err(|_| NFS3ERR_JUKEBOX)?;
+            let next = self.take_view();
+            let ids = self.ids(&next)?;
+            // Direct adapter calls have no surrounding RPC to update.
+            let _ = REQUEST_VIEW.try_with(|slot| slot.replace(Arc::clone(&next)));
+            return Ok((next, ids));
+        }
+        Ok((view, ids))
     }
 
     /// The file ids for `view`. A catalog that grew since the ids were built gets entries for its
@@ -570,12 +594,11 @@ impl Adapter {
     }
 
     async fn lookup_id(&self, dir: u64, name: &[u8]) -> Result<u64, nfsstat3> {
-        let view = self.request_view();
         if dir < DIRECTORY_ID {
             if dir == ROOT && name == DIRECTORY.as_bytes() {
                 return Ok(DIRECTORY_ID);
             }
-            let ids = self.ids(&view)?;
+            let (view, ids) = self.directory_view(dir, Some(name)).await?;
             let found = ids.lookup(dir, name, lists(&view));
             if name == b"tools" && matches!(found, Err(NFS3ERR_NOENT)) {
                 self.vfs.request_tools(ids.entry(dir)?.ino);
@@ -598,6 +621,7 @@ impl Adapter {
             _ => {}
         }
         let name = std::str::from_utf8(name).map_err(|_| NFS3ERR_NOENT)?;
+        let view = self.request_view();
         if dir == DIRECTORY_ID {
             let open = OpenName::parse(name).ok_or(NFS3ERR_NOENT)?;
             let ino = self.ids(&view)?.entry(open.tool)?.ino;
@@ -683,7 +707,7 @@ impl NfsReadFileSystem for NfsAdapter {
         F: Future + Send,
     {
         let uid = auth.uid;
-        REQUEST_VIEW.scope(self.0.take_view(), async move {
+        REQUEST_VIEW.scope(RefCell::new(self.0.take_view()), async move {
             if self.0.calls.sharing() {
                 CALLER.scope(uid, request).await
             } else {
@@ -762,8 +786,7 @@ impl NfsReadFileSystem for NfsAdapter {
         cookie: u64,
     ) -> Result<impl ReadDirPlusIterator<Self::Handle>, nfsstat3> {
         let id = dir.as_u64();
-        let view = self.0.request_view();
-        let ids = self.0.ids(&view)?;
+        let (view, ids) = self.0.directory_view(id, None).await?;
         let children = if id < DIRECTORY_ID {
             ids.page(id, cookie, lists(&view))?
         } else {
@@ -986,6 +1009,54 @@ mod tests {
         // Skip the accepted-reply header: xid, REPLY, MSG_ACCEPTED, verifier flavor and length,
         // SUCCESS.
         reply.split_off(24)
+    }
+
+    #[tokio::test]
+    async fn a_slow_lazy_lookup_allows_retry_and_overlapping_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let args: Vec<std::ffi::OsString> = [
+            "--lazy-start".as_ref(),
+            "--cache-dir".as_ref(),
+            cache.as_os_str(),
+            "stdio://".as_ref(),
+            "/mount".as_ref(),
+            "--".as_ref(),
+            "python3".as_ref(),
+            fixture.as_os_str(),
+            "--modern".as_ref(),
+            "--hold-list".as_ref(),
+            dir.path().as_os_str(),
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+        let (_, servers, timeout, _) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let options = crate::macos::mount_options("oxmcp-tool".into(), timeout);
+        let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        let adapter = Arc::new(Adapter::new(vfs, None).unwrap());
+        let nfs = NfsAdapter(Arc::clone(&adapter));
+        let user = auth(adapter.uid);
+
+        // The second RPC takes its view before the first one finishes discovery.
+        let delayed = nfs.scope_request(&user, async {
+            let tools = adapter.lookup_id(ROOT, b"tools").await?;
+            adapter.lookup_id(tools, b"do_stuff").await
+        });
+        let first = tokio::time::timeout(HOLD * 2, adapter.lookup_id(ROOT, b"tools")).await;
+        std::fs::write(dir.path().join("release"), []).unwrap();
+        assert!(matches!(first, Ok(Err(NFS3ERR_JUKEBOX))), "{first:?}");
+        assert!(dir.path().join("started").exists());
+        let tools = adapter.lookup_id(ROOT, b"tools").await.unwrap();
+        let expected = adapter.lookup_id(tools, b"do_stuff").await.unwrap();
+        let result = delayed.await;
+        sessions.shutdown().await.unwrap();
+        assert_eq!(
+            result,
+            Ok(expected),
+            "an overlapping lookup lost the first catalog"
+        );
     }
 
     /// Every NFS call takes exactly one view from the `Vfs`: LOOKUP (parent `getattr`, `lookup`,

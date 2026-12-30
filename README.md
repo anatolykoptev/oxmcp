@@ -282,6 +282,7 @@ To revert, restore the original program and arguments and reconnect the client.
 | `--command PROGRAM [ARGS...]` | Starts a local server for a `stdio://` URI in the named form. The single-server form is `stdio:// MOUNTPOINT -- PROGRAM [ARGS...]`. |
 | `--resource URI` | Mounts a concrete resource from a template or an unlisted URI. |
 | `--request-timeout SECONDS` | Deadline for each resource read and tool call, including the wait for a server to start on its first use. Default 5, at most 3600. Also settable per named server. |
+| `--lazy-start` | On a private Linux FUSE or macOS NFS mount, start an uncached server on the first catalog read. A cached server still waits for the first tool call or resource read. |
 | `--release-after-discovery` | With a positive `--idle-timeout`, discover up to eight eligible stdio servers concurrently and release them after saving their catalogs. First use restarts the server and revalidates the catalog. Use only with restartable, stateless servers. |
 | `--cache-dir DIR` | Stores each server's catalog under DIR. A server with a cached catalog mounts from it without starting and starts on its first tool call or resource read. Without it the mount uses the operating system's cache directory. |
 | `--idle-timeout SECONDS` | Stops a stdio server that the mount started after it has had no tool call or resource read for that long; the next call starts it again. Default 0 (never), at most 86400. Also settable per named stdio server. |

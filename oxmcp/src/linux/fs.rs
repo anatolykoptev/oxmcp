@@ -39,7 +39,7 @@ impl Mount {
         }
     }
 
-    fn file_attr(&self, attr: Attr) -> FileAttr {
+    fn file_attr(attr: Attr, uid: u32, gid: u32) -> FileAttr {
         FileAttr {
             ino: attr.ino,
             size: attr.size,
@@ -51,8 +51,8 @@ impl Mount {
             kind: file_type(attr.kind),
             perm: attr.perm,
             nlink: attr.nlink,
-            uid: self.uid,
-            gid: self.gid,
+            uid,
+            gid,
             rdev: 0,
             blksize: 4096,
             flags: 0,
@@ -73,17 +73,41 @@ fn xattr(reply: ReplyXattr, size: u32, bytes: &[u8]) {
 }
 
 impl Filesystem for Mount {
+    fn init(&mut self, _: &Request<'_>, config: &mut fuser::KernelConfig) -> Result<(), i32> {
+        if self.vfs.lazy_start()
+            && config
+                .add_capabilities(fuser::consts::FUSE_PARALLEL_DIROPS)
+                .is_err()
+        {
+            eprintln!("oxmcp: this kernel may queue directory lookups behind discovery");
+        }
+        Ok(())
+    }
+
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let view = self.vfs.view();
-        match self.vfs.lookup(&view, parent, name) {
-            Ok(attr) => reply.entry(&TTL, &self.file_attr(attr), 0),
+        let (uid, gid) = (self.uid, self.gid);
+        let lookup = move |vfs: &Vfs, name: &OsStr| match vfs.lookup(&vfs.view(), parent, name) {
+            Ok(attr) => reply.entry(&TTL, &Self::file_attr(attr, uid, gid), 0),
             Err(error) => reply.error(errno(error)),
+        };
+        if let Some(wait) = self
+            .vfs
+            .request_catalog(parent, Some(name.as_encoded_bytes()), None)
+        {
+            let vfs = self.vfs.clone();
+            let name = name.to_owned();
+            self.runtime.spawn(async move {
+                wait.await;
+                lookup(&vfs, &name);
+            });
+        } else {
+            lookup(&self.vfs, name);
         }
     }
 
     fn getattr(&mut self, _: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
         match self.vfs.attr(&self.vfs.view(), ino, fh) {
-            Ok(attr) => reply.attr(&TTL, &self.file_attr(attr)),
+            Ok(attr) => reply.attr(&TTL, &Self::file_attr(attr, self.uid, self.gid)),
             Err(error) => reply.error(errno(error)),
         }
     }
@@ -99,22 +123,33 @@ impl Filesystem for Mount {
         let Ok(offset) = usize::try_from(offset) else {
             return reply.error(libc::EINVAL);
         };
-        let view = self.vfs.view();
-        let entries = match view.readdir(ino, offset) {
-            Ok(entries) => entries,
-            Err(error) => return reply.error(errno(error)),
-        };
-        for entry in entries {
-            if reply.add(
-                entry.ino,
-                entry.next_offset as i64,
-                file_type(entry.kind),
-                entry.name,
-            ) {
-                break;
+        let list = move |vfs: &Vfs| {
+            let view = vfs.view();
+            let entries = match view.readdir(ino, offset) {
+                Ok(entries) => entries,
+                Err(error) => return reply.error(errno(error)),
+            };
+            for entry in entries {
+                if reply.add(
+                    entry.ino,
+                    entry.next_offset as i64,
+                    file_type(entry.kind),
+                    entry.name,
+                ) {
+                    break;
+                }
             }
+            reply.ok();
+        };
+        if let Some(wait) = self.vfs.request_catalog(ino, None, None) {
+            let vfs = self.vfs.clone();
+            self.runtime.spawn(async move {
+                wait.await;
+                list(&vfs);
+            });
+        } else {
+            list(&self.vfs);
         }
-        reply.ok();
     }
 
     fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {

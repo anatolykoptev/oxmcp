@@ -166,6 +166,10 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         mount_args = rest;
     }
     let (socket, mut servers, request_timeout, share_users) = parse_mount(mount_args)?;
+    ensure!(
+        !oxmcp_vfs::Server::any_lazy_start(&servers),
+        "--lazy-start requires a FUSE or macOS NFS mount"
+    );
     anyhow::ensure!(
         share_users.is_none(),
         "mount sharing is supported only on macOS"

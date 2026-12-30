@@ -94,6 +94,10 @@ its status row says idle-blocked.
 --progressive-start (macOS, before the mount arguments) exposes named server directories and
 status on private multi-server mounts even with an empty cache. Use SERVER/tools/TOOL as soon
 as it appears. Merged names and search wait for each server to finish discovery or fail.
+--lazy-start (Linux FUSE and macOS NFS, before the mount arguments) delays discovery until
+you read a server directory or request its tools, resources or skills. Merged paths and
+search request all missing catalogs. Use a private mount without --progressive-start or
+--release-after-discovery.
 --release-after-discovery (before the mount arguments) stops each stdio server right after its
 first discovery has stored the catalog, so a cold mount does not keep every server in memory, and
 runs at most 8 such discoveries at a time. The server starts again on its first tool call or
@@ -480,6 +484,7 @@ pub struct Vfs {
     // The directory inode of each server, and the retry that a first access to it moves forward.
     roots: Vec<u64>,
     accesses: Vec<Option<Arc<Access>>>,
+    lazy: bool,
     request_timeouts: Vec<Duration>,
     names: Vec<Option<String>>,
     handles: Mutex<Handles>,
@@ -582,6 +587,14 @@ impl Vfs {
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
         let policy = session::command_policy(&servers);
+        let lazy = Server::any_lazy_start(&servers);
+        anyhow::ensure!(
+            !lazy
+                || (options.retry_failed
+                    && options.naming == NamingPolicy::Posix
+                    && servers.iter().all(|server| server.lazy_start)),
+            "--lazy-start requires a POSIX mount with recovery for every server"
+        );
         let tools = options.tools.clone();
         let early = early && options.retry_failed;
         let Some(session::Mounted {
@@ -602,7 +615,9 @@ impl Vfs {
         let first_outcomes: BTreeSet<usize> = retries
             .iter()
             .enumerate()
-            .filter(|(_, retry)| retry.as_ref().is_some_and(session::Retry::is_first))
+            .filter(|(server, retry)| {
+                names[*server].is_some() && retry.as_ref().is_some_and(session::Retry::is_first)
+            })
             .map(|(server, _)| server)
             .collect();
         let mounted = SystemTime::now();
@@ -615,6 +630,7 @@ impl Vfs {
                 .iter()
                 .map(|retry| retry.as_ref().map(|retry| Arc::clone(&retry.access)))
                 .collect(),
+            lazy,
             catalog: watch::channel(Arc::new(view)).0,
             publishing: Mutex::new(Publication {
                 pending: (!first_outcomes.is_empty()).then_some(first_outcomes),
@@ -684,6 +700,55 @@ impl Vfs {
                 access.touch();
             }
         }
+    }
+
+    /// Whether directory reads on this mount can wait for first discovery.
+    pub fn lazy_start(&self) -> bool {
+        self.lazy
+    }
+
+    /// Request a missing catalog before a lookup or directory read. Waiters share one
+    /// discovery per server. A caller that already holds a snapshot must refresh it
+    /// after the wait, even when another reader finished discovery before this lookup.
+    pub fn request_catalog(
+        &self,
+        parent: u64,
+        name: Option<&[u8]>,
+        snapshot: Option<&View>,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        if !self.lazy {
+            return None;
+        }
+        let merged = parent == ROOT && name.is_some();
+        if let Some(name) = name
+            && !(parent == ROOT && name == b"search")
+            && !tree::NAMESPACES
+                .iter()
+                .any(|namespace| name == namespace.as_bytes())
+        {
+            return None;
+        }
+        let mut targets = self
+            .roots
+            .iter()
+            .zip(&self.accesses)
+            .filter(|(root, _)| merged || **root == parent)
+            .filter_map(|(_, access)| access.as_ref())
+            .peekable();
+        targets.peek()?;
+        let waits: Vec<_> = targets.filter_map(|access| access.request()).collect();
+        // Observe publication after checking completion, which closes after the new view is live.
+        if waits.is_empty()
+            && snapshot.is_none_or(|view| view.number() == self.catalog.borrow().number())
+        {
+            return None;
+        }
+        Some(async move {
+            for mut completion in waits {
+                // Dropping the sender announces success, failure or shutdown alike.
+                let _ = completion.changed().await;
+            }
+        })
     }
 
     /// A lookup of `tools` that found nothing in the directory `ino` asks that server's retry
@@ -2048,6 +2113,94 @@ mod tests {
             .map(Into::into)
             .chain([fixture.into_os_string(), "--modern".into()])
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_start_shares_cold_discovery_and_replays_the_next_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let mut args = idle_args(dir.path(), &format!(" --request-log {}", log.display()));
+        args.insert(0, "--lazy-start".into());
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
+        assert!(vfs.request_catalog(ROOT, Some(b"status"), None).is_none());
+        assert_eq!(status_fields(&vfs).await[1], "cold");
+        assert!(!log.exists());
+        let tools = vfs.request_catalog(ROOT, Some(b"tools"), None).unwrap();
+        let resources = vfs.request_catalog(ROOT, Some(b"resources"), None).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(tools, resources);
+        })
+        .await
+        .expect("both readers get the first catalog");
+        assert_eq!(call_do_stuff(&vfs).await.bytes, b"{}");
+        assert_eq!(handshakes(&log), 1);
+        idle_decision(&vfs).await;
+        let row = status_fields(&vfs).await;
+        if cfg!(target_os = "macos") && row[1] == "ready" {
+            // A framework Python runs inside an application bundle.
+            assert!(row[3].starts_with("idle-blocked: ") && row[3].ends_with(".app"));
+        } else {
+            assert_eq!(row[1], "cold");
+        }
+        sessions.shutdown().await.unwrap();
+
+        std::fs::remove_file(&log).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
+        assert!(vfs.request_catalog(ROOT, Some(b"tools"), None).is_none());
+        let view = vfs.view();
+        let dir = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert!(listing(&view, dir).contains(&"do_stuff".to_owned()));
+        assert!(!log.exists());
+        let (first, second) = tokio::join!(call_do_stuff(&vfs), call_do_stuff(&vfs));
+        assert_eq!(first.bytes, b"{}");
+        assert_eq!(second.bytes, b"{}");
+        assert_eq!(handshakes(&log), 1);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_named_reads_only_start_the_requested_server_until_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args: Vec<std::ffi::OsString> = vec!["--lazy-start".into(), "/mount".into()];
+        for name in ["one", "two"] {
+            args.extend(named_fixture(name));
+            args.extend(["--request-log".into(), dir.path().join(name).into()]);
+        }
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
+        assert!(vfs.request_catalog(ROOT, None, None).is_none());
+        assert!(vfs.request_catalog(ROOT, Some(b"two"), None).is_none());
+        let two = vfs
+            .lookup(&vfs.view(), ROOT, OsStr::new("two"))
+            .unwrap()
+            .ino;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            vfs.request_catalog(two, None, None).unwrap(),
+        )
+        .await
+        .expect("the second server answers independently");
+        assert!(!dir.path().join("one").exists());
+        assert_eq!(handshakes(&dir.path().join("two")), 1);
+        assert!(listing(&vfs.view(), two).contains(&"tools".to_owned()));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            vfs.request_catalog(ROOT, Some(b"search"), None).unwrap(),
+        )
+        .await
+        .expect("search resolves all remaining servers");
+        assert_eq!(handshakes(&dir.path().join("one")), 1);
+        assert_eq!(handshakes(&dir.path().join("two")), 1);
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let names = listing(&view, tools);
+        assert!(names.contains(&"one:do_stuff".to_owned()));
+        assert!(names.contains(&"two:do_stuff".to_owned()));
+        sessions.shutdown().await.unwrap();
     }
 
     // Mounts `good` with or without its catalog cache beside `slow`, which has none and whose process
@@ -3444,6 +3597,28 @@ mod tests {
         assert_eq!(String::from_utf8(output.bytes).unwrap(), expected);
         assert_eq!(status_fields(&vfs).await[1], "failed");
         sessions.shutdown().await.unwrap();
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut cold = args;
+            cold.splice(0..2, ["--lazy-start".into()]);
+            let (_, servers, _, _) = parse_mount(&cold).unwrap();
+            let (vfs, sessions) = Vfs::connect(servers, retrying(), None).await.unwrap();
+            assert_eq!(status_fields(&vfs).await[1], "cold");
+            let server = vfs.lookup(&vfs.view(), ROOT, OsStr::new("ox-say")).unwrap();
+            let first = vfs
+                .request_catalog(server.ino, Some(b"tools"), None)
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), first)
+                .await
+                .expect("a failed discovery releases its callers");
+            let status = status_fields(&vfs).await;
+            assert_eq!(status[1], "failed");
+            assert!(status[3].starts_with(&format!(
+                "ox-say is not running: nothing listens at http://127.0.0.1:{port} (connection refused)"
+            )));
+            sessions.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -4195,6 +4370,7 @@ mod tests {
             supervisors: Vec::new(),
             roots: Vec::new(),
             accesses: Vec::new(),
+            lazy: false,
             request_timeouts: Vec::new(),
             names: Vec::new(),
             handles: Mutex::default(),

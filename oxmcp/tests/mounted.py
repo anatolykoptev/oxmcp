@@ -318,6 +318,13 @@ def check_resource_notifications(root):
         time.sleep(0.01)
 
 
+def wait_for_gate(held, ready):
+    deadline = time.monotonic() + 5
+    while not ready():
+        assert not held.done() and time.monotonic() < deadline, "server did not reach the gate"
+        time.sleep(0.01)
+
+
 def check_concurrent_requests(root, gate):
     tools = root / "tools"
     assert run_search(root, "--tools", "do_stuff") == ["tools/do_stuff"]
@@ -335,10 +342,7 @@ def check_concurrent_requests(root, gate):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         held = pool.submit(invoke, tools / "do_stuff", {"foo": 1})
         try:
-            deadline = time.monotonic() + 5
-            while not (gate / "started").exists() or "new_tool" not in os.listdir(tools):
-                assert not held.done() and time.monotonic() < deadline, "no live catalog during call"
-                time.sleep(0.01)
+            wait_for_gate(held, lambda: (gate / "started").exists() and "new_tool" in os.listdir(tools))
             assert "do_stuff" not in os.listdir(tools)
             assert run_search(root, "--tools", "do_stuff") == []
             assert run_search(root, "--tools", "new_tool") == ["tools/new_tool"]
@@ -402,9 +406,9 @@ def check_merged_catalog(root):
 
 
 @contextlib.contextmanager
-def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
+def mounted(path, mount_args=(), server_args=(), *, named_servers=(), leading=()):
     path.mkdir()
-    command = [sys.argv[1], "mount"]
+    command = [sys.argv[1], "mount", *leading]
     if named_servers:
         command.append(path)
         for name in named_servers:
@@ -460,8 +464,30 @@ def main():
         ) as root:
             assert os.listdir(root / "resources/wide/fixture") == wide_names
             check(root, call_log, request_log)
-        with mounted(Path(tmp) / "tools-only", server_args=("--tools-only",)) as root:
-            assert {p.name for p in root.iterdir()} == {"search", "status", "tools"}
+        lazy_log = Path(tmp) / "lazy-log"
+        discovery = Path(tmp) / "discovery"
+        discovery.mkdir()
+        with mounted(
+            Path(tmp) / "tools-only",
+            server_args=("--tools-only", "--request-log", lazy_log, "--hold-list", discovery),
+            leading=("--lazy-start", "--cache-dir", Path(tmp) / "lazy-cache"),
+        ) as root:
+            assert "cold" in (root / "status").read_text() and not lazy_log.exists()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                held = pool.submit(os.listdir, root)
+                try:
+                    wait_for_gate(held, (discovery / "started").exists)
+                    # This name has no cached entry. Its lookup needs the same parent directory.
+                    sibling = pool.submit((root / "missing").exists)
+                    assert not sibling.result(timeout=5)
+                    state = pool.submit((root / "status").read_text)
+                    assert "starting" in state.result(timeout=5)
+                    assert not held.done()
+                finally:
+                    (discovery / "release").touch()
+                assert set(held.result(timeout=5)) == {"search", "status", "tools"}
+            assert invoke(root / "tools/lookup", {"foo": 4}) == {"foo": 4}
+            assert lazy_log.read_text().splitlines().count("server/discover") == 1
             assert not (root / "resources").exists() and not (root / "skills").exists()
         with mounted(Path(tmp) / "empty", server_args=("--empty-lists",)) as root:
             assert {p.name for p in root.iterdir()} == {"search", "status"}

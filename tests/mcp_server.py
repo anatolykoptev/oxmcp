@@ -557,6 +557,7 @@ def serve_stdio():
     tool_subscription = None
     reply_lock = threading.Lock()
     gate = Path(sys.argv[sys.argv.index("--hold-tool") + 1]) if "--hold-tool" in sys.argv else None
+    list_gate = Path(flag_value("--hold-list")) if "--hold-list" in sys.argv else None
     request_log = (
         Path(sys.argv[sys.argv.index("--request-log") + 1]) if "--request-log" in sys.argv else None
     )
@@ -579,7 +580,7 @@ def serve_stdio():
         with reply_lock:
             print(json.dumps(message), flush=True)
 
-    def send_held(reply):
+    def send_held(reply, gate):
         (gate / "started").touch()
         deadline = time.monotonic() + 20
         while not (gate / "release").exists():
@@ -683,8 +684,10 @@ def serve_stdio():
                     "method": "notifications/tools/list_changed",
                     "params": {"_meta": tool_subscription} if tool_subscription else {},
                 })
-        if gate and method == "tools/call" and params["name"] == "do_stuff":
-            threading.Thread(target=send_held, args=(reply,), daemon=True).start()
+        if list_gate and method == "tools/list":
+            send_held(reply, list_gate)
+        elif gate and method == "tools/call" and params["name"] == "do_stuff":
+            threading.Thread(target=send_held, args=(reply, gate), daemon=True).start()
         else:
             send(reply)
         if tool_subscription and TOOL_CHANGE and method == "tools/list" and params.get("cursor"):
