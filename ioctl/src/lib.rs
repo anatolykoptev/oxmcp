@@ -10,7 +10,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
     invoke_cli, invoke_from_file, serve_cli, serve_group_cli, serve_route_cli, session_cli,
-    session_cli_with_spill, session_from_file, shared_group,
+    session_cli_with_spill, session_from_file, shared_group, validate_name,
 };
 #[cfg(any(target_os = "macos", test))]
 mod mcp;

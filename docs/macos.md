@@ -372,7 +372,24 @@ The client approves the group as a unit. Only group tools that can share that pe
 
 #### Select a field for a recurring read
 
-When a task always needs the same part of a JSON result, pin one JSON Pointer per member. Put all selections before the paths. Use the mounted filename as the member name.
+When a task always needs the same part of a JSON result, pin one JSON Pointer per tool. Put all selections before the paths. Use the mounted filename as the member name.
+
+To keep the tools separate in Codex or Claude Code, start a mounted route directly. It accepts one to eight read-only tools. Here `lookup` returns the count and `status` keeps its full result.
+
+```sh
+oxmcp serve --route --select lookup /record/count \
+  /mnt/docs/tools/lookup /mnt/build/tools/status
+```
+
+For a client that starts `oxmcp`, use the following argument list with your absolute paths. The project setup script leaves field selection off.
+
+```json
+["serve", "--route", "--select", "lookup", "/record/count", "/mnt/docs/tools/lookup", "/mnt/build/tools/status"]
+```
+
+For `{"record":{"count":17,"title":"Report"}}`, the inline reply contains `structuredContent.value` as the number `17` and a text block containing `17`. A client can read the typed value directly. A missing field returns a tool error. Repeat `--select` for each other tool that needs a fixed field.
+
+To combine several reads into a single MCP call, use a group.
 
 ```sh
 oxmcp serve --group inspect_project --select status /build/state \

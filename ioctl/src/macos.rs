@@ -265,17 +265,30 @@ fn script_listing(script: &[u8]) -> Listing {
     })
 }
 
+/// Check a tool name before advertising it to an MCP client.
+pub fn validate_name(name: &str) -> Result<()> {
+    const MAX_NAME: usize = 128;
+    ensure!(
+        (1..=MAX_NAME).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
+        "NAME must be 1 to {MAX_NAME} characters from A-Z, a-z, 0-9, _, - and ."
+    );
+    Ok(())
+}
+
 /// List individual tools on a single connection and dispatch by their mounted names.
 pub fn serve_route_cli(
     files: &[OsString],
     input: impl io::BufRead,
     output: impl io::Write,
 ) -> Result<()> {
-    ensure!(
-        files.iter().all(|file| Path::new(file).is_absolute()),
-        "TOOL_PATH must be absolute"
-    );
-    let members = mounted_members(group_files(files, 1)?)?;
+    let files = group_files(files, 1)?;
+    for key in files.keys() {
+        validate_name(key)?;
+    }
+    let members = mounted_members(files)?;
     Group::routed(members)?.serve(None, MountedTool::invoke, input, output)
 }
 
@@ -286,12 +299,7 @@ pub fn serve_group_cli(
     input: impl io::BufRead,
     output: impl io::Write,
 ) -> Result<()> {
-    let files = group_files(files, 2)?;
-    ensure!(
-        files.values().all(|(path, _)| path.is_absolute()),
-        "TOOL_PATH must be absolute"
-    );
-    let members = mounted_members(files)?;
+    let members = mounted_members(group_files(files, 2)?)?;
     Group::new(name, members)?.serve(None, MountedTool::invoke, input, output)
 }
 
@@ -300,6 +308,10 @@ type GroupFiles<'a> = std::collections::BTreeMap<String, (&'a Path, Option<Strin
 fn mounted_members(
     files: GroupFiles<'_>,
 ) -> Result<std::collections::BTreeMap<String, (Listing, MountedTool)>> {
+    ensure!(
+        files.values().all(|(path, _)| path.is_absolute()),
+        "TOOL_PATH must be absolute"
+    );
     let mut members = std::collections::BTreeMap::new();
     for (key, (path, select)) in files {
         let (mut listing, tool) = mounted_listing(path)?;
@@ -311,9 +323,12 @@ fn mounted_members(
 
 fn group_files(mut files: &[OsString], minimum: usize) -> Result<GroupFiles<'_>> {
     let mut selections = std::collections::BTreeMap::new();
-    while let [flag, member, pointer, rest @ ..] = files
+    while let [flag, args @ ..] = files
         && flag == "--select"
     {
+        let [member, pointer, rest @ ..] = args else {
+            anyhow::bail!("expected --select MEMBER POINTER");
+        };
         let key = member.to_str().context("invalid --select member name")?;
         let pointer = pointer.to_str().context("expected a JSON pointer")?;
         ensure!(

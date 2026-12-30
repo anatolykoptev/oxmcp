@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use nfs3_server::stream::NfsStreamServer;
+pub use oxmcp_ioctl::validate_name;
 use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, apply_default_cache_dir, parse_mount};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, oneshot, watch};
@@ -457,16 +458,4 @@ fn report(message: std::fmt::Arguments<'_>) {
         sender
     });
     let _ = queue.try_send(message.to_string());
-}
-
-pub fn validate_name(name: &str) -> Result<()> {
-    const MAX_NAME: usize = 128;
-    ensure!(
-        (1..=MAX_NAME).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
-        "NAME must be 1 to {MAX_NAME} characters from A-Z, a-z, 0-9, _, - and ."
-    );
-    Ok(())
 }

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail, ensure};
 
-const USAGE: &str = "oxmcp serve NAME TOOL_PATH\noxmcp serve --route TOOL_PATH...\noxmcp serve --group NAME [--select MEMBER POINTER]... TOOL_PATH TOOL_PATH...";
+const USAGE: &str = "oxmcp serve NAME TOOL_PATH\noxmcp serve --route [--select MEMBER POINTER]... TOOL_PATH...\noxmcp serve --group NAME [--select MEMBER POINTER]... TOOL_PATH TOOL_PATH...";
 
 /// Runs `oxmcp serve ARGS`: a stdio MCP server for the one mounted tool at TOOL_PATH.
 pub fn run(args: &[OsString]) -> ExitCode {
@@ -38,10 +38,6 @@ fn serve(args: &[OsString]) -> Result<()> {
     if let [flag, paths @ ..] = args
         && flag == "--route"
     {
-        for path in paths {
-            let name = Path::new(path).file_name().and_then(|s| s.to_str());
-            oxmcp::validate_name(name.unwrap_or_default())?;
-        }
         return oxmcp_ioctl::serve_route_cli(
             paths,
             std::io::stdin().lock(),
