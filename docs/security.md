@@ -31,7 +31,7 @@ In the single-server form with no option, `OXMCP_BEARER_TOKEN` is the token. `MC
 
 Prefer the file or the command. An environment variable is inherited by child processes and readable through `/proc/PID/environ`. OxMCP removes `OXMCP_BEARER_TOKEN` and `MCPFS_BEARER_TOKEN` from its own environment at startup, so nothing it starts afterwards inherits them.
 
-OxMCP refuses to send a token over plain `http://` unless the host is loopback, and refuses a token together with credentials embedded in the server URL. Both checks run before any connection; a refused server is listed as failed in `status` and is never dialled. Use `https://` for every other server.
+OxMCP refuses to send a token over plain `http://` unless the host is loopback, and refuses a token together with credentials embedded in the server URL. Both checks run before any connection; a refused server is listed as failed in `status` and is never dialled. Use `https://` for every other server. Requests to a loopback host never go through a proxy from `HTTP_PROXY` or `ALL_PROXY`, which would read the token.
 
 Send a bearer token only to a server you trust. For authenticated requests, OxMCP omits raw response bodies from error previews and removes the request token from JSON-RPC error messages, nested string values and object keys. This applies to JSON and event streams. Successful tool results pass through without credential filtering.
 

@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::ready;
@@ -120,14 +121,21 @@ fn connection_refused(error: &reqwest::Error) -> bool {
 }
 
 impl BoundedHttpClient {
-    pub(crate) fn new(token_source: Option<TokenSource>) -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(
+        uri: &str,
+        token_source: Option<TokenSource>,
+    ) -> Result<Self, reqwest::Error> {
+        let mut client = reqwest::Client::builder()
+            // Each server has its own client. Reuse one idle socket between tool calls.
+            .pool_max_idle_per_host(1)
+            // Redirects can disclose caller-supplied headers.
+            .redirect(reqwest::redirect::Policy::none());
+        // A proxy would read the bearer token that plain http may carry to loopback.
+        if url::Url::parse(uri).is_ok_and(|url| crate::session::is_loopback(&url)) {
+            client = client.no_proxy();
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                // Each server has its own client. Reuse one idle socket between tool calls.
-                .pool_max_idle_per_host(1)
-                // Redirects can disclose caller-supplied headers.
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            client: client.build()?,
             catalog: Arc::default(),
             token_source: token_source.map(Arc::new),
             ledger: None,
@@ -759,6 +767,8 @@ mod tests {
 
     use super::*;
 
+    const LOOPBACK: &str = "http://127.0.0.1/mcp";
+
     // A failed connection can leave the server in accept even after the client returns.
     async fn exchange<S: Future, C: Future>(serve: S, request: C) -> (S::Output, C::Output) {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -843,7 +853,7 @@ mod tests {
             let reply = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\n\r\n");
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
-            let client = BoundedHttpClient::new(None).unwrap();
+            let client = BoundedHttpClient::new(LOOPBACK, None).unwrap();
             let (_, stream) = exchange(
                 serve_response(&listener, &reply),
                 client.get_stream(url, None, None, Some("synthetic".into()), HashMap::new()),
@@ -864,7 +874,7 @@ mod tests {
     async fn consecutive_requests_reuse_the_open_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let client = BoundedHttpClient::new(None).unwrap();
+        let client = BoundedHttpClient::new(LOOPBACK, None).unwrap();
         let serve = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(socket);
@@ -904,7 +914,7 @@ mod tests {
     async fn only_a_refused_connection_sets_the_refusal() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let client = BoundedHttpClient::new(None).unwrap();
+        let client = BoundedHttpClient::new(LOOPBACK, None).unwrap();
         let refused = client.refusal();
         let url = format!("http://{address}/mcp");
 
@@ -935,10 +945,13 @@ mod tests {
             dir.path(),
             "from pathlib import Path\nprint(Path(__file__).with_name('token').read_text())\n",
         );
-        let client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
-            helper,
-            Arc::default(),
-        ))))
+        let client = BoundedHttpClient::new(
+            LOOPBACK,
+            Some(TokenSource::Command(TokenCommand::new(
+                helper,
+                Arc::default(),
+            ))),
+        )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = StreamableHttpClientTransportConfig::with_uri(format!(
@@ -1020,12 +1033,15 @@ mod tests {
     async fn limits_server_retry_on_post_and_both_get_paths() {
         let dir = tempfile::tempdir().unwrap();
         let helper = crate::helper_process::python_helper(dir.path(), "print('fixture-token')\n");
-        let helper_client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
-            helper,
-            Arc::default(),
-        ))))
+        let helper_client = BoundedHttpClient::new(
+            LOOPBACK,
+            Some(TokenSource::Command(TokenCommand::new(
+                helper,
+                Arc::default(),
+            ))),
+        )
         .unwrap();
-        let static_client = BoundedHttpClient::new(None).unwrap();
+        let static_client = BoundedHttpClient::new(LOOPBACK, None).unwrap();
         let response = sse_response("retry: 0\n\nretry: 250\n\nretry: 1250\n\ndata: example\n\n");
 
         for (client, post) in [
@@ -1070,7 +1086,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_advertised_and_streamed_oversize_before_eof() {
-        let client = BoundedHttpClient::new(None).unwrap();
+        let client = BoundedHttpClient::new(LOOPBACK, None).unwrap();
         for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
             for chunked in [false, true] {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1136,7 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_matches_media_type_essence_case_insensitively() {
-        let client = BoundedHttpClient::new(None).unwrap();
+        let client = BoundedHttpClient::new(LOOPBACK, None).unwrap();
         let json = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
         let sse = format!("data: {json}\n\n");
         for (content_type, body, expected) in [
@@ -1187,7 +1203,7 @@ mod tests {
 
     #[tokio::test]
     async fn transport_post_applies_all_limits_and_preserves_catalog_results() {
-        let client = BoundedHttpClient::new(None).unwrap();
+        let client = BoundedHttpClient::new(LOOPBACK, None).unwrap();
         let catalog = json!({"skills": [], "nextCursor": "next", "extra": true});
         let json = json!({"jsonrpc": "2.0", "id": 1, "result": catalog}).to_string();
         let sse = format!("data: {json}\n\n");
@@ -1330,7 +1346,8 @@ mod tests {
             seen
         };
         let client =
-            BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap();
+            BoundedHttpClient::new(LOOPBACK, Some(TokenSource::File(TokenFile::new(&path))))
+                .unwrap();
         let send = async {
             let ping = || {
                 ClientJsonRpcMessage::request(
@@ -1370,7 +1387,8 @@ mod tests {
         // Nothing listens on this port: only the token check can produce the error below.
         let url: Arc<str> = "http://127.0.0.1:1".into();
         let client =
-            BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap();
+            BoundedHttpClient::new(LOOPBACK, Some(TokenSource::File(TokenFile::new(&path))))
+                .unwrap();
         let message = ClientJsonRpcMessage::request(
             ClientRequest::PingRequest(PingRequest::default()),
             RequestId::Number(1),
@@ -1390,7 +1408,7 @@ mod tests {
         let path = dir.join("token");
         std::fs::write(&path, token).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap()
+        BoundedHttpClient::new(LOOPBACK, Some(TokenSource::File(TokenFile::new(&path)))).unwrap()
     }
 
     #[cfg(unix)]
@@ -1531,7 +1549,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger(dir.path());
         let key = crate::catalog_cache::DigestKey::open(&dir.path().join("cache")).unwrap();
-        let client = BoundedHttpClient::new(None)
+        let client = BoundedHttpClient::new(LOOPBACK, None)
             .unwrap()
             .with_ledger(Some(ledger.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1588,10 +1606,13 @@ mod tests {
             dir.path(),
             "import sys\nfrom pathlib import Path\nran = Path(__file__).with_name('ran')\nif ran.exists():\n    sys.exit(1)\nran.write_text('')\nprint('synthetic-first')\n",
         );
-        let client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
-            helper,
-            Arc::default(),
-        ))))
+        let client = BoundedHttpClient::new(
+            LOOPBACK,
+            Some(TokenSource::Command(TokenCommand::new(
+                helper,
+                Arc::default(),
+            ))),
+        )
         .unwrap()
         .with_ledger(Some(recorded.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1622,7 +1643,7 @@ mod tests {
         let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
 
         let recorded = ledger(dir.path());
-        let client = BoundedHttpClient::new(None)
+        let client = BoundedHttpClient::new(LOOPBACK, None)
             .unwrap()
             .with_ledger(Some(recorded.clone()));
         let events = sse_response("data: x\n\n");
@@ -1660,7 +1681,7 @@ mod tests {
         assert_eq!(recorded.outcome(), Outcome::Unbound);
 
         let recorded = ledger(dir.path());
-        let client = BoundedHttpClient::new(None)
+        let client = BoundedHttpClient::new(LOOPBACK, None)
             .unwrap()
             .with_ledger(Some(recorded.clone()));
         let (_, stream) = exchange(
