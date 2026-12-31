@@ -2,6 +2,13 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.6.3](https://github.com/anatolykoptev/oxmcp/compare/v0.6.2...v0.6.3) (2026-12-31)
+
+
+### Fixed
+
+* **vfs:** keep loopback requests off HTTP proxies ([#172](https://github.com/anatolykoptev/oxmcp/issues/172)) ([1e1cd00](https://github.com/anatolykoptev/oxmcp/commit/1e1cd00b9db1466ed294bb5500c7738fbc9f196f))
+
 ## [0.6.2](https://github.com/anatolykoptev/oxmcp/compare/v0.6.1...v0.6.2) (2026-12-30)
 
 
