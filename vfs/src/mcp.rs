@@ -648,7 +648,7 @@ pub(crate) async fn connect(
     };
     // A tool verified on this session must never be replayed on a new one.
     config.reinit_on_expired_session = false;
-    let mut client = crate::http::BoundedHttpClient::new(token_source)?.with_ledger(ledger);
+    let mut client = crate::http::BoundedHttpClient::new(uri, token_source)?.with_ledger(ledger);
     let expired = Some(client.track_expiry());
     let refused = client.refusal();
     let transport = StreamableHttpClientTransport::with_client(client, config);
@@ -2643,11 +2643,13 @@ mod tests {
             auth_log.to_str().unwrap(),
         ])
         .await;
-        let client =
-            crate::http::BoundedHttpClient::new(Some(crate::credential::TokenSource::Command(
+        let client = crate::http::BoundedHttpClient::new(
+            &endpoint,
+            Some(crate::credential::TokenSource::Command(
                 crate::credential::TokenCommand::new(helper, Arc::default()),
-            )))
-            .unwrap();
+            )),
+        )
+        .unwrap();
         let endpoint: Arc<str> = endpoint.into();
         for expected in ["initial", "rotated"] {
             std::fs::write(&token, expected).unwrap();
@@ -3220,11 +3222,11 @@ if mode >= 3:
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (_server, mut lines, uri) = http_fixture(&["--stall-post"]).await;
-            let config = StreamableHttpClientTransportConfig::with_uri(uri)
+            let config = StreamableHttpClientTransportConfig::with_uri(uri.clone())
                 .max_concurrent_requests(1)
                 .reinit_on_expired_session(false);
             let transport = StreamableHttpClientTransport::with_client(
-                crate::http::BoundedHttpClient::new(None).unwrap(),
+                crate::http::BoundedHttpClient::new(&uri, None).unwrap(),
                 config,
             );
             let service = Cache::default()
