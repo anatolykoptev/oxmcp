@@ -22,6 +22,14 @@ enum RequestState {
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct SkippedWrite;
 
+/// Evidence captured under the same lock as the writer's start transition.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SkipWrite {
+    Pending,
+    Queued,
+    Started,
+}
+
 impl RequestWrite {
     fn enqueue(&self, queue: &Arc<Queue>) -> bool {
         let mut state = self.0.lock().unwrap();
@@ -41,25 +49,27 @@ impl RequestWrite {
         true
     }
 
-    pub(crate) fn skip_if_unstarted(&self) -> bool {
+    pub(crate) fn skip_if_unstarted(&self) -> SkipWrite {
         let queued = {
             let mut state = self.0.lock().unwrap();
             if matches!(*state, RequestState::Started) {
-                return false;
+                return SkipWrite::Started;
             }
             std::mem::replace(&mut *state, RequestState::Skipped)
         };
-        if let RequestState::Queued(queue) = queued
-            && let Some(queue) = queue.upgrade()
-        {
-            queue.writes.lock().unwrap().retain(|write| {
-                !write
-                    .request
-                    .as_ref()
-                    .is_some_and(|queued| Arc::ptr_eq(&queued.0, &self.0))
-            });
+        if let RequestState::Queued(queue) = queued {
+            if let Some(queue) = queue.upgrade() {
+                queue.writes.lock().unwrap().retain(|write| {
+                    !write
+                        .request
+                        .as_ref()
+                        .is_some_and(|queued| Arc::ptr_eq(&queued.0, &self.0))
+                });
+            }
+            SkipWrite::Queued
+        } else {
+            SkipWrite::Pending
         }
-        true
     }
 }
 
@@ -165,11 +175,11 @@ mod tests {
         let skipped = order.queue(Some(request.clone()), async {
             panic!("wrote cancelled request")
         });
-        assert!(request.skip_if_unstarted());
+        assert_eq!(request.skip_if_unstarted(), SkipWrite::Queued);
         assert_eq!(skipped.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
         let pending = RequestWrite::default();
-        assert!(pending.skip_if_unstarted());
+        assert_eq!(pending.skip_if_unstarted(), SkipWrite::Pending);
         let skipped = order.queue(Some(pending), async { panic!("wrote late request") });
         assert_eq!(skipped.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
@@ -189,7 +199,7 @@ mod tests {
             async move { writer.lock().await.write_all(b"request\n").await }
         });
         assert_eq!(reader.read_u8().await.unwrap(), b'r');
-        assert!(!request.skip_if_unstarted());
+        assert_eq!(request.skip_if_unstarted(), SkipWrite::Started);
         let cancel = order.queue(None, {
             let writer = writer.clone();
             async move { writer.lock().await.write_all(b"cancel\n").await }

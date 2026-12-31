@@ -40,7 +40,7 @@ use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
 use crate::stdio::StdioTransport;
 #[cfg(any(windows, target_os = "macos"))]
-use crate::stdio::{RequestWrite, SkippedWrite};
+use crate::stdio::{RequestWrite, SkipWrite, SkippedWrite};
 use crate::tool_filter::ToolFilter;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
@@ -526,7 +526,8 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 WATCH_TIMEOUT,
                 None,
             )
-            .await;
+            .await
+            .map_err(|error| error.source);
             cache.invalidate(&uri);
             if !matches!(result, Ok(ServerResult::EmptyResult(_))) {
                 // Don't reuse a slot unless the server released it.
@@ -547,6 +548,7 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 None,
             )
             .await
+            .map_err(|error| error.source)
             {
                 Ok(ServerResult::EmptyResult(_)) => {
                     cache.invalidate(&uri);
@@ -1545,6 +1547,36 @@ pub(crate) async fn catalog(
     Tree::build(paths)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchEvidence {
+    NotSent,
+    Unknown,
+}
+
+/// Keep the original SDK error for session retirement and RPC error handling.
+/// Delivery is determined at the request boundary, not by the error variant.
+#[derive(Debug)]
+pub(crate) struct InvocationError {
+    pub(crate) source: ServiceError,
+    dispatch: DispatchEvidence,
+}
+
+impl InvocationError {
+    fn not_sent(source: ServiceError) -> Self {
+        Self {
+            source,
+            dispatch: DispatchEvidence::NotSent,
+        }
+    }
+
+    fn unknown(source: ServiceError) -> Self {
+        Self {
+            source,
+            dispatch: DispatchEvidence::Unknown,
+        }
+    }
+}
+
 struct CancelRequest {
     handle: Option<RequestHandle<RoleClient>>,
     runtime: tokio::runtime::Handle,
@@ -1553,23 +1585,37 @@ struct CancelRequest {
 }
 
 impl CancelRequest {
-    fn cancel(&mut self, reason: &'static str) {
+    fn cancel(&mut self, reason: &'static str) -> DispatchEvidence {
         let Some(mut handle) = self.handle.take() else {
-            return;
+            // In pinned rmcp 3.12.1 with no_options(), the RequestHandle is
+            // returned immediately after the cancellation-safe local mpsc send.
+            // With no handle the request did not enter that queue.
+            return DispatchEvidence::NotSent;
         };
         // Close before checking for a response so rmcp cannot deliver one
         // between this check and scheduling the cancellation.
         handle.rx.close();
         if handle.rx.try_recv().is_ok() {
-            return;
+            // A reply was discarded; the tool may have run.
+            return DispatchEvidence::Unknown;
         }
         #[cfg(any(windows, target_os = "macos"))]
         let skipped = self.write.skip_if_unstarted();
+        // A marker can still be Pending on HTTP, which does not enforce it.
+        // Only an atomically skipped, admitted stdio write proves non-delivery.
+        #[cfg(any(windows, target_os = "macos"))]
+        let dispatch = if skipped == SkipWrite::Queued {
+            DispatchEvidence::NotSent
+        } else {
+            DispatchEvidence::Unknown
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let dispatch = DispatchEvidence::Unknown;
         // A stopped reader can hold the transport's write lock indefinitely.
         // Keep best-effort cancellation off the caller's deadline.
         self.runtime.spawn(async move {
             #[cfg(any(windows, target_os = "macos"))]
-            if skipped {
+            if skipped != SkipWrite::Started {
                 use rmcp::model::{CancelledNotification, CancelledNotificationParam};
 
                 // Let rmcp remove its local responder. Stdio suppresses this
@@ -1588,6 +1634,7 @@ impl CancelRequest {
             }
             let _ = timeout(CANCEL_TIMEOUT, handle.cancel(Some(reason.into()))).await;
         });
+        dispatch
     }
 }
 
@@ -1602,7 +1649,7 @@ async fn request(
     request: ClientRequest,
     deadline: Duration,
     cancelled: Option<oneshot::Receiver<()>>,
-) -> Result<ServerResult, ServiceError> {
+) -> Result<ServerResult, InvocationError> {
     #[cfg(any(windows, target_os = "macos"))]
     let (request, write) = {
         let mut request = request;
@@ -1628,11 +1675,16 @@ async fn request(
         let handle = pending.handle.insert(
             client
                 .send_request_with_option(request, PeerRequestOptions::no_options())
-                .await?,
+                .await
+                // This SDK call only enqueues; an error precedes successful
+                // admission to the local queue. Once enqueued, neither an
+                // SDK error nor a missing reply proves non-delivery.
+                .map_err(InvocationError::not_sent)?,
         );
         (&mut handle.rx)
             .await
-            .map_err(|_| ServiceError::TransportClosed)?
+            .map_err(|_| InvocationError::unknown(ServiceError::TransportClosed))?
+            .map_err(InvocationError::unknown)
     };
     let (reason, error) = tokio::select! {
         biased;
@@ -1645,8 +1697,11 @@ async fn request(
             Err(_) => ("request timeout", ServiceError::Timeout { timeout: deadline }),
         },
     };
-    pending.cancel(reason);
-    Err(error)
+    let dispatch = pending.cancel(reason);
+    Err(InvocationError {
+        source: error,
+        dispatch,
+    })
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
@@ -1661,8 +1716,9 @@ pub(crate) async fn read(
     let message = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
         ReadResourceRequestParams::new(resource.uri.as_str()),
     ));
-    let ServerResult::ReadResourceResult(result) =
-        request(client, message, request_timeout, None).await?
+    let ServerResult::ReadResourceResult(result) = request(client, message, request_timeout, None)
+        .await
+        .map_err(|error| error.source)?
     else {
         bail!("expected a resources/read result")
     };
@@ -1728,11 +1784,11 @@ pub(crate) type WrittenToolOutput<W> = (W, serde_json::Result<ToolStatus>);
 
 /// Serialize the selected tool payload for the mount.
 pub(crate) async fn write_tool_output<W: Write + Send + 'static>(
-    result: Result<CallToolResult, ServiceError>,
+    result: Result<CallToolResult, InvocationError>,
     mut writer: W,
 ) -> Result<WrittenToolOutput<W>, tokio::task::JoinError> {
     if let Err(error) = &result
-        && inline_call_error(error)
+        && inline_call_error(&error.source)
     {
         let status = write_invocation_error(&mut writer, error).map(|()| ToolStatus::Error);
         return Ok((writer, status));
@@ -1779,7 +1835,8 @@ fn inline_call_error(error: &ServiceError) -> bool {
     }
 }
 
-fn write_invocation_error(writer: impl Write, error: &ServiceError) -> serde_json::Result<()> {
+fn write_invocation_error(writer: impl Write, failure: &InvocationError) -> serde_json::Result<()> {
+    let error = &failure.source;
     if matches!(
         error,
         ServiceError::TransportClosed
@@ -1789,10 +1846,15 @@ fn write_invocation_error(writer: impl Write, error: &ServiceError) -> serde_jso
             | ServiceError::Cancelled { .. }
     ) && !error.is_authorization_required()
     {
-        write_call_error(
-            writer,
-            format_args!("{error}; tool outcome unknown; verify the operation before retrying"),
-        )
+        match failure.dispatch {
+            DispatchEvidence::NotSent => {
+                write_call_error(writer, format_args!("{error}; tool request not sent"))
+            }
+            DispatchEvidence::Unknown => write_call_error(
+                writer,
+                format_args!("{error}; tool outcome unknown; verify the operation before retrying"),
+            ),
+        }
     } else {
         write_call_error(writer, error)
     }
@@ -1812,7 +1874,7 @@ pub(crate) async fn call_tool(
     request_timeout: Duration,
     cancelled: Option<oneshot::Receiver<()>>,
     reservation: Option<OwnedSemaphorePermit>,
-) -> Result<CallToolResult, ServiceError> {
+) -> Result<CallToolResult, InvocationError> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let mut message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
     if let Some(reservation) = reservation {
@@ -1832,9 +1894,9 @@ pub(crate) async fn call_tool(
             {
                 return Ok(CallToolResult::default().with_meta(Some(MetaObject(meta))));
             }
-            Err(ServiceError::UnexpectedResponse)
+            Err(InvocationError::unknown(ServiceError::UnexpectedResponse))
         }
-        _ => Err(ServiceError::UnexpectedResponse),
+        _ => Err(InvocationError::unknown(ServiceError::UnexpectedResponse)),
     }
 }
 
@@ -1949,7 +2011,10 @@ mod tests {
         assert_eq!(meta.0.get("fixture"), Some(&Value::Bool(true)));
         assert!(matches!(
             call_tool(client, "tool", Map::new(), deadline, None, None).await,
-            Err(ServiceError::UnexpectedResponse)
+            Err(InvocationError {
+                source: ServiceError::UnexpectedResponse,
+                dispatch: DispatchEvidence::Unknown
+            })
         ));
         service.cancel().await.unwrap();
         server.await.unwrap();
@@ -2104,6 +2169,101 @@ mod tests {
         assert!(!message.contains("outcome unknown"));
         service.cancel().await.unwrap();
         fixture.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_lifecycle_cancelled_before_queue_is_not_sent() {
+        let (service, mut server) = initialized_pair().await;
+        let (cancel, cancelled) = oneshot::channel();
+        cancel.send(()).unwrap();
+        let result = call_tool(
+            service.peer(),
+            "synthetic_write",
+            Map::new(),
+            crate::DEFAULT_REQUEST_TIMEOUT,
+            Some(cancelled),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            &result,
+            Err(InvocationError {
+                source: ServiceError::Cancelled { .. },
+                dispatch: DispatchEvidence::NotSent,
+            })
+        ));
+        let (bytes, status) = write_tool_output(result, Vec::new()).await.unwrap();
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error["error"]["message"],
+            "task cancelled for reason tool handle closed; tool request not sent"
+        );
+
+        // A subsequent ping, not tools/call or a cancellation notification, is
+        // the next wire message. The cancelled call never reached the peer.
+        let (pong, ()) = tokio::join!(
+            service.peer().send_request(ClientRequest::PingRequest(
+                rmcp::model::PingRequest::default()
+            )),
+            async {
+                let id = expect_request(&mut server, "ping").await;
+                reply(&mut server, id, json!({"result": {}})).await;
+            },
+        );
+        pong.unwrap();
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_closed_queue_is_not_sent() {
+        let (service, mut server) = initialized_pair().await;
+        let client = service.peer().clone();
+        service.cancel().await.unwrap();
+        expect_disconnect(&mut server).await;
+        let result = call_tool(
+            &client,
+            "synthetic_write",
+            Map::new(),
+            crate::DEFAULT_REQUEST_TIMEOUT,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            &result,
+            Err(InvocationError {
+                source: ServiceError::TransportClosed,
+                dispatch: DispatchEvidence::NotSent,
+            })
+        ));
+        let (bytes, status) = write_tool_output(result, Vec::new()).await.unwrap();
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error["error"]["message"],
+            "Transport closed; tool request not sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_auth_error_preserves_challenge() {
+        use rmcp::transport::{DynamicTransportError, streamable_http_client::AuthRequiredError};
+
+        let error = ServiceError::TransportSend(DynamicTransportError::from_parts(
+            "fixture",
+            std::any::TypeId::of::<()>(),
+            Box::new(AuthRequiredError::new("Bearer realm=fixture".into())),
+        ));
+        assert!(error.is_authorization_required());
+        assert_eq!(error.auth_challenge(), Some("Bearer realm=fixture"));
+        let expected = error.to_string();
+        let (bytes, status) = write_tool_output(Err(InvocationError::unknown(error)), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let output: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(output["error"]["message"], expected);
     }
 
     #[tokio::test]
@@ -3443,7 +3603,9 @@ if mode >= 3:
             let Err(error) = result else {
                 panic!("expected the tool call to time out");
             };
-            assert!(matches!(error, ServiceError::Timeout { timeout } if timeout == deadline));
+            assert!(
+                matches!(error.source, ServiceError::Timeout { timeout } if timeout == deadline)
+            );
 
             // The fixture is still holding the first POST before its headers.
             let (bytes, status) =
@@ -3516,7 +3678,7 @@ if mode >= 3:
         .unwrap();
         assert!(matches!(
             result,
-            Err(ServiceError::Cancelled { reason }) if reason.as_deref() == Some("tool handle closed")
+            Err(InvocationError { source: ServiceError::Cancelled { reason }, dispatch: DispatchEvidence::Unknown }) if reason.as_deref() == Some("tool handle closed")
         ));
         timeout(Duration::from_secs(3), async {
             loop {
@@ -3875,7 +4037,7 @@ if mode >= 3:
             .expect("tool call must return even if the stdio peer stopped reading");
             assert!(matches!(
                 result,
-                Err(ServiceError::Timeout { timeout }) if timeout == deadline
+                Err(InvocationError { source: ServiceError::Timeout { timeout }, .. }) if timeout == deadline
             ));
             drop(sender);
         }
