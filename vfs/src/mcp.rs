@@ -1734,14 +1734,15 @@ pub(crate) async fn write_tool_output<W: Write + Send + 'static>(
     if let Err(error) = &result
         && inline_call_error(error)
     {
-        let status = write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
+        let status = write_invocation_error(&mut writer, error).map(|()| ToolStatus::Error);
         return Ok((writer, status));
     }
     tokio::task::spawn_blocking(move || {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                let status = write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
+                let status =
+                    write_invocation_error(&mut writer, &error).map(|()| ToolStatus::Error);
                 return (writer, status);
             }
         };
@@ -1775,6 +1776,25 @@ fn inline_call_error(error: &ServiceError) -> bool {
             .as_ref()
             .is_none_or(|reason| reason.len() <= INLINE_RPC_ERROR_BYTES),
         _ => false,
+    }
+}
+
+fn write_invocation_error(writer: impl Write, error: &ServiceError) -> serde_json::Result<()> {
+    if matches!(
+        error,
+        ServiceError::TransportClosed
+            | ServiceError::TransportSend(_)
+            | ServiceError::UnexpectedResponse
+            | ServiceError::Timeout { .. }
+            | ServiceError::Cancelled { .. }
+    ) && !error.is_authorization_required()
+    {
+        write_call_error(
+            writer,
+            format_args!("{error}; tool outcome unknown; verify the operation before retrying"),
+        )
+    } else {
+        write_call_error(writer, error)
     }
 }
 
@@ -1933,6 +1953,187 @@ mod tests {
         ));
         service.cancel().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_negotiated_sdk_reply_can_be_polled() {
+        use rmcp::model::{
+            CallToolResponse, CancelTaskParams, ClientCapabilities, GetTaskParams,
+            TASKS_EXTENSION_ID, TaskPayload,
+        };
+
+        struct TaskClient;
+
+        impl ClientHandler for TaskClient {
+            fn get_info(&self) -> ClientConfig {
+                let mut info = ClientConfig::default();
+                info.protocol_version = ProtocolVersion::V_2026_07_28;
+                info.capabilities = serde_json::from_value::<ClientCapabilities>(json!({
+                    "extensions": {(TASKS_EXTENSION_ID): {}}
+                }))
+                .unwrap();
+                info
+            }
+        }
+
+        let (transport, mut server) = startup_pair();
+        let fixture = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            let mut discovery = discover_reply();
+            discovery["result"]["capabilities"]["extensions"][TASKS_EXTENSION_ID] = json!({});
+            reply(&mut server, id, discovery).await;
+
+            let mut line = String::new();
+            assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(
+                request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                    [TASKS_EXTENSION_ID],
+                json!({})
+            );
+            let task = json!({
+                "resultType": "task", "taskId": "fixture-job", "status": "working",
+                "createdAt": "2026-12-30T00:00:00Z", "lastUpdatedAt": "2026-12-30T00:00:00Z",
+                "ttlMs": 60000, "pollIntervalMs": 1
+            });
+            reply(&mut server, request["id"].clone(), json!({"result": task})).await;
+
+            let id = expect_request(&mut server, "tasks/cancel").await;
+            reply(
+                &mut server,
+                id,
+                json!({"result": {"resultType": "complete"}}),
+            )
+            .await;
+            let id = expect_request(&mut server, "tasks/get").await;
+            let mut working = task.clone();
+            working["resultType"] = json!("complete");
+            reply(&mut server, id, json!({"result": working})).await;
+
+            let id = expect_request(&mut server, "tasks/get").await;
+            let mut completed = task;
+            completed["resultType"] = json!("complete");
+            completed["status"] = json!("completed");
+            completed["result"] = json!({"content": [{"type": "text", "text": "fixture-result"}]});
+            reply(&mut server, id, json!({"result": completed})).await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = TaskClient
+            .serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .unwrap();
+        let client = service.peer();
+        let response = client
+            .call_tool_once(CallToolRequestParams::new("tool"))
+            .await
+            .unwrap();
+        let CallToolResponse::Task(task) = response else {
+            panic!("expected a task handle");
+        };
+        assert_eq!(task.task.task_id, "fixture-job");
+        client
+            .cancel_task(CancelTaskParams::new(&task.task.task_id))
+            .await
+            .unwrap();
+        let working = client
+            .get_task(GetTaskParams::new(&task.task.task_id))
+            .await
+            .unwrap();
+        assert!(matches!(working.task.payload, TaskPayload::Working));
+        let completed = client
+            .get_task(GetTaskParams::new(&task.task.task_id))
+            .await
+            .unwrap();
+        let TaskPayload::Completed { result } = completed.task.payload else {
+            panic!("expected a completed task");
+        };
+        assert_eq!(
+            result["content"],
+            json!([{"type": "text", "text": "fixture-result"}])
+        );
+        service.cancel().await.unwrap();
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_unnegotiated_extension_is_not_silently_completed() {
+        let (transport, mut server) = startup_pair();
+        let fixture = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            let mut discovery = discover_reply();
+            discovery["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"] =
+                json!({});
+            reply(&mut server, id, discovery).await;
+
+            let mut line = String::new();
+            assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "tools/call");
+            assert!(
+                request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                    ["io.modelcontextprotocol/tasks"]
+                    .is_null()
+            );
+            reply(
+                &mut server,
+                request["id"].clone(),
+                json!({"error": {
+                    "code": -32021,
+                    "message": "Missing required client capability",
+                    "data": {"requiredCapabilities": {
+                        "extensions": {"io.modelcontextprotocol/tasks": {}}
+                    }}
+                }}),
+            )
+            .await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(transport, true).await.unwrap();
+        let (bytes, status) =
+            call_bytes(service.peer(), "tool", crate::DEFAULT_REQUEST_TIMEOUT).await;
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Missing required client capability"));
+        assert!(!message.contains("outcome unknown"));
+        service.cancel().await.unwrap();
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_lost_response_reports_unknown_outcome() {
+        let (transport, mut server) = startup_pair();
+        let fixture = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            reply(&mut server, id, discover_reply()).await;
+            expect_request(&mut server, "tools/call").await;
+            let synthetic_writes = 1;
+            drop(server);
+            synthetic_writes
+        });
+        let service = connect_with_lifecycle(transport, true).await.unwrap();
+        let (bytes, status) = call_bytes(
+            service.peer(),
+            "synthetic_write",
+            crate::DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await;
+        assert_eq!(fixture.await.unwrap(), 1);
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("outcome unknown"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
