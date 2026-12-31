@@ -1,0 +1,254 @@
+name: Diagnose OxRed timeout for PR 169 once
+
+on:
+  push:
+    branches: [verify/oxmcp-oxred-diagnostic-169]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      GOWORK: 'off'
+    steps:
+      - name: Record the diagnostic wall-clock budget
+        shell: bash
+        run: date +%s > "$RUNNER_TEMP/oxred-diagnostic-169-start"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 3d32c663de897e9907e78f0b895fcd9df7474c17
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install the original OxRed revision and verify the source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3d32c663de897e9907e78f0b895fcd9df7474c17
+          test "$(git merge-base HEAD f2cbb92d427e8145532c40eed352440e53df1838)" = f2cbb92d427e8145532c40eed352440e53df1838
+          git rev-parse HEAD
+          rustc --version
+          go install github.com/anatolykoptev/oxred@1691a91f36ee3398153c6224a81fd3374bcfa993
+          bin="$(go env GOBIN)"
+          if [ -z "$bin" ]; then bin="$(go env GOPATH)/bin"; fi
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Run full OxRed with a diagnostic report reserve
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import collections
+          import json
+          import os
+          from pathlib import Path
+          import signal
+          import subprocess
+          import tempfile
+          import time
+
+          base = "f2cbb92d427e8145532c40eed352440e53df1838"
+          head = "3d32c663de897e9907e78f0b895fcd9df7474c17"
+          root = Path(os.environ["RUNNER_TEMP"])
+          start = int((root / "oxred-diagnostic-169-start").read_text().strip())
+          private = Path(tempfile.mkdtemp(prefix="oxred-diagnostic-private-", dir=root))
+          summary_dir = root / "oxred-diagnostic-169-summary"
+          summary_dir.mkdir(mode=0o700)
+          report_path = private / "report.json"
+          history_path = private / "history.jsonl"
+          args = [
+              "oxred", "--repo", os.environ["GITHUB_WORKSPACE"],
+              "--base", base, "--head", head,
+              "--title", "fix(vfs): distinguish proven non-dispatch from unknown outcomes",
+              "--keep", "--history", str(history_path), "--json", str(report_path),
+          ]
+
+          # Keep the existing job and per-test deadlines intact. Gracefully
+          # interrupt only this CLI early enough for its own report and history.
+          # No interrupted diagnostic is a completed or passing gate.
+          seconds = max(0, int(start + 40 * 60 - time.time()))
+          interrupted = False
+          signal_sent = False
+          elapsed_start = time.monotonic()
+          code = None
+          if seconds > 0:
+              with (private / "stdout").open("wb") as out, (private / "stderr").open("wb") as err:
+                  child = subprocess.Popen(args, stdout=out, stderr=err)
+                  try:
+                      code = child.wait(timeout=seconds)
+                  except subprocess.TimeoutExpired:
+                      interrupted = True
+                      try:
+                          child.send_signal(signal.SIGTERM)
+                          signal_sent = True
+                      except ProcessLookupError:
+                          pass
+                      try:
+                          code = child.wait(timeout=90)
+                      except subprocess.TimeoutExpired:
+                          # The hosted job's original outer deadline still applies.
+                          code = None
+          else:
+              interrupted = True
+
+          # The only published file is constructed from typed, allowlisted
+          # fields of OxRed's bounded report and history, never child output.
+          def read_json(path, limit, lines=False):
+              try:
+                  if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+                      return {}
+                  text = path.read_text(encoding="utf-8")
+                  if lines:
+                      rows = [json.loads(line) for line in text.splitlines() if line]
+                      value = rows[-1] if rows else {}
+                  else:
+                      value = json.loads(text)
+                  return value if isinstance(value, dict) else {}
+              except (OSError, ValueError, RecursionError):
+                  return {}
+
+          report = read_json(report_path, 16 * 1024 * 1024)
+          history = read_json(history_path, 1024 * 1024, lines=True)
+          verdicts = {
+              "RED", "NOT_RED", "PARTIAL", "BUILD_ONLY", "HEAD_FAILS",
+              "NO_TESTS", "HOLDOUT_FAILS", "REGRESSION", "FLAGGED",
+              "INCONCLUSIVE", "NO_PROD_CHANGE", "POLICY_FAIL", "UNSUPPORTED",
+              "USAGE", "ERROR", "FLAKY", "SKIPPED", "ABSENT",
+              "UNSTABLE_ON_BASE",
+          }
+          classes = {
+              "env_setup", "tool_unsupported_tests", "revert_build",
+              "head_tests_fail", "head_build_error", "canceled", "internal",
+              "judged", "nothing_to_judge", "usage",
+          }
+          phases = {
+              "policy", "holdout", "clone", "link", "setup", "identify",
+              "execute", "coverage", "mutants",
+          }
+          outcomes = {"pass", "fail", "error", "skip", "absent"}
+
+          def label(value, choices):
+              return value if isinstance(value, str) and value in choices else "unknown"
+
+          def variant(value):
+              if not isinstance(value, str):
+                  return "other"
+              if value in {"base", "head", "file_revert", "file_revert#confirm",
+                           "fine_revert", "fine_revert#confirm"}:
+                  return value
+              if value.startswith("mutant "):
+                  return "mutant#confirm" if value.endswith("#confirm") else "mutant"
+              if value.startswith("line_mutant"):
+                  return "line_mutant"
+              return "other"
+
+          def items(value):
+              return value if isinstance(value, list) else []
+
+          pairs_match = (
+              report.get("head") == head and report.get("base_ref") == base
+              and report.get("merge_base") == base
+          )
+          history_matches = history.get("head") == head and history.get("base") == base
+          canceled_phase = "unknown"
+          if history_matches and history.get("reason_class") == "canceled":
+              reason = history.get("reason")
+              if isinstance(reason, str) and reason.startswith("canceled during "):
+                  canceled_phase = label(reason[len("canceled during "):], phases)
+
+          run_summaries = []
+          for entry in items(report.get("runs"))[:256]:
+              if not isinstance(entry, dict):
+                  continue
+              counts = entry.get("counts")
+              run_summaries.append({
+                  "variant": variant(entry.get("variant")),
+                  "counts": {
+                      key: count for key, count in counts.items()
+                      if key in outcomes and type(count) is int and count >= 0
+                  } if isinstance(counts, dict) else {},
+              })
+          tests = items(report.get("tests"))
+          test_counts = collections.Counter(
+              label(test.get("verdict"), verdicts)
+              for test in tests if isinstance(test, dict)
+          )
+          # These names are from the exact public reviewed source; no
+          # arbitrary test-controlled names or error strings are published.
+          known = {
+              "task_lifecycle_auth_error_preserves_challenge",
+              "task_lifecycle_closed_queue_is_not_sent",
+              "task_lifecycle_cancelled_before_queue_is_not_sent",
+              "task_lifecycle_lost_response_reports_unknown_outcome",
+              "task_lifecycle_negotiated_sdk_reply_can_be_polled",
+              "task_lifecycle_unnegotiated_extension_is_not_silently_completed",
+              "cancellation_removes_an_unstarted_request",
+              "a_started_request_precedes_its_cancel_even_when_the_pipe_stalls",
+              "cancelling_a_running_tool_notifies_the_stdio_server",
+              "tool_deadline_survives_a_blocked_stdio_write",
+              "contentless_tool_replies_produce_empty_json_arrays",
+          }
+          audited_tests = {}
+          for entry in tests:
+              if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                  continue
+              name = entry["name"].split("::")[-1]
+              if name in known:
+                  audited_tests[name] = label(entry.get("verdict"), verdicts)
+
+          verdict = label(report.get("verdict"), verdicts)
+          reason_class = label(report.get("reason_class"), classes)
+          complete = (
+              not interrupted and code is not None and pairs_match
+              and report.get("exit_code") == code and report.get("sandbox") == "on"
+              and report.get("gates") == "on" and reason_class != "canceled"
+              and verdict not in {"unknown", "ERROR", "USAGE"}
+          )
+          result = {
+              "diagnostic_only": True, "base": base, "head": head,
+              "oxred_revision": "1691a91f36ee3398153c6224a81fd3374bcfa993",
+              "elapsed_seconds": round(time.monotonic() - elapsed_start),
+              "cli_exit_code": code, "soft_deadline_reached": interrupted,
+              "soft_interrupt_sent": signal_sent,
+              "report_present": bool(report), "history_present": bool(history),
+              "report_revision_pair_matches": pairs_match,
+              "history_revision_pair_matches": history_matches,
+              "report_complete": complete, "verdict": verdict,
+              "reason_class": reason_class, "canceled_phase": canceled_phase,
+              "sandbox": "on" if report.get("sandbox") == "on" else "unknown_or_off",
+              "gates": "on" if report.get("gates") == "on" else "unknown_or_off",
+              "run_count": len(items(report.get("runs"))),
+              "variant_runs": run_summaries,
+              "variant_runs_truncated": len(items(report.get("runs"))) > 256,
+              "test_verdict_counts": dict(test_counts),
+              "audited_test_verdicts": audited_tests,
+          }
+          output = json.dumps(result, indent=2, sort_keys=True) + "\n"
+          (summary_dir / "diagnostic.json").write_text(output, encoding="utf-8")
+          print(output, end="")
+          if not complete or verdict != "RED":
+              raise SystemExit(1)
+          PY
+
+      - name: Preserve the sanitized diagnostic only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxred-diagnostic-169
+          path: ${{ runner.temp }}/oxred-diagnostic-169-summary/diagnostic.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 9
