@@ -1,0 +1,63 @@
+name: Verify Windows tool invocation outcomes once
+
+on:
+  push:
+    branches: [verify/oxmcp-task-outcome-169]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 3d32c663de897e9907e78f0b895fcd9df7474c17
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+
+      - name: Verify the native Windows target and exact source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3d32c663de897e9907e78f0b895fcd9df7474c17
+          test "$RUNNER_OS" = Windows
+          git rev-parse HEAD
+          rustc --version
+          rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+          python --version
+
+      - name: Compile the Windows adapter
+        env:
+          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p oxmcp --all-targets
+
+      - name: Exercise native VFS tool invocation and stdio cancellation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p oxmcp-vfs --lib -- task_lifecycle_ stdio::write_order::tests:: cancelling_a_running_tool_notifies_the_stdio_server tool_deadline_survives_a_blocked_stdio_write completed_request_does_not_send_cancellation cancellation_closes_the_receiver_before_its_background_task_runs | tr -d '\r' | tee vfs-task-outcome.log
+          for case in \
+            mcp::tests::task_lifecycle_auth_error_preserves_challenge \
+            mcp::tests::task_lifecycle_closed_queue_is_not_sent \
+            mcp::tests::task_lifecycle_cancelled_before_queue_is_not_sent \
+            mcp::tests::task_lifecycle_lost_response_reports_unknown_outcome \
+            mcp::tests::task_lifecycle_negotiated_sdk_reply_can_be_polled \
+            mcp::tests::task_lifecycle_unnegotiated_extension_is_not_silently_completed \
+            stdio::write_order::tests::cancellation_removes_an_unstarted_request \
+            stdio::write_order::tests::a_started_request_precedes_its_cancel_even_when_the_pipe_stalls \
+            mcp::tests::cancelling_a_running_tool_notifies_the_stdio_server \
+            mcp::tests::tool_deadline_survives_a_blocked_stdio_write \
+            mcp::tests::completed_request_does_not_send_cancellation \
+            mcp::tests::cancellation_closes_the_receiver_before_its_background_task_runs
+          do
+            grep -Fx "test $case ... ok" vfs-task-outcome.log
+          done
