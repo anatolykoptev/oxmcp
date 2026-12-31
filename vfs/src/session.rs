@@ -4390,9 +4390,10 @@ mod tests {
             .env_remove("no_proxy")
             .output()
             .unwrap();
-        assert_eq!(
-            proxy.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock,
+        assert!(
+            proxy
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
             "the proxy was dialled"
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
