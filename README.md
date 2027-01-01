@@ -126,6 +126,10 @@ Before every mounted call, OxMCP reads all pages of `tools/list` from the select
 
 Check `cat ~/mcp/status` for the last affected tool on a live connection. A description change is flagged even when the name and input schema stay the same. Remount to review the new definition. If you use a [policy program](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md), bind saved approvals to the fingerprint and the trusted account and server context.
 
+### Should I retry a failed tool call?
+
+If a mounted tool reports `tool request not sent`, OxMCP stopped the request before it could reach the server. If it reports `tool outcome unknown`, the server may already have acted. Check the result there before retrying, especially for actions such as creating a ticket. OxMCP does not replay the failed call.
+
 ## Features
 
 - **Shell commands.** Pass flags or JSON, including a JSON object on stdin. Use `--pretty` to indent JSON. Successful output larger than 16 KiB goes to a file by default. The preview includes its path, size and first 1 KiB. Use `--spill=false` for the full output. Image and audio results are saved as files.

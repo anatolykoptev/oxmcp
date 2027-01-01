@@ -1568,8 +1568,12 @@ impl InvocationError {
             dispatch: DispatchEvidence::NotSent,
         }
     }
+}
 
-    fn unknown(source: ServiceError) -> Self {
+// Only the queue and writer can prove non-delivery. In the absence of that
+// evidence, keep the SDK error and assume the operation may have run.
+impl From<ServiceError> for InvocationError {
+    fn from(source: ServiceError) -> Self {
         Self {
             source,
             dispatch: DispatchEvidence::Unknown,
@@ -1683,8 +1687,8 @@ async fn request(
         );
         (&mut handle.rx)
             .await
-            .map_err(|_| InvocationError::unknown(ServiceError::TransportClosed))?
-            .map_err(InvocationError::unknown)
+            .map_err(|_| ServiceError::TransportClosed)?
+            .map_err(InvocationError::from)
     };
     let (reason, error) = tokio::select! {
         biased;
@@ -1894,9 +1898,9 @@ pub(crate) async fn call_tool(
             {
                 return Ok(CallToolResult::default().with_meta(Some(MetaObject(meta))));
             }
-            Err(InvocationError::unknown(ServiceError::UnexpectedResponse))
+            Err(ServiceError::UnexpectedResponse.into())
         }
-        _ => Err(InvocationError::unknown(ServiceError::UnexpectedResponse)),
+        _ => Err(ServiceError::UnexpectedResponse.into()),
     }
 }
 
@@ -1919,6 +1923,19 @@ mod tests {
     ) -> WrittenToolOutput<Vec<u8>> {
         let result = call_tool(client, name, Map::new(), deadline, None, None).await;
         write_tool_output(result, Vec::new()).await.unwrap()
+    }
+
+    const UNKNOWN: &str = "tool outcome unknown; verify the operation before retrying";
+    const NOT_SENT: &str = "tool request not sent";
+
+    fn assert_call_error(
+        (bytes, status): WrittenToolOutput<Vec<u8>>,
+        cause: ServiceError,
+        outcome: &str,
+    ) {
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["message"], format!("{cause}; {outcome}"));
     }
 
     fn server_command(mode: &str) -> Vec<OsString> {
@@ -2009,13 +2026,11 @@ mod tests {
             .meta
             .unwrap();
         assert_eq!(meta.0.get("fixture"), Some(&Value::Bool(true)));
-        assert!(matches!(
-            call_tool(client, "tool", Map::new(), deadline, None, None).await,
-            Err(InvocationError {
-                source: ServiceError::UnexpectedResponse,
-                dispatch: DispatchEvidence::Unknown
-            })
-        ));
+        assert_call_error(
+            call_bytes(client, "tool", deadline).await,
+            ServiceError::UnexpectedResponse,
+            UNKNOWN,
+        );
         service.cancel().await.unwrap();
         server.await.unwrap();
     }
@@ -2185,19 +2200,12 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(
-            &result,
-            Err(InvocationError {
-                source: ServiceError::Cancelled { .. },
-                dispatch: DispatchEvidence::NotSent,
-            })
-        ));
-        let (bytes, status) = write_tool_output(result, Vec::new()).await.unwrap();
-        assert_eq!(status.unwrap(), ToolStatus::Error);
-        let error: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            error["error"]["message"],
-            "task cancelled for reason tool handle closed; tool request not sent"
+        assert_call_error(
+            write_tool_output(result, Vec::new()).await.unwrap(),
+            ServiceError::Cancelled {
+                reason: Some("tool handle closed".into()),
+            },
+            NOT_SENT,
         );
 
         // A subsequent ping, not tools/call or a cancellation notification, is
@@ -2221,28 +2229,10 @@ mod tests {
         let client = service.peer().clone();
         service.cancel().await.unwrap();
         expect_disconnect(&mut server).await;
-        let result = call_tool(
-            &client,
-            "synthetic_write",
-            Map::new(),
-            crate::DEFAULT_REQUEST_TIMEOUT,
-            None,
-            None,
-        )
-        .await;
-        assert!(matches!(
-            &result,
-            Err(InvocationError {
-                source: ServiceError::TransportClosed,
-                dispatch: DispatchEvidence::NotSent,
-            })
-        ));
-        let (bytes, status) = write_tool_output(result, Vec::new()).await.unwrap();
-        assert_eq!(status.unwrap(), ToolStatus::Error);
-        let error: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            error["error"]["message"],
-            "Transport closed; tool request not sent"
+        assert_call_error(
+            call_bytes(&client, "synthetic_write", crate::DEFAULT_REQUEST_TIMEOUT).await,
+            ServiceError::TransportClosed,
+            NOT_SENT,
         );
     }
 
@@ -2258,7 +2248,7 @@ mod tests {
         assert!(error.is_authorization_required());
         assert_eq!(error.auth_challenge(), Some("Bearer realm=fixture"));
         let expected = error.to_string();
-        let (bytes, status) = write_tool_output(Err(InvocationError::unknown(error)), Vec::new())
+        let (bytes, status) = write_tool_output(Err(error.into()), Vec::new())
             .await
             .unwrap();
         assert_eq!(status.unwrap(), ToolStatus::Error);
@@ -2273,9 +2263,7 @@ mod tests {
             let id = expect_request(&mut server, "server/discover").await;
             reply(&mut server, id, discover_reply()).await;
             expect_request(&mut server, "tools/call").await;
-            let synthetic_writes = 1;
             drop(server);
-            synthetic_writes
         });
         let service = connect_with_lifecycle(transport, true).await.unwrap();
         let (bytes, status) = call_bytes(
@@ -2284,14 +2272,14 @@ mod tests {
             crate::DEFAULT_REQUEST_TIMEOUT,
         )
         .await;
-        assert_eq!(fixture.await.unwrap(), 1);
+        fixture.await.unwrap();
         assert_eq!(status.unwrap(), ToolStatus::Error);
         let error: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(
             error["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("outcome unknown"),
+                .ends_with(UNKNOWN),
             "{error}"
         );
     }
@@ -3602,11 +3590,10 @@ if mode >= 3:
                 stalled
             );
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
-            let Err(error) = result else {
-                panic!("expected the tool call to time out");
-            };
-            assert!(
-                matches!(error.source, ServiceError::Timeout { timeout } if timeout == deadline)
+            assert_call_error(
+                write_tool_output(result, Vec::new()).await.unwrap(),
+                ServiceError::Timeout { timeout: deadline },
+                UNKNOWN,
             );
 
             // The fixture is still holding the first POST before its headers.
@@ -3678,10 +3665,13 @@ if mode >= 3:
         })
         .await
         .unwrap();
-        assert!(matches!(
-            result,
-            Err(InvocationError { source: ServiceError::Cancelled { reason }, dispatch: DispatchEvidence::Unknown }) if reason.as_deref() == Some("tool handle closed")
-        ));
+        assert_call_error(
+            write_tool_output(result, Vec::new()).await.unwrap(),
+            ServiceError::Cancelled {
+                reason: Some("tool handle closed".into()),
+            },
+            UNKNOWN,
+        );
         timeout(Duration::from_secs(3), async {
             loop {
                 if std::fs::read_to_string(&log)
@@ -4020,7 +4010,7 @@ if mode >= 3:
             .unwrap();
         let deadline = Duration::from_millis(250);
         let budget = Arc::new(tokio::sync::Semaphore::new(2));
-        for cancellable in [false, true] {
+        for (index, cancellable) in [false, true].into_iter().enumerate() {
             let (sender, live) = oneshot::channel();
             let cancelled = cancellable.then_some(live);
             let args = Map::from_iter([("data".into(), Value::String("x".repeat(1024 * 1024)))]);
@@ -4037,10 +4027,18 @@ if mode >= 3:
             )
             .await
             .expect("tool call must return even if the stdio peer stopped reading");
-            assert!(matches!(
-                result,
-                Err(InvocationError { source: ServiceError::Timeout { timeout }, .. }) if timeout == deadline
-            ));
+            // The first write is already blocked in the pipe. Only the guarded
+            // stdio writer can discard the second request before it starts.
+            let outcome = if index == 1 && cfg!(any(windows, target_os = "macos")) {
+                NOT_SENT
+            } else {
+                UNKNOWN
+            };
+            assert_call_error(
+                write_tool_output(result, Vec::new()).await.unwrap(),
+                ServiceError::Timeout { timeout: deadline },
+                outcome,
+            );
             drop(sender);
         }
         tokio::time::sleep(CANCEL_TIMEOUT).await;

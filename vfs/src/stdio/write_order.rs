@@ -175,11 +175,18 @@ mod tests {
         let skipped = order.queue(Some(request.clone()), async {
             panic!("wrote cancelled request")
         });
-        assert_eq!(request.skip_if_unstarted(), SkipWrite::Queued);
+        assert!(matches!(
+            *request.0.lock().unwrap(),
+            RequestState::Queued(_)
+        ));
+        request.skip_if_unstarted();
+        assert!(matches!(*request.0.lock().unwrap(), RequestState::Skipped));
         assert_eq!(skipped.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
         let pending = RequestWrite::default();
-        assert_eq!(pending.skip_if_unstarted(), SkipWrite::Pending);
+        assert!(matches!(*pending.0.lock().unwrap(), RequestState::Pending));
+        pending.skip_if_unstarted();
+        assert!(matches!(*pending.0.lock().unwrap(), RequestState::Skipped));
         let skipped = order.queue(Some(pending), async { panic!("wrote late request") });
         assert_eq!(skipped.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
@@ -199,7 +206,8 @@ mod tests {
             async move { writer.lock().await.write_all(b"request\n").await }
         });
         assert_eq!(reader.read_u8().await.unwrap(), b'r');
-        assert_eq!(request.skip_if_unstarted(), SkipWrite::Started);
+        request.skip_if_unstarted();
+        assert!(matches!(*request.0.lock().unwrap(), RequestState::Started));
         let cancel = order.queue(None, {
             let writer = writer.clone();
             async move { writer.lock().await.write_all(b"cancel\n").await }
