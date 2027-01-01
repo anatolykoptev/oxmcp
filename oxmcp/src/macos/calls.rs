@@ -192,24 +192,14 @@ impl Calls {
                 Ok(ACK_ID)
             }
             Command::Run(chunks) | Command::RunExt(chunks) => {
-                // Skip slot allocation for a retransmission of an already sealed call.
-                if state.cancel.is_some() || state.call.packet().is_some() {
-                    state
-                        .call
-                        .begin(chunks, Instant::now())
-                        .map_err(protocol_error)?;
+                let now = Instant::now();
+                let Some(input) = state.call.begin(chunks, now).map_err(protocol_error)? else {
                     return Ok(ACK_ID);
-                }
-                let slot = self
-                    .slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| NFS3ERR_NOSPC)?;
-                let Some(input) = state
-                    .call
-                    .begin(chunks, Instant::now())
-                    .map_err(protocol_error)?
-                else {
+                };
+                let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+                    let packet =
+                        Packet::error(br#"{"error":{"message":"mount busy; call not started"}}"#);
+                    state.call.finish(packet, now);
                     return Ok(ACK_ID);
                 };
                 let (cancel, cancelled) = oneshot::channel();
@@ -387,5 +377,61 @@ mod tests {
         calls.expire_at(Instant::now() + IDLE_LEASE);
         assert!(matches!(calls.check_dir(second), Err(NFS3ERR_STALE)));
         assert_eq!(calls.close(second).ok(), Some(ACK_ID));
+    }
+
+    #[tokio::test]
+    async fn saturated_call_returns_a_terminal_busy_result() {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let args = ["stdio://", "/mount", "--", "python3"]
+            .map(std::ffi::OsString::from)
+            .into_iter()
+            .chain([fixture.into_os_string()])
+            .collect::<Vec<_>>();
+        let (_, servers, _, _) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let options = oxmcp_vfs::MountOptions::posix("oxmcp-tool");
+        let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        let view = vfs.view();
+
+        let mut calls = Calls::new(None, 501);
+        calls.budget = ByteBudget::with_byte_limit(2);
+        let call = calls.open(OpenName { tool: 2, nonce: 0 }, 2).unwrap();
+        let next = calls.open(OpenName { tool: 2, nonce: 1 }, 2).unwrap();
+        let input = || Command::Input(0, b"{}".to_vec());
+        assert_eq!(calls.command(&vfs, &view, call, input()).await, Ok(ACK_ID));
+        assert_eq!(
+            calls.command(&vfs, &view, next, input()).await,
+            Err(NFS3ERR_NOSPC)
+        );
+        let slots = calls.slots.try_acquire_many(MAX_RUNNING as u32).unwrap();
+        assert_eq!(
+            calls.command(&vfs, &view, call, Command::RunExt(1)).await,
+            Ok(ACK_ID)
+        );
+        drop(slots);
+        assert_eq!(
+            calls.command(&vfs, &view, call, Command::Run(1)).await,
+            Ok(ACK_ID)
+        );
+        assert_eq!(
+            calls.command(&vfs, &view, call, Command::Wait(0)).await,
+            Ok(ACK_ID)
+        );
+        let result = calls
+            .command(&vfs, &view, call, Command::Result)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls
+                .result(result, true, |packet| packet.read(0, 8192))
+                .unwrap(),
+            b"\x02\x00\x00\x00{\"error\":{\"message\":\"mount busy; call not started\"}}"
+        );
+        assert_eq!(calls.command(&vfs, &view, next, input()).await, Ok(ACK_ID));
+        assert_eq!(calls.close(call), Ok(ACK_ID));
+        assert_eq!(calls.result(result, true, Packet::size), Err(NFS3ERR_STALE));
+        calls.shutdown();
+        assert_eq!(calls.check_dir(next), Err(NFS3ERR_STALE));
+        sessions.shutdown().await.unwrap();
     }
 }

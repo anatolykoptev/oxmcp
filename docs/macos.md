@@ -219,7 +219,7 @@ The helper opens the script, takes its file ID and the mount root from `fstat` a
 5. Reading `result` returns a little-endian `i32` status followed by the result. The statuses are the Linux RUN statuses.
 6. `close` ends the session.
 
-A mount allows 128 sessions and 8 running calls. A running call whose helper stops waiting for 2 seconds, for example after Ctrl+C, is cancelled. A finished or idle session expires after 10 seconds. Tool calls use their server's request timeout, independently of the NFS retry window. Output formatting, `--pretty` and exit codes come from the shared Linux helper code.
+A mount allows 128 sessions and 8 running calls. When all 8 slots are in use, a new call returns a tool error with the message `mount busy; call not started`. A running call whose helper stops waiting for 2 seconds, for example after Ctrl+C, is cancelled. A finished or idle session expires after 10 seconds. Tool calls use their server's request timeout, independently of the NFS retry window. Output formatting, `--pretty` and exit codes come from the shared Linux helper code.
 
 ### Automatic folder reads in a project
 
