@@ -25,7 +25,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use crate::catalog_result::CatalogRequests;
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use write_order::{RequestWrite, SkipWrite, SkippedWrite};
+pub(crate) use write_order::{RequestWrite, SkippedWrite};
 
 /// Use the SDK's bounded newline transport with a raw result type so request
 /// correlation can select the decoder before the SDK interprets the response.

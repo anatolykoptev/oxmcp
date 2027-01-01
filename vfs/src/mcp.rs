@@ -40,7 +40,7 @@ use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
 use crate::stdio::StdioTransport;
 #[cfg(any(windows, target_os = "macos"))]
-use crate::stdio::{RequestWrite, SkipWrite, SkippedWrite};
+use crate::stdio::{RequestWrite, SkippedWrite};
 use crate::tool_filter::ToolFilter;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
@@ -1608,7 +1608,7 @@ impl CancelRequest {
         // A marker can still be Pending on HTTP, which does not enforce it.
         // Only an atomically skipped, admitted stdio write proves non-delivery.
         #[cfg(any(windows, target_os = "macos"))]
-        let dispatch = if skipped == SkipWrite::Queued {
+        let dispatch = if skipped && self.write.skipped_from_queue() {
             DispatchEvidence::NotSent
         } else {
             DispatchEvidence::Unknown
@@ -1619,7 +1619,7 @@ impl CancelRequest {
         // Keep best-effort cancellation off the caller's deadline.
         self.runtime.spawn(async move {
             #[cfg(any(windows, target_os = "macos"))]
-            if skipped != SkipWrite::Started {
+            if skipped {
                 use rmcp::model::{CancelledNotification, CancelledNotificationParam};
 
                 // Let rmcp remove its local responder. Stdio suppresses this
@@ -1849,6 +1849,7 @@ fn write_invocation_error(writer: impl Write, failure: &InvocationError) -> serd
             | ServiceError::Timeout { .. }
             | ServiceError::Cancelled { .. }
     ) && !error.is_authorization_required()
+        && error.auth_challenge().is_none()
     {
         match failure.dispatch {
             DispatchEvidence::NotSent => {
@@ -2238,22 +2239,34 @@ mod tests {
 
     #[tokio::test]
     async fn task_lifecycle_auth_error_preserves_challenge() {
-        use rmcp::transport::{DynamicTransportError, streamable_http_client::AuthRequiredError};
+        use rmcp::transport::{
+            DynamicTransportError,
+            streamable_http_client::{AuthRequiredError, InsufficientScopeError},
+        };
 
-        let error = ServiceError::TransportSend(DynamicTransportError::from_parts(
+        let challenge = "Bearer realm=fixture";
+        let required = DynamicTransportError::from_parts(
             "fixture",
             std::any::TypeId::of::<()>(),
-            Box::new(AuthRequiredError::new("Bearer realm=fixture".into())),
-        ));
-        assert!(error.is_authorization_required());
-        assert_eq!(error.auth_challenge(), Some("Bearer realm=fixture"));
-        let expected = error.to_string();
-        let (bytes, status) = write_tool_output(Err(error.into()), Vec::new())
-            .await
-            .unwrap();
-        assert_eq!(status.unwrap(), ToolStatus::Error);
-        let output: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(output["error"]["message"], expected);
+            Box::new(AuthRequiredError::new(challenge.into())),
+        );
+        let forbidden = DynamicTransportError::from_parts(
+            "fixture",
+            std::any::TypeId::of::<()>(),
+            Box::new(InsufficientScopeError::new(challenge.into(), None)),
+        );
+        let required = ServiceError::TransportSend(required);
+        assert!(required.is_authorization_required());
+        for error in [required, ServiceError::TransportSend(forbidden)] {
+            assert_eq!(error.auth_challenge(), Some(challenge));
+            let expected = error.to_string();
+            let (bytes, status) = write_tool_output(Err(error.into()), Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(status.unwrap(), ToolStatus::Error);
+            let output: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(output["error"]["message"], expected);
+        }
     }
 
     #[tokio::test]
