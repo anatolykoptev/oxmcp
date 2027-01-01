@@ -2,6 +2,14 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.6.4](https://github.com/anatolykoptev/oxmcp/compare/v0.6.3...v0.6.4) (2027-01-01)
+
+
+### Fixed
+
+* **macos:** report saturated mount calls as busy ([#175](https://github.com/anatolykoptev/oxmcp/issues/175)) ([a1c0dea](https://github.com/anatolykoptev/oxmcp/commit/a1c0dea1032328b1336b17614d8c42b500092856))
+* **vfs:** distinguish proven non-dispatch from unknown outcomes ([#169](https://github.com/anatolykoptev/oxmcp/issues/169)) ([27c3771](https://github.com/anatolykoptev/oxmcp/commit/27c3771d53e58cf040f8756e62df1db1f2d4a560))
+
 ## [0.6.3](https://github.com/anatolykoptev/oxmcp/compare/v0.6.2...v0.6.3) (2026-12-31)
 
 
