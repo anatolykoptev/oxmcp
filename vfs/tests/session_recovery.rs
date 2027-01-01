@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use oxmcp_vfs::{MountOptions, ROOT, Sessions, ToolStatus, Vfs, parse_mount};
+use oxmcp_vfs::{FsError, MountOptions, ROOT, Sessions, ToolOutput, ToolStatus, Vfs, parse_mount};
 use serde_json::Map;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -133,8 +133,7 @@ async fn read_only_tools_recheck_the_session_before_dispatch_after_http_expiry()
     }
 }
 
-/// Call a tool once; true when the server's answer came back as a result.
-async fn call(vfs: &Vfs, tool: u64) -> bool {
+async fn invoke(vfs: &Vfs, tool: u64) -> Result<ToolOutput, FsError> {
     let view = vfs.view();
     let fh = vfs.open(&view, tool).await.unwrap().fh;
     let outcome = timeout(
@@ -144,7 +143,12 @@ async fn call(vfs: &Vfs, tool: u64) -> bool {
     .await
     .expect("call hung");
     vfs.release(tool, fh);
-    match outcome {
+    outcome
+}
+
+/// Call a tool once; true when the server's answer came back as a result.
+async fn call(vfs: &Vfs, tool: u64) -> bool {
+    match invoke(vfs, tool).await {
         Ok(out) => {
             eprintln!(
                 "call: {:?} {}",
@@ -267,9 +271,15 @@ async fn broken_stream_runs_once(drop_mode: &str) {
     .await;
     let (vfs, _sessions, tool) = mount(port).await;
 
+    let dropped = invoke(&vfs, tool).await.unwrap();
+    assert_eq!(dropped.status, ToolStatus::Error, "{drop_mode}");
+    let error: serde_json::Value = serde_json::from_slice(&dropped.bytes).unwrap();
     assert!(
-        !call(&vfs, tool).await,
-        "{drop_mode}: the dropped call must fail"
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("tool outcome unknown; verify the operation before retrying"),
+        "{drop_mode}: {error}"
     );
     assert_eq!(lines(&calls), ["do_stuff"], "{drop_mode}");
 

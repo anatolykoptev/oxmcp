@@ -1675,7 +1675,7 @@ impl Live {
         deadline: Duration,
         cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
         reservation: Option<OwnedSemaphorePermit>,
-    ) -> Result<rmcp::model::CallToolResult, rmcp::service::ServiceError> {
+    ) -> Result<rmcp::model::CallToolResult, mcp::InvocationError> {
         use rmcp::service::ServiceError;
         let result = mcp::call_tool(
             &self.client,
@@ -1691,7 +1691,10 @@ impl Live {
         if let Some(expired) = &self.expired
             && matches!(
                 &result,
-                Err(ServiceError::TransportClosed | ServiceError::TransportSend(_))
+                Err(mcp::InvocationError {
+                    source: ServiceError::TransportClosed | ServiceError::TransportSend(_),
+                    ..
+                })
             )
         {
             expired.store(true, Ordering::Release);

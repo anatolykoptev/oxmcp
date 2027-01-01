@@ -526,7 +526,8 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 WATCH_TIMEOUT,
                 None,
             )
-            .await;
+            .await
+            .map_err(|error| error.source);
             cache.invalidate(&uri);
             if !matches!(result, Ok(ServerResult::EmptyResult(_))) {
                 // Don't reuse a slot unless the server released it.
@@ -547,6 +548,7 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
                 None,
             )
             .await
+            .map_err(|error| error.source)
             {
                 Ok(ServerResult::EmptyResult(_)) => {
                     cache.invalidate(&uri);
@@ -1545,6 +1547,40 @@ pub(crate) async fn catalog(
     Tree::build(paths)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchEvidence {
+    NotSent,
+    Unknown,
+}
+
+/// Keep the original SDK error for session retirement and RPC error handling.
+/// Delivery is determined at the request boundary, not by the error variant.
+#[derive(Debug)]
+pub(crate) struct InvocationError {
+    pub(crate) source: ServiceError,
+    dispatch: DispatchEvidence,
+}
+
+impl InvocationError {
+    fn not_sent(source: ServiceError) -> Self {
+        Self {
+            source,
+            dispatch: DispatchEvidence::NotSent,
+        }
+    }
+}
+
+// Only the queue and writer can prove non-delivery. In the absence of that
+// evidence, keep the SDK error and assume the operation may have run.
+impl From<ServiceError> for InvocationError {
+    fn from(source: ServiceError) -> Self {
+        Self {
+            source,
+            dispatch: DispatchEvidence::Unknown,
+        }
+    }
+}
+
 struct CancelRequest {
     handle: Option<RequestHandle<RoleClient>>,
     runtime: tokio::runtime::Handle,
@@ -1553,18 +1589,32 @@ struct CancelRequest {
 }
 
 impl CancelRequest {
-    fn cancel(&mut self, reason: &'static str) {
+    fn cancel(&mut self, reason: &'static str) -> DispatchEvidence {
         let Some(mut handle) = self.handle.take() else {
-            return;
+            // In pinned rmcp 3.12.1 with no_options(), the RequestHandle is
+            // returned immediately after the cancellation-safe local mpsc send.
+            // With no handle the request did not enter that queue.
+            return DispatchEvidence::NotSent;
         };
         // Close before checking for a response so rmcp cannot deliver one
         // between this check and scheduling the cancellation.
         handle.rx.close();
         if handle.rx.try_recv().is_ok() {
-            return;
+            // A reply was discarded; the tool may have run.
+            return DispatchEvidence::Unknown;
         }
         #[cfg(any(windows, target_os = "macos"))]
         let skipped = self.write.skip_if_unstarted();
+        // A marker can still be Pending on HTTP, which does not enforce it.
+        // Only an atomically skipped, admitted stdio write proves non-delivery.
+        #[cfg(any(windows, target_os = "macos"))]
+        let dispatch = if skipped && self.write.skipped_from_queue() {
+            DispatchEvidence::NotSent
+        } else {
+            DispatchEvidence::Unknown
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let dispatch = DispatchEvidence::Unknown;
         // A stopped reader can hold the transport's write lock indefinitely.
         // Keep best-effort cancellation off the caller's deadline.
         self.runtime.spawn(async move {
@@ -1588,6 +1638,7 @@ impl CancelRequest {
             }
             let _ = timeout(CANCEL_TIMEOUT, handle.cancel(Some(reason.into()))).await;
         });
+        dispatch
     }
 }
 
@@ -1602,7 +1653,7 @@ async fn request(
     request: ClientRequest,
     deadline: Duration,
     cancelled: Option<oneshot::Receiver<()>>,
-) -> Result<ServerResult, ServiceError> {
+) -> Result<ServerResult, InvocationError> {
     #[cfg(any(windows, target_os = "macos"))]
     let (request, write) = {
         let mut request = request;
@@ -1628,11 +1679,16 @@ async fn request(
         let handle = pending.handle.insert(
             client
                 .send_request_with_option(request, PeerRequestOptions::no_options())
-                .await?,
+                .await
+                // This SDK call only enqueues; an error precedes successful
+                // admission to the local queue. Once enqueued, neither an
+                // SDK error nor a missing reply proves non-delivery.
+                .map_err(InvocationError::not_sent)?,
         );
         (&mut handle.rx)
             .await
             .map_err(|_| ServiceError::TransportClosed)?
+            .map_err(InvocationError::from)
     };
     let (reason, error) = tokio::select! {
         biased;
@@ -1645,8 +1701,11 @@ async fn request(
             Err(_) => ("request timeout", ServiceError::Timeout { timeout: deadline }),
         },
     };
-    pending.cancel(reason);
-    Err(error)
+    let dispatch = pending.cancel(reason);
+    Err(InvocationError {
+        source: error,
+        dispatch,
+    })
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
@@ -1661,8 +1720,9 @@ pub(crate) async fn read(
     let message = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
         ReadResourceRequestParams::new(resource.uri.as_str()),
     ));
-    let ServerResult::ReadResourceResult(result) =
-        request(client, message, request_timeout, None).await?
+    let ServerResult::ReadResourceResult(result) = request(client, message, request_timeout, None)
+        .await
+        .map_err(|error| error.source)?
     else {
         bail!("expected a resources/read result")
     };
@@ -1728,20 +1788,21 @@ pub(crate) type WrittenToolOutput<W> = (W, serde_json::Result<ToolStatus>);
 
 /// Serialize the selected tool payload for the mount.
 pub(crate) async fn write_tool_output<W: Write + Send + 'static>(
-    result: Result<CallToolResult, ServiceError>,
+    result: Result<CallToolResult, InvocationError>,
     mut writer: W,
 ) -> Result<WrittenToolOutput<W>, tokio::task::JoinError> {
     if let Err(error) = &result
-        && inline_call_error(error)
+        && inline_call_error(&error.source)
     {
-        let status = write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
+        let status = write_invocation_error(&mut writer, error).map(|()| ToolStatus::Error);
         return Ok((writer, status));
     }
     tokio::task::spawn_blocking(move || {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                let status = write_call_error(&mut writer, error).map(|()| ToolStatus::Error);
+                let status =
+                    write_invocation_error(&mut writer, &error).map(|()| ToolStatus::Error);
                 return (writer, status);
             }
         };
@@ -1778,6 +1839,32 @@ fn inline_call_error(error: &ServiceError) -> bool {
     }
 }
 
+fn write_invocation_error(writer: impl Write, failure: &InvocationError) -> serde_json::Result<()> {
+    let error = &failure.source;
+    if matches!(
+        error,
+        ServiceError::TransportClosed
+            | ServiceError::TransportSend(_)
+            | ServiceError::UnexpectedResponse
+            | ServiceError::Timeout { .. }
+            | ServiceError::Cancelled { .. }
+    ) && !error.is_authorization_required()
+        && error.auth_challenge().is_none()
+    {
+        match failure.dispatch {
+            DispatchEvidence::NotSent => {
+                write_call_error(writer, format_args!("{error}; tool request not sent"))
+            }
+            DispatchEvidence::Unknown => write_call_error(
+                writer,
+                format_args!("{error}; tool outcome unknown; verify the operation before retrying"),
+            ),
+        }
+    } else {
+        write_call_error(writer, error)
+    }
+}
+
 pub(crate) fn write_call_error(
     writer: impl Write,
     error: impl std::fmt::Display,
@@ -1792,7 +1879,7 @@ pub(crate) async fn call_tool(
     request_timeout: Duration,
     cancelled: Option<oneshot::Receiver<()>>,
     reservation: Option<OwnedSemaphorePermit>,
-) -> Result<CallToolResult, ServiceError> {
+) -> Result<CallToolResult, InvocationError> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let mut message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
     if let Some(reservation) = reservation {
@@ -1812,9 +1899,9 @@ pub(crate) async fn call_tool(
             {
                 return Ok(CallToolResult::default().with_meta(Some(MetaObject(meta))));
             }
-            Err(ServiceError::UnexpectedResponse)
+            Err(ServiceError::UnexpectedResponse.into())
         }
-        _ => Err(ServiceError::UnexpectedResponse),
+        _ => Err(ServiceError::UnexpectedResponse.into()),
     }
 }
 
@@ -1837,6 +1924,19 @@ mod tests {
     ) -> WrittenToolOutput<Vec<u8>> {
         let result = call_tool(client, name, Map::new(), deadline, None, None).await;
         write_tool_output(result, Vec::new()).await.unwrap()
+    }
+
+    const UNKNOWN: &str = "tool outcome unknown; verify the operation before retrying";
+    const NOT_SENT: &str = "tool request not sent";
+
+    fn assert_call_error(
+        (bytes, status): WrittenToolOutput<Vec<u8>>,
+        cause: ServiceError,
+        outcome: &str,
+    ) {
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["message"], format!("{cause}; {outcome}"));
     }
 
     fn server_command(mode: &str) -> Vec<OsString> {
@@ -1927,12 +2027,274 @@ mod tests {
             .meta
             .unwrap();
         assert_eq!(meta.0.get("fixture"), Some(&Value::Bool(true)));
-        assert!(matches!(
-            call_tool(client, "tool", Map::new(), deadline, None, None).await,
-            Err(ServiceError::UnexpectedResponse)
-        ));
+        assert_call_error(
+            call_bytes(client, "tool", deadline).await,
+            ServiceError::UnexpectedResponse,
+            UNKNOWN,
+        );
         service.cancel().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_negotiated_sdk_reply_can_be_polled() {
+        use rmcp::model::{
+            CallToolResponse, CancelTaskParams, ClientCapabilities, GetTaskParams,
+            TASKS_EXTENSION_ID, TaskPayload,
+        };
+
+        struct TaskClient;
+
+        impl ClientHandler for TaskClient {
+            fn get_info(&self) -> ClientConfig {
+                let mut info = ClientConfig::default();
+                info.protocol_version = ProtocolVersion::V_2026_07_28;
+                info.capabilities = serde_json::from_value::<ClientCapabilities>(json!({
+                    "extensions": {(TASKS_EXTENSION_ID): {}}
+                }))
+                .unwrap();
+                info
+            }
+        }
+
+        let (transport, mut server) = startup_pair();
+        let fixture = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            let mut discovery = discover_reply();
+            discovery["result"]["capabilities"]["extensions"][TASKS_EXTENSION_ID] = json!({});
+            reply(&mut server, id, discovery).await;
+
+            let mut line = String::new();
+            assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(
+                request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                    [TASKS_EXTENSION_ID],
+                json!({})
+            );
+            let task = json!({
+                "resultType": "task", "taskId": "fixture-job", "status": "working",
+                "createdAt": "2026-12-30T00:00:00Z", "lastUpdatedAt": "2026-12-30T00:00:00Z",
+                "ttlMs": 60000, "pollIntervalMs": 1
+            });
+            reply(&mut server, request["id"].clone(), json!({"result": task})).await;
+
+            let id = expect_request(&mut server, "tasks/cancel").await;
+            reply(
+                &mut server,
+                id,
+                json!({"result": {"resultType": "complete"}}),
+            )
+            .await;
+            let id = expect_request(&mut server, "tasks/get").await;
+            let mut working = task.clone();
+            working["resultType"] = json!("complete");
+            reply(&mut server, id, json!({"result": working})).await;
+
+            let id = expect_request(&mut server, "tasks/get").await;
+            let mut completed = task;
+            completed["resultType"] = json!("complete");
+            completed["status"] = json!("completed");
+            completed["result"] = json!({"content": [{"type": "text", "text": "fixture-result"}]});
+            reply(&mut server, id, json!({"result": completed})).await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = TaskClient
+            .serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .unwrap();
+        let client = service.peer();
+        let response = client
+            .call_tool_once(CallToolRequestParams::new("tool"))
+            .await
+            .unwrap();
+        let CallToolResponse::Task(task) = response else {
+            panic!("expected a task handle");
+        };
+        assert_eq!(task.task.task_id, "fixture-job");
+        client
+            .cancel_task(CancelTaskParams::new(&task.task.task_id))
+            .await
+            .unwrap();
+        let working = client
+            .get_task(GetTaskParams::new(&task.task.task_id))
+            .await
+            .unwrap();
+        assert!(matches!(working.task.payload, TaskPayload::Working));
+        let completed = client
+            .get_task(GetTaskParams::new(&task.task.task_id))
+            .await
+            .unwrap();
+        let TaskPayload::Completed { result } = completed.task.payload else {
+            panic!("expected a completed task");
+        };
+        assert_eq!(
+            result["content"],
+            json!([{"type": "text", "text": "fixture-result"}])
+        );
+        service.cancel().await.unwrap();
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_unnegotiated_extension_is_not_silently_completed() {
+        let (transport, mut server) = startup_pair();
+        let fixture = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            let mut discovery = discover_reply();
+            discovery["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"] =
+                json!({});
+            reply(&mut server, id, discovery).await;
+
+            let mut line = String::new();
+            assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "tools/call");
+            assert!(
+                request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                    ["io.modelcontextprotocol/tasks"]
+                    .is_null()
+            );
+            reply(
+                &mut server,
+                request["id"].clone(),
+                json!({"error": {
+                    "code": -32021,
+                    "message": "Missing required client capability",
+                    "data": {"requiredCapabilities": {
+                        "extensions": {"io.modelcontextprotocol/tasks": {}}
+                    }}
+                }}),
+            )
+            .await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(transport, true).await.unwrap();
+        let (bytes, status) =
+            call_bytes(service.peer(), "tool", crate::DEFAULT_REQUEST_TIMEOUT).await;
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Missing required client capability"));
+        assert!(!message.contains("outcome unknown"));
+        service.cancel().await.unwrap();
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_lifecycle_cancelled_before_queue_is_not_sent() {
+        let (service, mut server) = initialized_pair().await;
+        let (cancel, cancelled) = oneshot::channel();
+        cancel.send(()).unwrap();
+        let result = call_tool(
+            service.peer(),
+            "synthetic_write",
+            Map::new(),
+            crate::DEFAULT_REQUEST_TIMEOUT,
+            Some(cancelled),
+            None,
+        )
+        .await;
+        assert_call_error(
+            write_tool_output(result, Vec::new()).await.unwrap(),
+            ServiceError::Cancelled {
+                reason: Some("tool handle closed".into()),
+            },
+            NOT_SENT,
+        );
+
+        // A subsequent ping, not tools/call or a cancellation notification, is
+        // the next wire message. The cancelled call never reached the peer.
+        let (pong, ()) = tokio::join!(
+            service.peer().send_request(ClientRequest::PingRequest(
+                rmcp::model::PingRequest::default()
+            )),
+            async {
+                let id = expect_request(&mut server, "ping").await;
+                reply(&mut server, id, json!({"result": {}})).await;
+            },
+        );
+        pong.unwrap();
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_closed_queue_is_not_sent() {
+        let (service, mut server) = initialized_pair().await;
+        let client = service.peer().clone();
+        service.cancel().await.unwrap();
+        expect_disconnect(&mut server).await;
+        assert_call_error(
+            call_bytes(&client, "synthetic_write", crate::DEFAULT_REQUEST_TIMEOUT).await,
+            ServiceError::TransportClosed,
+            NOT_SENT,
+        );
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_auth_error_preserves_challenge() {
+        use rmcp::transport::{
+            DynamicTransportError,
+            streamable_http_client::{AuthRequiredError, InsufficientScopeError},
+        };
+
+        let challenge = "Bearer realm=fixture";
+        let required = DynamicTransportError::from_parts(
+            "fixture",
+            std::any::TypeId::of::<()>(),
+            Box::new(AuthRequiredError::new(challenge.into())),
+        );
+        let forbidden = DynamicTransportError::from_parts(
+            "fixture",
+            std::any::TypeId::of::<()>(),
+            Box::new(InsufficientScopeError::new(challenge.into(), None)),
+        );
+        let required = ServiceError::TransportSend(required);
+        assert!(required.is_authorization_required());
+        for error in [required, ServiceError::TransportSend(forbidden)] {
+            assert_eq!(error.auth_challenge(), Some(challenge));
+            let expected = error.to_string();
+            let (bytes, status) = write_tool_output(Err(error.into()), Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(status.unwrap(), ToolStatus::Error);
+            let output: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(output["error"]["message"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn task_lifecycle_lost_response_reports_unknown_outcome() {
+        let (transport, mut server) = startup_pair();
+        let fixture = tokio::spawn(async move {
+            let id = expect_request(&mut server, "server/discover").await;
+            reply(&mut server, id, discover_reply()).await;
+            expect_request(&mut server, "tools/call").await;
+            drop(server);
+        });
+        let service = connect_with_lifecycle(transport, true).await.unwrap();
+        let (bytes, status) = call_bytes(
+            service.peer(),
+            "synthetic_write",
+            crate::DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await;
+        fixture.await.unwrap();
+        assert_eq!(status.unwrap(), ToolStatus::Error);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(UNKNOWN),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -3241,10 +3603,11 @@ if mode >= 3:
                 stalled
             );
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
-            let Err(error) = result else {
-                panic!("expected the tool call to time out");
-            };
-            assert!(matches!(error, ServiceError::Timeout { timeout } if timeout == deadline));
+            assert_call_error(
+                write_tool_output(result, Vec::new()).await.unwrap(),
+                ServiceError::Timeout { timeout: deadline },
+                UNKNOWN,
+            );
 
             // The fixture is still holding the first POST before its headers.
             let (bytes, status) =
@@ -3315,10 +3678,13 @@ if mode >= 3:
         })
         .await
         .unwrap();
-        assert!(matches!(
-            result,
-            Err(ServiceError::Cancelled { reason }) if reason.as_deref() == Some("tool handle closed")
-        ));
+        assert_call_error(
+            write_tool_output(result, Vec::new()).await.unwrap(),
+            ServiceError::Cancelled {
+                reason: Some("tool handle closed".into()),
+            },
+            UNKNOWN,
+        );
         timeout(Duration::from_secs(3), async {
             loop {
                 if std::fs::read_to_string(&log)
@@ -3657,7 +4023,7 @@ if mode >= 3:
             .unwrap();
         let deadline = Duration::from_millis(250);
         let budget = Arc::new(tokio::sync::Semaphore::new(2));
-        for cancellable in [false, true] {
+        for (index, cancellable) in [false, true].into_iter().enumerate() {
             let (sender, live) = oneshot::channel();
             let cancelled = cancellable.then_some(live);
             let args = Map::from_iter([("data".into(), Value::String("x".repeat(1024 * 1024)))]);
@@ -3674,10 +4040,18 @@ if mode >= 3:
             )
             .await
             .expect("tool call must return even if the stdio peer stopped reading");
-            assert!(matches!(
-                result,
-                Err(ServiceError::Timeout { timeout }) if timeout == deadline
-            ));
+            // The first write is already blocked in the pipe. Only the guarded
+            // stdio writer can discard the second request before it starts.
+            let outcome = if index == 1 && cfg!(any(windows, target_os = "macos")) {
+                NOT_SENT
+            } else {
+                UNKNOWN
+            };
+            assert_call_error(
+                write_tool_output(result, Vec::new()).await.unwrap(),
+                ServiceError::Timeout { timeout: deadline },
+                outcome,
+            );
             drop(sender);
         }
         tokio::time::sleep(CANCEL_TIMEOUT).await;

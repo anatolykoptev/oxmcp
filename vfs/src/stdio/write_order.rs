@@ -15,6 +15,9 @@ enum RequestState {
     Pending,
     Queued(Weak<Queue>),
     Started,
+    // A pending marker is also used by HTTP, which has no stdio queue.
+    CancelledBeforeQueue,
+    // Only a write admitted to the stdio queue can reach this state.
     Skipped,
 }
 
@@ -25,7 +28,10 @@ pub(crate) struct SkippedWrite;
 impl RequestWrite {
     fn enqueue(&self, queue: &Arc<Queue>) -> bool {
         let mut state = self.0.lock().unwrap();
-        if matches!(*state, RequestState::Skipped) {
+        if matches!(
+            *state,
+            RequestState::CancelledBeforeQueue | RequestState::Skipped
+        ) {
             return false;
         }
         *state = RequestState::Queued(Arc::downgrade(queue));
@@ -44,10 +50,13 @@ impl RequestWrite {
     pub(crate) fn skip_if_unstarted(&self) -> bool {
         let queued = {
             let mut state = self.0.lock().unwrap();
-            if matches!(*state, RequestState::Started) {
-                return false;
-            }
-            std::mem::replace(&mut *state, RequestState::Skipped)
+            let skipped = match *state {
+                RequestState::Started => return false,
+                RequestState::Pending => RequestState::CancelledBeforeQueue,
+                RequestState::Queued(_) => RequestState::Skipped,
+                RequestState::CancelledBeforeQueue | RequestState::Skipped => return true,
+            };
+            std::mem::replace(&mut *state, skipped)
         };
         if let RequestState::Queued(queue) = queued
             && let Some(queue) = queue.upgrade()
@@ -60,6 +69,13 @@ impl RequestWrite {
             });
         }
         true
+    }
+
+    /// Only the stdio writer can enqueue a request. The two skipped states
+    /// are terminal, so the evidence cannot change after skip_if_unstarted.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn skipped_from_queue(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), RequestState::Skipped)
     }
 }
 
@@ -166,10 +182,14 @@ mod tests {
             panic!("wrote cancelled request")
         });
         assert!(request.skip_if_unstarted());
+        assert!(!request.start());
+        assert!(matches!(*request.0.lock().unwrap(), RequestState::Skipped));
         assert_eq!(skipped.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
         let pending = RequestWrite::default();
         assert!(pending.skip_if_unstarted());
+        assert!(!pending.start());
+        assert!(!matches!(*pending.0.lock().unwrap(), RequestState::Skipped));
         let skipped = order.queue(Some(pending), async { panic!("wrote late request") });
         assert_eq!(skipped.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
@@ -190,6 +210,7 @@ mod tests {
         });
         assert_eq!(reader.read_u8().await.unwrap(), b'r');
         assert!(!request.skip_if_unstarted());
+        assert!(matches!(*request.0.lock().unwrap(), RequestState::Started));
         let cancel = order.queue(None, {
             let writer = writer.clone();
             async move { writer.lock().await.write_all(b"cancel\n").await }

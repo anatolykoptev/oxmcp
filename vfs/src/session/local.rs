@@ -224,7 +224,11 @@ impl LocalServer {
                 return Ok(Err(json!({"code":-32602,"message":"Unknown tool"})));
             }
         }
-        match link.call_tool(name, args, mcp::TIMEOUT, None, None).await {
+        match link
+            .call_tool(name, args, mcp::TIMEOUT, None, None)
+            .await
+            .map_err(|error| error.source)
+        {
             Ok(result) => Ok(Ok(serde_json::to_value(result)?)),
             Err(ServiceError::McpError(err)) => Ok(Err(serde_json::to_value(err)?)),
             Err(err) => Err(err.into()),
