@@ -1,0 +1,11 @@
+[graph]
+all-features = true
+
+[licenses]
+unused-allowed-license = "deny"
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Unlicense"]
+# docs/licenses.md: oxmcp.exe links these and is distributed under GPL-3.0.
+exceptions = [
+    { crate = "winfsp", allow = ["GPL-3.0"] },
+    { crate = "winfsp-sys", allow = ["GPL-3.0"] },
+]

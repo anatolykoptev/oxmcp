@@ -112,13 +112,16 @@ pub fn bearer_refusal(url: &url::Url) -> Option<BearerRefusal> {
     if has_url_credentials(url) {
         return Some(BearerRefusal::UrlCredentials);
     }
-    let loopback = match url.host() {
+    (url.scheme() == "http" && !is_loopback(url)).then_some(BearerRefusal::PlainHttp)
+}
+
+pub(crate) fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
         Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
         None => false,
-    };
-    (url.scheme() == "http" && !loopback).then_some(BearerRefusal::PlainHttp)
+    }
 }
 
 // The first path lookup and the helper opening it are separate NFS requests.
@@ -4370,6 +4373,34 @@ mod tests {
             headers.contains("\r\nauthorization: bearer handshake-token\r\n"),
             "{headers}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proxy_never_receives_the_token_of_a_loopback_server() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        // The HTTP client reads the proxy variables of its process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::tests::a_mounted_token_file_authorizes_the_first_request",
+            ])
+            .env("HTTP_PROXY", &address)
+            .env("http_proxy", &address)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            proxy
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
+            "the proxy was dialled"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 
     #[cfg(unix)]
